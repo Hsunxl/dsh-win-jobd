@@ -16,17 +16,29 @@
 //! refused instead of being passed through. If the broker itself lived in a Job, every child it
 //! created would additionally join that Job (measured, `win-ffi/PROBES.md` P2 case c); use
 //! [`broker_is_job_free`] to check before serving.
+//!
+//! Two transports carry the same line protocol: the inherited stdin/stdout pair documented for
+//! `--broker-worker`, and a control pipe the client names (`--control <name>`). The sidecar uses the
+//! pipe, so the protocol never shares the helper's stdout with anything else and no handle has to be
+//! inherited at spawn time; `serve_control_pipe` is the server half and `BrokerClient` the client
+//! half. Control *lines* (`{"op":"ping"}`, `{"op":"shutdown"}`) let the client health-check the loop
+//! and end it without adding a second protocol.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, Write};
-use std::sync::{Mutex, MutexGuard};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use win_ffi::job::is_in_job;
+use win_ffi::pipe::{connect_named_pipe, create_named_pipe, ConnectOutcome, IoStatus, NamedPipeOptions};
 use win_ffi::process::{
-    open_process, spawn_with_attributes, EnvironmentBlock, ProcessIdentity, SpawnOptions, StdHandles,
+    open_process, spawn as spawn_process, spawn_with_attributes, ChildProcess, EnvironmentBlock,
+    ProcessIdentity, SpawnOptions, StdHandles,
 };
-use win_ffi::sys::{self, Handle};
+use win_ffi::sys::{self, Handle, OwnedHandle, WaitOutcome};
 
 use crate::error::BrokerError;
 use crate::spawn::{cwd_string, environment_block};
@@ -103,6 +115,16 @@ impl BrokerReply {
             pid: 0,
             last_error: sys::ERROR_INVALID_PARAMETER,
             error: Some(format!("invalid request line: {error}")),
+            ..Self::default()
+        }
+    }
+    /// Reply to a control operation: the loop is serving.
+    pub fn alive() -> Self {
+        Self {
+            ok: true,
+            pid: sys::current_process_id(),
+            last_error: 0,
+            error: None,
             ..Self::default()
         }
     }
@@ -224,6 +246,33 @@ pub fn run_broker_worker(
     run_worker_with(requests, replies, spawn_via_broker)
 }
 
+/// Control operations carried on the same line protocol as spawn requests.
+///
+/// A line without an `op` field is a spawn request, which keeps the frozen wave-1 wire shape
+/// exactly as it was. `op` exists so the client can prove the loop is serving and can ask the
+/// helper to stop, without inventing a second transport or a second reply shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlOp {
+    /// Answer with a live reply; proves the loop is serving.
+    Ping,
+    /// Answer, then stop serving (the helper then exits on its own).
+    Shutdown,
+}
+
+/// Parse one control line; `None` means "this line is a spawn request".
+fn control_op(line: &str) -> Option<Result<ControlOp, String>> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let op = value.get("op")?;
+    let Some(name) = op.as_str() else {
+        return Some(Err("op must be a string".to_string()));
+    };
+    match name {
+        "ping" => Some(Ok(ControlOp::Ping)),
+        "shutdown" => Some(Ok(ControlOp::Shutdown)),
+        other => Some(Err(format!("unknown op: {other}"))),
+    }
+}
+
 /// Same loop with an injectable spawner, so the protocol can be tested without creating a process.
 pub fn run_worker_with<R, W, F>(
     requests: R,
@@ -241,14 +290,39 @@ where
         if trimmed.is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<BrokerRequest>(trimmed) {
-            Ok(request) => spawn(&request),
-            Err(error) => BrokerReply::protocol_failure(&error),
-        };
-        serde_json::to_writer(&mut replies, &reply)?;
-        replies.write_all(b"\n")?;
-        replies.flush()?;
+        match control_op(trimmed) {
+            Some(Ok(ControlOp::Ping)) => write_reply(&mut replies, &BrokerReply::alive())?,
+            Some(Ok(ControlOp::Shutdown)) => {
+                write_reply(&mut replies, &BrokerReply::alive())?;
+                break;
+            }
+            Some(Err(detail)) => {
+                let reply = BrokerReply {
+                    ok: false,
+                    pid: 0,
+                    last_error: sys::ERROR_INVALID_PARAMETER,
+                    error: Some(format!("invalid control operation: {detail}")),
+                    ..BrokerReply::default()
+                };
+                write_reply(&mut replies, &reply)?;
+            }
+            None => {
+                let reply = match serde_json::from_str::<BrokerRequest>(trimmed) {
+                    Ok(request) => spawn(&request),
+                    Err(error) => BrokerReply::protocol_failure(&error),
+                };
+                write_reply(&mut replies, &reply)?;
+            }
+        }
     }
+    Ok(())
+}
+
+/// Write exactly one reply line and flush it, so a request/reply pipe pair is synchronous.
+fn write_reply<W: Write>(replies: &mut W, reply: &BrokerReply) -> Result<(), BrokerError> {
+    serde_json::to_writer(&mut *replies, reply)?;
+    replies.write_all(b"\n")?;
+    replies.flush()?;
     Ok(())
 }
 
@@ -379,6 +453,410 @@ impl Drop for DuplicatedHandle {
             unsafe {
                 sys::kernel32::CloseHandle(self.handle);
             }
+        }
+    }
+}
+
+// ------------------------------------------------ control channel (client) ----
+
+/// Prefix of the control pipe name; the client picks the name, the helper creates the instance.
+const CONTROL_PIPE_PREFIX: &str = "\\\\.\\pipe\\dsh-broker-";
+
+/// Makes control pipe names unique inside one process (several clients may live in one test run).
+static CONTROL_PIPE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// How long the client waits for the helper to publish its control pipe.
+const CONNECT_TIMEOUT_MS: u64 = 10_000;
+
+/// Poll interval while waiting for the control pipe.
+const CONNECT_POLL: Duration = Duration::from_millis(5);
+
+/// Grace period handed to a helper that was asked to shut down before it is stopped outright.
+const SHUTDOWN_GRACE_MS: u32 = 2_000;
+
+/// One duplex byte stream over a control pipe handle.
+///
+/// Both halves refer to the same handle: the protocol reads one request line and writes one reply
+/// line on a single thread, so a shared handle is exactly what it needs. The `Arc` keeps the handle
+/// alive until the last half is dropped.
+#[derive(Clone)]
+struct PipeHalf {
+    handle: Arc<OwnedHandle>,
+}
+
+impl PipeHalf {
+    fn new(handle: OwnedHandle) -> Self {
+        Self {
+            handle: Arc::new(handle),
+        }
+    }
+}
+
+impl Read for PipeHalf {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match win_ffi::pipe::read(self.handle.handle(), buffer, None) {
+            Ok(IoStatus::Complete(0)) | Ok(IoStatus::Eof) => Ok(0),
+            Ok(IoStatus::Complete(read)) => Ok(read),
+            Ok(IoStatus::Pending) | Ok(IoStatus::Aborted) => Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "control pipe read did not complete",
+            )),
+            Err(error) => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                error.to_string(),
+            )),
+        }
+    }
+}
+
+impl Write for PipeHalf {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        match win_ffi::pipe::write(self.handle.handle(), buffer, None) {
+            Ok(IoStatus::Complete(written)) => Ok(written),
+            Ok(IoStatus::Eof) => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "control pipe closed",
+            )),
+            Ok(other) => Err(std::io::Error::other(format!("control pipe write: {other:?}"))),
+            Err(error) => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                error.to_string(),
+            )),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serve the protocol on a control pipe the client named (helper side).
+///
+/// The helper creates the instance and accepts, the client connects; the helper channel is
+/// therefore a handle it created itself, so nothing has to be inherited at spawn time. Before the
+/// blocking accept, a watchdog is armed on the parent process object: a helper whose owner
+/// disappears - before or after the connect - must never linger. That is the same guarantee as
+/// kill-on-close *without* putting the helper into a Job: a helper inside a Job drags every child it
+/// creates into that Job, which is exactly what the broker exists to avoid.
+pub fn serve_control_pipe(name: &str) -> Result<(), BrokerError> {
+    arm_parent_watchdog();
+    let options = NamedPipeOptions {
+        first_instance: true,
+        overlapped: false,
+        ..NamedPipeOptions::default()
+    };
+    let pipe = create_named_pipe(name, &options, None)?;
+    match connect_named_pipe(pipe.handle(), None)? {
+        ConnectOutcome::Connected | ConnectOutcome::AlreadyConnected => {}
+        ConnectOutcome::Pending => {
+            return Err(BrokerError::Win32(win_ffi::Win32Error::from_code(
+                sys::ERROR_PIPE_NOT_CONNECTED,
+            )))
+        }
+    }
+    let stream = PipeHalf::new(pipe);
+    let requests = BufReader::new(stream.clone());
+    run_broker_worker(requests, stream)
+}
+
+/// Exit this process once the parent process object is signaled.
+///
+/// Best effort by design: when the parent cannot be resolved the helper keeps serving, and the
+/// normal shutdown path (the `shutdown` op, then the control pipe closing under it) still ends it.
+pub fn arm_parent_watchdog() {
+    let Ok(parent_pid) = win_ffi::ntdll::parent_pid(sys::current_process()) else {
+        return;
+    };
+    if parent_pid == 0 {
+        return;
+    }
+    let Ok(parent) = open_process(sys::SYNCHRONIZE, parent_pid) else {
+        return;
+    };
+    let armed = std::thread::Builder::new()
+        .name("dsh-broker-parent-watch".to_string())
+        .spawn(move || {
+            let _ = sys::wait_for_single(parent.handle(), sys::INFINITE);
+            // The owner is gone; nothing this helper could still do is useful.
+            std::process::exit(0);
+        });
+    // An unarmed watchdog is not fatal: the pipe closes with the owner and ends the loop.
+    drop(armed);
+}
+
+/// Where the control pipe name goes when the helper child is started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlChannel {
+    /// One extra argument pair: the flag followed by the pipe name.
+    CliArgument(&'static str),
+    /// One environment entry, for a worker whose command line belongs to another harness.
+    Environment(&'static str),
+}
+
+/// What to start as the helper child.
+#[derive(Clone, Debug)]
+pub struct BrokerWorkerSpec {
+    /// Executable to start.
+    pub program: std::path::PathBuf,
+    /// Fixed arguments, placed before the control argument.
+    pub args: Vec<String>,
+    /// Extra environment entries for the child.
+    pub env: Vec<(String, String)>,
+    /// How the pipe name reaches the child.
+    pub control: ControlChannel,
+}
+
+/// One pipe-mode spawn issued through the client.
+///
+/// Every handle in here lives in *this* process; the client duplicates them into the helper. The
+/// caller keeps ownership: `spawn_pipe` releases its duplicates as soon as the helper has answered.
+pub struct PipeSpawn<'a> {
+    /// Command line exactly as `CreateProcessW` must receive it.
+    pub command: &'a str,
+    /// Working directory; must already exist.
+    pub cwd: &'a Path,
+    /// Environment entries layered over the helper environment.
+    pub env: &'a [(String, String)],
+    /// Job handle in this process; the child is born into it through `JOB_LIST`.
+    pub job: Handle,
+    /// The three child-end stdio handles in this process.
+    pub stdio: [Handle; 3],
+    /// `CREATE_*` flags; `EXTENDED_STARTUPINFO_PRESENT` is added by the helper.
+    pub flags: u32,
+}
+
+/// A handle duplicated into the helper, released remotely when the guard is dropped.
+///
+/// `DuplicateHandle(DUPLICATE_CLOSE_SOURCE)` closes a handle that lives in the helper table, which is
+/// the only way this process can drop a duplicate it created there. Every error path goes through
+/// this guard, so a failed request cannot leave a handle behind in the helper.
+struct HandedOff {
+    target_process: Handle,
+    handle: Handle,
+}
+
+impl Drop for HandedOff {
+    fn drop(&mut self) {
+        // Already-closed is success: what matters is that the handle is gone afterwards.
+        let _ = win_ffi::process::close_remote_handle(self.target_process, self.handle);
+    }
+}
+
+/// The helper broker child, owned by one client.
+///
+/// One instance per client and one request/reply pair at a time (`&mut self`), so the handle handoff
+/// sequence - duplicate, create, close - can never interleave with another request from this side.
+pub struct BrokerClient {
+    /// Helper child process; a `Drop` that cannot reach it is stopped outright.
+    child: ChildProcess,
+    /// Reply side of the control pipe, buffered by line.
+    replies: BufReader<PipeHalf>,
+    /// Request side of the same duplex handle.
+    stream: PipeHalf,
+}
+
+impl BrokerClient {
+    /// Start one helper child and wait until it answers a `ping`.
+    ///
+    /// The child is started without any inherited handle (`bInheritHandles = FALSE`) and without a
+    /// Job: the terminal is the control pipe it creates itself, so an owner that dies closes the
+    /// channel and a watchdog thread ends the helper.
+    pub fn start(spec: BrokerWorkerSpec) -> Result<Self, BrokerError> {
+        let name = control_pipe_name();
+        let mut args = spec.args.clone();
+        let mut env = spec.env.clone();
+        match spec.control {
+            ControlChannel::CliArgument(flag) => {
+                args.push(flag.to_string());
+                args.push(name.clone());
+            }
+            ControlChannel::Environment(variable) => env.push((variable.to_string(), name.clone())),
+        }
+        let mut options = SpawnOptions::new(command_line_for(&spec.program, &args));
+        options.application_name = Some(spec.program.to_string_lossy().into_owned());
+        if !env.is_empty() {
+            let overlay: BTreeMap<String, String> = env.into_iter().collect();
+            options.environment = Some(EnvironmentBlock::from_overlay(&overlay)?);
+        }
+        let child = spawn_process(&options)?;
+        let connected = connect_before_deadline(&name, &child)?;
+        let stream = PipeHalf::new(connected);
+        let mut client = Self {
+            child,
+            replies: BufReader::new(stream.clone()),
+            stream,
+        };
+        // A helper that cannot answer is not usable; `Drop` stops it on the way out.
+        client.ping()?;
+        Ok(client)
+    }
+
+    /// Process id of the helper child.
+    pub fn pid(&self) -> u32 {
+        self.child.pid
+    }
+
+    /// Process handle of the helper child; the `DuplicateHandle` target for handoffs.
+    pub fn process_handle(&self) -> Handle {
+        self.child.process_handle()
+    }
+
+    /// True while the helper child is running.
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.wait(0), Ok(WaitOutcome::Timeout))
+    }
+
+    /// Round-trip health check: the worker loop must answer a control line.
+    pub fn ping(&mut self) -> Result<(), BrokerError> {
+        let reply = self.request_line("{\"op\":\"ping\"}")?;
+        if reply.ok {
+            return Ok(());
+        }
+        Err(BrokerError::InvalidRequest(
+            reply
+                .error
+                .unwrap_or_else(|| "the helper refused a ping".to_string()),
+        ))
+    }
+
+    /// Spawn one pipe-mode child inside `spec.job` through the helper (contract R5).
+    ///
+    /// Sequence: duplicate the job and the three child-end handles into the helper table (inheritable
+    /// for the stdio, because `HANDLE_LIST` only admits handles a child may inherit), ask for the
+    /// spawn, then drop the duplicates. The drop cannot happen earlier: the helper duplicates them
+    /// itself while `CreateProcessW` runs, and this process must stop holding the child write ends of
+    /// the stdout/stderr pipes right after, or the reader ends would never see end-of-file.
+    pub fn spawn_pipe(&mut self, spec: PipeSpawn<'_>) -> Result<BrokerReply, BrokerError> {
+        if !self.is_alive() {
+            return Err(BrokerError::InvalidRequest(
+                "the helper broker is not running".to_string(),
+            ));
+        }
+        let target_process = self.process_handle();
+        let mut handed: Vec<HandedOff> = Vec::with_capacity(4);
+        // A Job handle is not inheritable: `JOB_LIST` resolves it by value in the helper table.
+        let job_handle = hand_over(target_process, spec.job, false, &mut handed)?;
+        let mut stdio = [0i64; 3];
+        for (index, source) in spec.stdio.iter().enumerate() {
+            stdio[index] = hand_over(target_process, *source, true, &mut handed)?;
+        }
+        let request = BrokerRequest {
+            command: spec.command.to_string(),
+            cwd: Some(cwd_string(spec.cwd)?),
+            env: if spec.env.is_empty() {
+                None
+            } else {
+                Some(spec.env.iter().cloned().collect::<BTreeMap<_, _>>())
+            },
+            job_handle,
+            stdio,
+            flags: spec.flags,
+        };
+        let line = serde_json::to_string(&request)?;
+        let reply = self.request_line(&line);
+        // Success or failure, the helper is done with the handoff: release the duplicates now.
+        drop(handed);
+        reply
+    }
+
+    /// Send one line and read exactly one reply line.
+    fn request_line(&mut self, line: &str) -> Result<BrokerReply, BrokerError> {
+        self.stream.write_all(line.as_bytes())?;
+        self.stream.write_all(b"\n")?;
+        self.stream.flush()?;
+        let mut reply = String::new();
+        let read = self.replies.read_line(&mut reply)?;
+        if read == 0 {
+            return Err(BrokerError::InvalidRequest(
+                "the helper closed the control pipe".to_string(),
+            ));
+        }
+        Ok(serde_json::from_str(reply.trim())?)
+    }
+}
+
+impl Drop for BrokerClient {
+    fn drop(&mut self) {
+        // Explicit shutdown first, then a bounded wait, then a hard stop: a helper that cannot be
+        // reached must not outlive its owner.
+        let _ = self.request_line("{\"op\":\"shutdown\"}");
+        let still_running = matches!(self.child.wait(SHUTDOWN_GRACE_MS), Ok(WaitOutcome::Timeout));
+        if still_running {
+            let _ = win_ffi::process::terminate_process(self.child.process_handle(), 1);
+            let _ = self.child.wait(SHUTDOWN_GRACE_MS);
+        }
+    }
+}
+
+/// Duplicate one handle into the helper table and record it for remote release.
+fn hand_over(
+    target_process: Handle,
+    source: Handle,
+    inherit: bool,
+    handed: &mut Vec<HandedOff>,
+) -> Result<i64, BrokerError> {
+    let duplicate = win_ffi::process::duplicate_handle_into(
+        source,
+        target_process,
+        inherit,
+        sys::DUPLICATE_SAME_ACCESS,
+    )?;
+    handed.push(HandedOff {
+        target_process,
+        handle: duplicate,
+    });
+    Ok(duplicate.raw() as i64)
+}
+
+/// A fresh control pipe name for one client.
+fn control_pipe_name() -> String {
+    let id = CONTROL_PIPE_COUNTER.fetch_add(1, Ordering::SeqCst);
+    format!("{CONTROL_PIPE_PREFIX}{}-{id}", sys::current_process_id())
+}
+
+/// Command line for a helper child: the program path quoted, then the fixed arguments.
+///
+/// The arguments are the sidecar's own identifiers and test-harness flags, none of which can contain
+/// whitespace or quotes, so no argument-level quoting is applied.
+fn command_line_for(program: &Path, args: &[String]) -> String {
+    let mut line = String::with_capacity(program.as_os_str().len() + args.len() * 16 + 4);
+    line.push('"');
+    line.push_str(&program.to_string_lossy());
+    line.push('"');
+    for argument in args {
+        line.push(' ');
+        line.push_str(argument);
+    }
+    line
+}
+
+/// Connect to the helper control pipe, bounded by a deadline and by the child's liveness.
+fn connect_before_deadline(name: &str, child: &ChildProcess) -> Result<OwnedHandle, BrokerError> {
+    let deadline = Instant::now() + Duration::from_millis(CONNECT_TIMEOUT_MS);
+    loop {
+        match win_ffi::pipe::connect_to_named_pipe(name, false) {
+            Ok(handle) => return Ok(handle),
+            Err(error)
+                if error.code == sys::ERROR_FILE_NOT_FOUND || error.code == sys::ERROR_PIPE_BUSY =>
+            {
+                // The helper may have died before creating the instance: report that, do not wait
+                // out the whole deadline for a pipe that will never appear.
+                if matches!(child.wait(0), Ok(WaitOutcome::Signaled(_))) {
+                    let code = win_ffi::process::exit_code(child.process_handle())
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|_| "unknown".to_string());
+                    return Err(BrokerError::InvalidRequest(format!(
+                        "the helper broker exited before its control pipe existed (exit code {code})"
+                    )));
+                }
+                if Instant::now() >= deadline {
+                    return Err(BrokerError::InvalidRequest(format!(
+                        "the helper broker did not publish {name} in time"
+                    )));
+                }
+                std::thread::sleep(CONNECT_POLL);
+            }
+            Err(error) => return Err(BrokerError::Win32(error)),
         }
     }
 }

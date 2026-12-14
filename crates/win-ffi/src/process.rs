@@ -737,6 +737,93 @@ pub fn duplicate_handle_between(
     Ok(OwnedHandle::adopt(target))
 }
 
+/// Duplicate a handle into another process with an explicit inheritance flag.
+///
+/// The broker path needs `bInheritHandle = TRUE`: the duplicate lives in the broker table as the
+/// source for `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, and that attribute only admits handles a child
+/// may inherit. The returned handle belongs to `target_process`, not to this one, so it must be
+/// released with [`close_remote_handle`] rather than `CloseHandle`.
+pub fn duplicate_handle_into(
+    source: Handle,
+    target_process: Handle,
+    inherit: bool,
+    options: u32,
+) -> Win32Result<Handle> {
+    let mut target = Handle::NULL;
+    let ok = unsafe {
+        sys::kernel32::DuplicateHandle(
+            sys::current_process(),
+            source,
+            target_process,
+            &mut target,
+            0,
+            if inherit { sys::TRUE } else { sys::FALSE },
+            options,
+        )
+    };
+    if ok == sys::FALSE {
+        return Err(Win32Error::last_error());
+    }
+    Ok(target)
+}
+
+/// Close one handle that lives in another process handle table.
+///
+/// `DuplicateHandle` with `DUPLICATE_CLOSE_SOURCE` is the documented way to drop a handle created
+/// in a foreign table; the throwaway target the call also produces is closed immediately. A handle
+/// that is already gone reports `ERROR_INVALID_HANDLE`, which is treated as success: the caller
+/// wants the handle gone, not a report about who removed it first.
+pub fn close_remote_handle(target_process: Handle, handle: Handle) -> Win32Result<()> {
+    if !handle.is_valid() {
+        return Ok(());
+    }
+    let mut discarded = Handle::NULL;
+    let ok = unsafe {
+        sys::kernel32::DuplicateHandle(
+            target_process,
+            handle,
+            sys::current_process(),
+            &mut discarded,
+            0,
+            sys::FALSE,
+            sys::DUPLICATE_CLOSE_SOURCE,
+        )
+    };
+    if ok == sys::FALSE {
+        let error = Win32Error::last_error();
+        if error.code == sys::ERROR_INVALID_HANDLE {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    if discarded.is_valid() {
+        unsafe {
+            sys::kernel32::CloseHandle(discarded);
+        }
+    }
+    Ok(())
+}
+
+/// True when `pid` still names the process object `expected` describes (contract R6).
+///
+/// A pid is reusable, so every action aimed at a pid - a console control event, a wait, a
+/// termination - has to prove it still means the process the caller booked. The comparison covers
+/// the kernel sequence number and the creation time; both are stable for one process object and
+/// change for a recycled pid. An unreadable identity - the process is gone, or the access is
+/// denied - is reported as a mismatch, which makes the caller skip that pid instead of acting on it.
+pub fn identity_matches(pid: u32, expected: ProcessIdentity) -> bool {
+    if pid == 0 || pid != expected.pid {
+        return false;
+    }
+    match process_identity(pid) {
+        Ok(actual) => {
+            actual.process_seq == expected.process_seq
+                && actual.creation_time_100ns == expected.creation_time_100ns
+        }
+        Err(_) => false,
+    }
+}
+
 /// Set handle inheritance flags.
 pub fn set_handle_information(handle: Handle, mask: u32, flags: u32) -> Win32Result<()> {
     let ok = unsafe { sys::kernel32::SetHandleInformation(handle, mask, flags) };

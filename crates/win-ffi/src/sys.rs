@@ -4,6 +4,12 @@
 //! import libraries, no MSVC toolchain and no C compiler. This module stays data-only plus
 //! handle-ownership helpers; behaviour lives in the sibling modules (`job`, `process`, `pipe`, ...).
 //!
+//! One deliberate exception: `winsqlite3.dll` is *not* import-linked. It is loaded at first use
+//! with `LoadLibraryExW(.., LOAD_LIBRARY_SEARCH_SYSTEM32)` and its 26 exports are resolved with
+//! `GetProcAddress` (see the `winsqlite3` module at the bottom of this file and `crate::sqlite`).
+//! A raw-dylib import would let the loader pick the module by search order before the process can
+//! prove which file it got.
+//!
 //! Redline: job-limit constants for breakaway (`JOB_OBJECT_LIMIT_BREAKAWAY_OK`,
 //! `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`) and `JOB_OBJECT_LIMIT_JOB_TIME` are deliberately
 //! absent. Sidecar jobs must never be able to leave their tree, and leases are wall-clock
@@ -752,8 +758,6 @@ pub const JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS: usize = 8;
 pub const JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT: usize = 9;
 /// `JOB_OBJECT_MSG_JOB_MEMORY_LIMIT`.
 pub const JOB_OBJECT_MSG_JOB_MEMORY_LIMIT: usize = 10;
-/// `JOB_OBJECT_MSG_JOB_TIME_LIMIT`.
-pub const JOB_OBJECT_MSG_JOB_TIME_LIMIT: usize = 11;
 
 // ------------------------------------------------------------ processes ----
 
@@ -817,6 +821,19 @@ pub const HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = 0x2;
 pub const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
 /// `DUPLICATE_SAME_ACCESS`.
 pub const DUPLICATE_SAME_ACCESS: u32 = 0x2;
+/// `PROCESS_DUP_HANDLE`: required to duplicate a handle into another process.
+pub const PROCESS_DUP_HANDLE: u32 = 0x0040;
+
+/// `LOAD_LIBRARY_SEARCH_SYSTEM32`: search only `%SystemRoot%\\System32` for a bare module name.
+///
+/// The value is only honoured while the module search policy accepts explicit flags; the SQLite
+/// load treats a load that does not end up in `System32` as a failure rather than retrying without
+/// the flag.
+pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+/// `ERROR_MOD_NOT_FOUND`.
+pub const ERROR_MOD_NOT_FOUND: u32 = 126;
+/// `ERROR_PROC_NOT_FOUND`.
+pub const ERROR_PROC_NOT_FOUND: u32 = 127;
 
 /// `WAIT_OBJECT_0`.
 pub const WAIT_OBJECT_0: u32 = 0;
@@ -1389,6 +1406,14 @@ pub mod kernel32 {
         pub fn GetEnvironmentStringsW() -> *mut u16;
         /// Release the environment block.
         pub fn FreeEnvironmentStringsW(penv: *mut u16) -> BOOL;
+        /// Load one module with explicit search flags; `NULL` on failure.
+        pub fn LoadLibraryExW(lpLibFileName: *const u16, hFile: Handle, dwFlags: u32) -> Handle;
+        /// Release one module reference taken by `LoadLibraryExW`.
+        pub fn FreeLibrary(hModule: Handle) -> BOOL;
+        /// Resolve one exported function by ANSI name.
+        pub fn GetProcAddress(hModule: Handle, lpProcName: *const u8) -> *mut c_void;
+        /// Full path of the file a module was loaded from.
+        pub fn GetModuleFileNameW(hModule: Handle, lpFilename: *mut u16, nSize: u32) -> u32;
     }
 }
 
@@ -1510,65 +1535,96 @@ pub mod iphlpapi {
     }
 }
 
-/// `winsqlite3.dll` imports.
+/// `winsqlite3.dll` ABI: function-pointer types, not imports.
+///
+/// The module is loaded at first use (see `crate::sqlite`) so the process can force
+/// `LOAD_LIBRARY_SEARCH_SYSTEM32` and then prove with `GetModuleFileNameW` that the answering file
+/// really is the `System32` copy before the first SQLite call. A `#[link]` import block would
+/// resolve the module while the process starts, before either guarantee exists.
+///
+/// The aliases below are exactly the 26 exports the safe wrapper calls. Each one is resolved by
+/// name at load time, so a missing export is reported as a named error instead of a load failure
+/// of the whole process.
 pub mod winsqlite3 {
     use super::*;
 
-    #[link(name = "winsqlite3", kind = "raw-dylib")]
-    extern "C" {
-        /// Open a connection.
-        pub fn sqlite3_open_v2(filename: *const i8, ppDb: *mut *mut sqlite3, flags: i32, zVfs: *const i8) -> i32;
-        /// Close a connection (deferred until statements finalize).
-        pub fn sqlite3_close_v2(db: *mut sqlite3) -> i32;
-        /// Execute one or more statements.
-        pub fn sqlite3_exec(db: *mut sqlite3, sql: *const i8, callback: *const c_void, arg: *mut c_void, errmsg: *mut *mut i8) -> i32;
-        /// Compile the first statement of `sql`.
-        pub fn sqlite3_prepare_v2(db: *mut sqlite3, zSql: *const i8, nByte: i32, ppStmt: *mut *mut sqlite3_stmt, pzTail: *mut *const i8) -> i32;
-        /// Bind a 64-bit integer.
-        pub fn sqlite3_bind_int64(stmt: *mut sqlite3_stmt, index: i32, value: i64) -> i32;
-        /// Bind an integer.
-        pub fn sqlite3_bind_int(stmt: *mut sqlite3_stmt, index: i32, value: i32) -> i32;
-        /// Bind a double.
-        pub fn sqlite3_bind_double(stmt: *mut sqlite3_stmt, index: i32, value: f64) -> i32;
-        /// Bind UTF-8 text; `destructor` is `SQLITE_TRANSIENT` to copy immediately.
-        pub fn sqlite3_bind_text(stmt: *mut sqlite3_stmt, index: i32, value: *const i8, len: i32, destructor: isize) -> i32;
-        /// Bind a blob.
-        pub fn sqlite3_bind_blob(stmt: *mut sqlite3_stmt, index: i32, value: *const c_void, len: i32, destructor: isize) -> i32;
-        /// Bind NULL.
-        pub fn sqlite3_bind_null(stmt: *mut sqlite3_stmt, index: i32) -> i32;
-        /// Advance to the next row.
-        pub fn sqlite3_step(stmt: *mut sqlite3_stmt) -> i32;
-        /// Reset a statement so it can run again.
-        pub fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> i32;
-        /// Integer column value.
-        pub fn sqlite3_column_int64(stmt: *mut sqlite3_stmt, column: i32) -> i64;
-        /// Double column value.
-        pub fn sqlite3_column_double(stmt: *mut sqlite3_stmt, column: i32) -> f64;
-        /// UTF-8 text column value, valid until the next step/finalize.
-        pub fn sqlite3_column_text(stmt: *mut sqlite3_stmt, column: i32) -> *const i8;
-        /// Blob column value.
-        pub fn sqlite3_column_blob(stmt: *mut sqlite3_stmt, column: i32) -> *const c_void;
-        /// Size of a text or blob column.
-        pub fn sqlite3_column_bytes(stmt: *mut sqlite3_stmt, column: i32) -> i32;
-        /// Column storage class (`SQLITE_INTEGER`, ...).
-        pub fn sqlite3_column_type(stmt: *mut sqlite3_stmt, column: i32) -> i32;
-        /// Column count of the prepared statement.
-        pub fn sqlite3_column_count(stmt: *mut sqlite3_stmt) -> i32;
-        /// Column name.
-        pub fn sqlite3_column_name(stmt: *mut sqlite3_stmt, column: i32) -> *const i8;
-        /// Destroy a prepared statement.
-        pub fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> i32;
-        /// Latest error message for a connection.
-        pub fn sqlite3_errmsg(db: *mut sqlite3) -> *const i8;
-        /// Rows changed by the most recent statement.
-        pub fn sqlite3_changes(db: *mut sqlite3) -> i32;
-        /// Busy timeout in milliseconds.
-        pub fn sqlite3_busy_timeout(db: *mut sqlite3, ms: i32) -> i32;
-        /// Library version string.
-        pub fn sqlite3_libversion() -> *const i8;
-        /// Free memory owned by SQLite.
-        pub fn sqlite3_free(ptr: *mut c_void);
-    }
+    /// `sqlite3_open_v2`.
+    pub type FnOpenV2 =
+        unsafe extern "C" fn(filename: *const i8, ppDb: *mut *mut sqlite3, flags: i32, zVfs: *const i8) -> i32;
+    /// `sqlite3_close_v2` (deferred until the last statement finalizes).
+    pub type FnCloseV2 = unsafe extern "C" fn(db: *mut sqlite3) -> i32;
+    /// `sqlite3_exec`.
+    pub type FnExec = unsafe extern "C" fn(
+        db: *mut sqlite3,
+        sql: *const i8,
+        callback: *const c_void,
+        arg: *mut c_void,
+        errmsg: *mut *mut i8,
+    ) -> i32;
+    /// `sqlite3_prepare_v2`.
+    pub type FnPrepareV2 = unsafe extern "C" fn(
+        db: *mut sqlite3,
+        zSql: *const i8,
+        nByte: i32,
+        ppStmt: *mut *mut sqlite3_stmt,
+        pzTail: *mut *const i8,
+    ) -> i32;
+    /// `sqlite3_bind_int64`.
+    pub type FnBindInt64 = unsafe extern "C" fn(stmt: *mut sqlite3_stmt, index: i32, value: i64) -> i32;
+    /// `sqlite3_bind_int`.
+    pub type FnBindInt = unsafe extern "C" fn(stmt: *mut sqlite3_stmt, index: i32, value: i32) -> i32;
+    /// `sqlite3_bind_double`.
+    pub type FnBindDouble = unsafe extern "C" fn(stmt: *mut sqlite3_stmt, index: i32, value: f64) -> i32;
+    /// `sqlite3_bind_text`; `destructor` is `SQLITE_TRANSIENT` to copy immediately.
+    pub type FnBindText = unsafe extern "C" fn(
+        stmt: *mut sqlite3_stmt,
+        index: i32,
+        value: *const i8,
+        len: i32,
+        destructor: isize,
+    ) -> i32;
+    /// `sqlite3_bind_blob`.
+    pub type FnBindBlob = unsafe extern "C" fn(
+        stmt: *mut sqlite3_stmt,
+        index: i32,
+        value: *const c_void,
+        len: i32,
+        destructor: isize,
+    ) -> i32;
+    /// `sqlite3_bind_null`.
+    pub type FnBindNull = unsafe extern "C" fn(stmt: *mut sqlite3_stmt, index: i32) -> i32;
+    /// `sqlite3_step`.
+    pub type FnStep = unsafe extern "C" fn(stmt: *mut sqlite3_stmt) -> i32;
+    /// `sqlite3_reset`.
+    pub type FnReset = unsafe extern "C" fn(stmt: *mut sqlite3_stmt) -> i32;
+    /// `sqlite3_column_int64`.
+    pub type FnColumnInt64 = unsafe extern "C" fn(stmt: *mut sqlite3_stmt, column: i32) -> i64;
+    /// `sqlite3_column_double`.
+    pub type FnColumnDouble = unsafe extern "C" fn(stmt: *mut sqlite3_stmt, column: i32) -> f64;
+    /// `sqlite3_column_text` (valid until the next step or finalize).
+    pub type FnColumnText = unsafe extern "C" fn(stmt: *mut sqlite3_stmt, column: i32) -> *const i8;
+    /// `sqlite3_column_blob`.
+    pub type FnColumnBlob = unsafe extern "C" fn(stmt: *mut sqlite3_stmt, column: i32) -> *const c_void;
+    /// `sqlite3_column_bytes`.
+    pub type FnColumnBytes = unsafe extern "C" fn(stmt: *mut sqlite3_stmt, column: i32) -> i32;
+    /// `sqlite3_column_type`.
+    pub type FnColumnType = unsafe extern "C" fn(stmt: *mut sqlite3_stmt, column: i32) -> i32;
+    /// `sqlite3_column_count`.
+    pub type FnColumnCount = unsafe extern "C" fn(stmt: *mut sqlite3_stmt) -> i32;
+    /// `sqlite3_column_name`.
+    pub type FnColumnName = unsafe extern "C" fn(stmt: *mut sqlite3_stmt, column: i32) -> *const i8;
+    /// `sqlite3_finalize`.
+    pub type FnFinalize = unsafe extern "C" fn(stmt: *mut sqlite3_stmt) -> i32;
+    /// `sqlite3_errmsg`.
+    pub type FnErrmsg = unsafe extern "C" fn(db: *mut sqlite3) -> *const i8;
+    /// `sqlite3_changes`.
+    pub type FnChanges = unsafe extern "C" fn(db: *mut sqlite3) -> i32;
+    /// `sqlite3_busy_timeout`.
+    pub type FnBusyTimeout = unsafe extern "C" fn(db: *mut sqlite3, ms: i32) -> i32;
+    /// `sqlite3_libversion`.
+    pub type FnLibversion = unsafe extern "C" fn() -> *const i8;
+    /// `sqlite3_free`.
+    pub type FnFree = unsafe extern "C" fn(ptr: *mut c_void);
 }
 
 // ------------------------------------------------------- safe wrappers ----

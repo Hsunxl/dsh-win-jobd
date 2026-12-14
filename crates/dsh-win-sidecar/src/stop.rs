@@ -144,13 +144,15 @@ pub fn run_stop(
     let started = Instant::now();
     let mut stages: Vec<StopStage> = Vec::new();
     // Snapshot the tree before signalling: after termination the pids leave the process table,
-    // so they have to be collected while the tree is still alive.
-    let tree_pids = win_ffi::snapshot::process_tree_pids(runtime.root_pid);
+    // so they have to be collected while the tree is still alive. Every member carries the
+    // identity triple read at this moment, which is what the later wait compares against
+    // (contract R6); a pid that cannot be identified is not collected at all.
+    let tree = win_ffi::snapshot::process_tree_members(runtime.root_pid, runtime.identity);
 
     // Stage 1: signal the tree, politely.
     let signal_started = Instant::now();
     let signal_ok = match runtime.mode {
-        JobMode::Pipe => signal_pipe_group(runtime.root_pid),
+        JobMode::Pipe => signal_pipe_group(runtime.root_pid, runtime.identity),
         JobMode::Conpty => signal_conpty_input(&runtime),
     };
     stages.push(StopStage {
@@ -195,9 +197,9 @@ pub fn run_stop(
         }
         // Claim settlement first: the log monitor settles on process exit, and it must not win
         // the race while this stage still runs. Only then prove the handles were released.
-        if !tree_pids.is_empty() {
+        if !tree.is_empty() {
             let release_started = Instant::now();
-            let released = win_ffi::snapshot::wait_processes_gone(&tree_pids, 1_200).unwrap_or(false);
+            let released = win_ffi::snapshot::wait_members_gone(&tree, 1_200).unwrap_or(false);
             stages.push(StopStage {
                 stage: "handle_release".to_string(),
                 ok: released,
@@ -280,12 +282,20 @@ pub fn run_stop(
     })
 }
 
-/// `CTRL_BREAK_EVENT` to the root process group (contract R4).
+/// `CTRL_BREAK_EVENT` to the root process group (contract R4), after re-proving the target.
 ///
 /// The Ctrl-C form is deliberately absent: that console control event cannot be scoped to a
 /// non-zero process group, so it would interrupt the sidecar itself.
-fn signal_pipe_group(root_pid: u32) -> bool {
+///
+/// Contract R6: the group id is a pid, and a pid is reusable. The event is delivered only when the
+/// kernel still reports the booked `(pid, process_seq, creation_time)` triple; a mismatch or an
+/// unreadable identity returns `false` (the stop then relies on the sweep) instead of signalling a
+/// process that merely inherited the pid.
+fn signal_pipe_group(root_pid: u32, expected: win_ffi::process::ProcessIdentity) -> bool {
     if root_pid == 0 {
+        return false;
+    }
+    if !win_ffi::process::identity_matches(root_pid, expected) {
         return false;
     }
     unsafe {
@@ -448,4 +458,33 @@ pub fn spawn_detached_disposer(
 /// Shared flag used by the accept loop and the pipe threads to stop on Ctrl-C.
 pub fn request_shutdown(flag: &AtomicBool) {
     flag.store(true, Ordering::SeqCst);
+}
+
+/// Console control handler that swallows the two keyboard events a stray console can deliver.
+///
+/// It returns `TRUE` for `CTRL_C_EVENT` and `CTRL_BREAK_EVENT`, which marks the event handled and
+/// suppresses the default action (terminating the process). Every other event returns `FALSE`, so
+/// console close, logoff and shutdown still reach the default handler.
+///
+/// One process may install several handlers and the most recently installed one runs first, so this
+/// can sit on top of a graceful-shutdown handler: a stray keyboard event is absorbed here while the
+/// shutdown path keeps seeing its own events.
+unsafe extern "system" fn ignore_ctrl_handler(event: u32) -> sys::BOOL {
+    if event == sys::CTRL_C_EVENT || event == sys::CTRL_BREAK_EVENT {
+        sys::TRUE
+    } else {
+        sys::FALSE
+    }
+}
+
+/// Install [`ignore_ctrl_handler`] for the current process.
+///
+/// Returns `false` when `SetConsoleCtrlHandler` rejects the handler (a process without a console
+/// still accepts a handler; the failure is reported instead of being hidden). Call it once during
+/// startup of any process that must survive a console control event aimed at its console: the
+/// sidecar itself and the helper broker child.
+pub fn install_ctrl_handler() -> bool {
+    unsafe {
+        sys::kernel32::SetConsoleCtrlHandler(Some(ignore_ctrl_handler), sys::TRUE) != sys::FALSE
+    }
 }
