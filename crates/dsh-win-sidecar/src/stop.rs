@@ -1,0 +1,390 @@
+//! Three-stage shutdown: signal -> IOCP `ACTIVE_PROCESS_ZERO` -> two-pass Sweep-and-Gate.
+//!
+//! Contract R2: the job handle is never waited on. The hub wakes this path when the kernel reports
+//! `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO (4)` for the job completion key.
+//!
+//! Contract R4: a signal is `CTRL_BREAK_EVENT` to a non-zero process group in pipe mode, and a
+//! single `0x03` byte on the ConPTY input pipe. The Ctrl-C form is never generated here: that
+//! event type cannot be scoped to a process group and would reach the sidecar itself.
+//!
+//! A stop that cannot prove `ActiveProcesses == 0` inside the budget leaves the row `uncertain`,
+//! quarantines its `cwd_norm` (contract §6) and hands the Job to a detached disposer thread.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sidecar_proto::{ErrorCode, JobMode, JobState, JsonRpcError, StopStage};
+use win_ffi::job::{self, JOBOBJECT_EXTENDED_LIMIT_INFORMATION};
+use win_ffi::pipe::IoStatus;
+use win_ffi::sys;
+
+use crate::dispatch::{registry_to_rpc, rpc_error};
+use crate::hub::NotificationHub;
+use crate::registry::{Registry, Transition};
+use crate::session::{JobRuntime, Session};
+
+/// How long a detached disposer keeps trying before it gives up and leaves the row `uncertain`.
+pub const DISPOSER_BUDGET_MS: u64 = 600_000;
+
+/// One stop request, from `stop_job` or from the quota path.
+#[derive(Debug, Clone)]
+pub struct StopRequest {
+    /// Target job.
+    pub job_id: String,
+    /// A user stop always wins (contract §6).
+    pub forced: bool,
+    /// Fencing CAS for non-forced stops.
+    pub expected_fencing_token: Option<u64>,
+    /// Reason recorded in the event payload.
+    pub reason: Option<String>,
+    /// `failure_class` to store on settlement (`quota`, `user_stop`, ...).
+    pub failure_class: Option<String>,
+    /// Event written before the `stopping` transition (quota evidence).
+    pub pre_event: Option<(String, String)>,
+}
+
+/// What the caller reports back over the wire.
+#[derive(Debug, Clone)]
+pub struct StopOutcome {
+    /// Final state after the attempt.
+    pub state: JobState,
+    /// `ActiveProcesses` observed after teardown.
+    pub active_processes_after: u32,
+    /// Stage log.
+    pub stages: Vec<StopStage>,
+}
+
+/// Run the three-stage stop for one job.
+pub fn run_stop(
+    session: &Arc<Session>,
+    request: StopRequest,
+) -> Result<StopOutcome, JsonRpcError> {
+    let job_id = request.job_id.clone();
+    let row = session
+        .registry()
+        .get_job(&job_id)
+        .map_err(registry_to_rpc)?
+        .ok_or_else(|| rpc_error(ErrorCode::JobNotFound, format!("no job {job_id}")))?;
+
+    // Idempotent: a settled row needs no teardown, and re-reporting is friendlier than failing.
+    if row.state.is_terminal() {
+        return Ok(StopOutcome {
+            state: row.state,
+            active_processes_after: 0,
+            stages: Vec::new(),
+        });
+    }
+
+    if let Some((kind, payload)) = request.pre_event.as_ref() {
+        session
+            .registry()
+            .record_event(&job_id, kind, payload, crate::unix_ms_now())
+            .map_err(registry_to_rpc)?;
+    }
+
+    // Stage 0: persist `stopping` (with the fencing CAS for a non-forced stop).
+    let expected = if request.forced {
+        None
+    } else {
+        request.expected_fencing_token
+    };
+    let payload = serde_json::json!({
+        "forced": request.forced,
+        "reason": request.reason,
+    })
+    .to_string();
+    let stopping = session
+        .registry()
+        .apply(Transition {
+            job_id: job_id.clone(),
+            expected_fencing_token: expected,
+            bump_fencing_token: true,
+            state: JobState::Stopping,
+            exit_code: None,
+            failure_class: request.failure_class.clone(),
+            incident_receipt_path: None,
+            settle: false,
+            event_kind: "stopping".to_string(),
+            event_payload_json: payload,
+            now_ms: crate::unix_ms_now(),
+        })
+        .map_err(registry_to_rpc)?;
+
+    let Some(runtime) = session.runtime(&job_id) else {
+        // The row survived a sidecar restart: no Job handle exists, so the tree cannot be gated.
+        let settled = session
+            .registry()
+            .apply(Transition {
+                job_id: job_id.clone(),
+                expected_fencing_token: None,
+                bump_fencing_token: true,
+                state: JobState::Cancelled,
+                exit_code: None,
+                failure_class: Some("runtime_missing".to_string()),
+                incident_receipt_path: None,
+                settle: true,
+                event_kind: "settled".to_string(),
+                event_payload_json: serde_json::json!({
+                    "state": "cancelled",
+                    "notes": "no live job handle after restart; verify with reconcile",
+                })
+                .to_string(),
+                now_ms: crate::unix_ms_now(),
+            })
+            .map_err(registry_to_rpc)?;
+        return Ok(StopOutcome {
+            state: settled.state,
+            active_processes_after: 0,
+            stages: Vec::new(),
+        });
+    };
+
+    let budget = Duration::from_millis(session.config().stop_budget_ms.max(1));
+    let started = Instant::now();
+    let mut stages: Vec<StopStage> = Vec::new();
+
+    // Stage 1: signal the tree, politely.
+    let signal_started = Instant::now();
+    let signal_ok = match runtime.mode {
+        JobMode::Pipe => signal_pipe_group(runtime.root_pid),
+        JobMode::Conpty => signal_conpty_input(&runtime),
+    };
+    stages.push(StopStage {
+        stage: "signal".to_string(),
+        ok: signal_ok,
+        elapsed_ms: signal_started.elapsed().as_millis() as u64,
+    });
+
+    // Stage 2: wait for the kernel to prove the tree is empty, through the completion port.
+    let wait_started = Instant::now();
+    let remaining = budget.saturating_sub(started.elapsed());
+    let iocp_ok = runtime.active_processes() == 0
+        || session
+            .hub()
+            .wait_active_zero(runtime.notification_key, remaining);
+    stages.push(StopStage {
+        stage: "iocp_wait".to_string(),
+        ok: iocp_ok,
+        elapsed_ms: wait_started.elapsed().as_millis() as u64,
+    });
+
+    // Stage 3: two rounds of Sweep-and-Gate (ActiveProcessLimit=0, then TerminateJobObject).
+    let sweep_started = Instant::now();
+    let active_after = sweep_and_gate(&runtime, &budget, started);
+    stages.push(StopStage {
+        stage: "sweep_and_gate".to_string(),
+        ok: active_after == 0,
+        elapsed_ms: sweep_started.elapsed().as_millis() as u64,
+    });
+
+    if active_after == 0 {
+        let console = runtime.take_conpty_console();
+        if let Some(console) = console {
+            session.backend().close_conpty(console);
+        }
+        if !runtime.claim_settlement() {
+            return Ok(StopOutcome {
+                state: JobState::Cancelled,
+                active_processes_after: 0,
+                stages,
+            });
+        }
+        let settled = session
+            .registry()
+            .apply(Transition {
+                job_id: job_id.clone(),
+                expected_fencing_token: None,
+                bump_fencing_token: true,
+                state: JobState::Cancelled,
+                exit_code: None,
+                failure_class: request.failure_class.clone(),
+                incident_receipt_path: None,
+                settle: true,
+                event_kind: "settled".to_string(),
+                event_payload_json: serde_json::json!({
+                    "state": "cancelled",
+                    "active_processes_after": 0,
+                    "forced": request.forced,
+                    "reason": request.reason,
+                    "stages": stages.iter().map(|stage| stage.stage.as_str()).collect::<Vec<_>>(),
+                })
+                .to_string(),
+                now_ms: crate::unix_ms_now(),
+            })
+            .map_err(registry_to_rpc)?;
+        session.hub().unregister(runtime.notification_key);
+        session.remove_runtime(&job_id);
+        return Ok(StopOutcome {
+            state: settled.state,
+            active_processes_after: 0,
+            stages,
+        });
+    }
+
+    // Budget exceeded: the row becomes `uncertain`, which quarantines `cwd_norm` until the
+    // detached disposer proves the tree is gone.
+    let disposer_started = Instant::now();
+    session
+        .registry()
+        .apply(Transition {
+            job_id: job_id.clone(),
+            expected_fencing_token: None,
+            bump_fencing_token: true,
+            state: JobState::Uncertain,
+            exit_code: None,
+            failure_class: Some("stop_budget_exceeded".to_string()),
+            incident_receipt_path: None,
+            settle: false,
+            event_kind: "uncertain".to_string(),
+            event_payload_json: serde_json::json!({
+                "active_processes_after": active_after,
+                "fencing_token": stopping.fencing_token,
+                "cwd_norm_quarantined": true,
+                "reason": request.reason,
+            })
+            .to_string(),
+            now_ms: crate::unix_ms_now(),
+        })
+        .map_err(registry_to_rpc)?;
+
+    let disposer_started_ok = spawn_detached_disposer(
+        Arc::clone(session.registry()),
+        Arc::clone(session.hub()),
+        Arc::clone(&runtime),
+    );
+    stages.push(StopStage {
+        stage: "detached_disposer".to_string(),
+        ok: disposer_started_ok,
+        elapsed_ms: disposer_started.elapsed().as_millis() as u64,
+    });
+
+    Ok(StopOutcome {
+        state: JobState::Uncertain,
+        active_processes_after: active_after,
+        stages,
+    })
+}
+
+/// `CTRL_BREAK_EVENT` to the root process group (contract R4).
+///
+/// The Ctrl-C form is deliberately absent: that console control event cannot be scoped to a
+/// non-zero process group, so it would interrupt the sidecar itself.
+fn signal_pipe_group(root_pid: u32) -> bool {
+    if root_pid == 0 {
+        return false;
+    }
+    unsafe {
+        sys::kernel32::GenerateConsoleCtrlEvent(sys::CTRL_BREAK_EVENT, root_pid) != sys::FALSE
+    }
+}
+
+/// Write a single `0x03` (ETX) byte to the ConPTY input pipe (contract R4).
+fn signal_conpty_input(runtime: &JobRuntime) -> bool {
+    let guard = match runtime.conpty_input.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let Some(handle) = guard.as_ref() else {
+        return false;
+    };
+    matches!(
+        win_ffi::pipe::write(handle.handle(), &[0x03], None),
+        Ok(IoStatus::Complete(1))
+    )
+}
+
+/// Two rounds of Sweep-and-Gate; returns the process count observed after the sweep.
+fn sweep_and_gate(runtime: &JobRuntime, budget: &Duration, started: Instant) -> u32 {
+    let mut active = runtime.active_processes();
+    for _round in 0..2 {
+        if active == 0 {
+            return 0;
+        }
+        let _ = gate_active_process_limit_zero(runtime);
+        let _ = runtime.job.terminate(1);
+        let remaining = budget.saturating_sub(started.elapsed());
+        active = poll_until_zero(runtime, remaining);
+    }
+    active
+}
+
+/// `SetInformationJobObject(ActiveProcessLimit = 0)`: the gate half of Sweep-and-Gate.
+fn gate_active_process_limit_zero(runtime: &JobRuntime) -> Result<(), String> {
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::new();
+    info.BasicLimitInformation.LimitFlags =
+        sys::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | sys::JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    info.BasicLimitInformation.ActiveProcessLimit = 0;
+    job::set_extended_limit(runtime.job.handle(), &info).map_err(|error| error.to_string())
+}
+
+/// Poll `ActiveProcesses` until it is zero or `budget` runs out.
+fn poll_until_zero(runtime: &JobRuntime, budget: Duration) -> u32 {
+    let deadline = Instant::now() + budget;
+    loop {
+        let active = runtime.active_processes();
+        if active == 0 || Instant::now() >= deadline {
+            return active;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Detached Disposer: keeps the Job alive, re-gates it, and only lifts the quarantine once the
+/// kernel proves the tree is empty.
+pub fn spawn_detached_disposer(
+    registry: Arc<Registry>,
+    hub: Arc<NotificationHub>,
+    runtime: Arc<JobRuntime>,
+) -> bool {
+    let job_id = runtime.job_id.clone();
+    let started = Instant::now();
+    let spawned = std::thread::Builder::new()
+        .name(format!("dsh-disposer-{}", &job_id[..job_id.len().min(8)]))
+        .spawn(move || {
+            let budget = Duration::from_millis(DISPOSER_BUDGET_MS);
+            let mut proven = false;
+            while started.elapsed() < budget {
+                let _ = gate_active_process_limit_zero(&runtime);
+                let _ = runtime.job.terminate(1);
+                if runtime.active_processes() == 0 {
+                    proven = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let now = crate::unix_ms_now();
+            if proven && runtime.claim_settlement() {
+                let payload = serde_json::json!({
+                    "state": "cancelled",
+                    "proven_active_processes_zero": true,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "quarantine_lifted": true,
+                })
+                .to_string();
+                let _ = registry.apply(Transition {
+                    job_id: job_id.clone(),
+                    expected_fencing_token: None,
+                    bump_fencing_token: true,
+                    state: JobState::Cancelled,
+                    exit_code: None,
+                    failure_class: None,
+                    incident_receipt_path: None,
+                    settle: true,
+                    event_kind: "disposer_settled".to_string(),
+                    event_payload_json: payload,
+                    now_ms: now,
+                });
+                hub.unregister(runtime.notification_key);
+            }
+            // Dropping the pseudo console here closes it on this disposer thread (never blocking a
+            // request thread).
+            let _ = runtime.take_conpty_console();
+        });
+    spawned.is_ok()
+}
+
+/// Shared flag used by the accept loop and the pipe threads to stop on Ctrl-C.
+pub fn request_shutdown(flag: &AtomicBool) {
+    flag.store(true, Ordering::SeqCst);
+}
