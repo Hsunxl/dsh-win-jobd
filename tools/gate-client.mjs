@@ -855,7 +855,7 @@ async function gateG3(ctx) {
   const cwd = path.join(ctx.tmpRoot, 'g3-cwd');
   fs.mkdirSync(cwd, { recursive: true });
   const logPath = path.join(ctx.logsDir, 'g3-flood.log');
-  const command = 'cmd /c for /L %i in (1,1,200000) do @echo 0123456789012345678901234567890123456789';
+  const command = 'cmd /c for /L %i in (1,1,100000000) do @echo 0123456789012345678901234567890123456789';
   let job;
   try {
     job = await ctx.client.startJob(jobParams(ctx, {

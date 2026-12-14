@@ -143,6 +143,9 @@ pub fn run_stop(
     let budget = Duration::from_millis(session.config().stop_budget_ms.max(1));
     let started = Instant::now();
     let mut stages: Vec<StopStage> = Vec::new();
+    // Snapshot the tree before signalling: after termination the pids leave the process table,
+    // so they have to be collected while the tree is still alive.
+    let tree_pids = win_ffi::snapshot::process_tree_pids(runtime.root_pid);
 
     // Stage 1: signal the tree, politely.
     let signal_started = Instant::now();
@@ -177,6 +180,19 @@ pub fn run_stop(
         ok: active_after == 0,
         elapsed_ms: sweep_started.elapsed().as_millis() as u64,
     });
+
+    // Stage 4: prove the terminated processes released their handles. `ActiveProcesses == 0`
+    // only reports that they exited; their directory handles can outlive that by ~150ms, which
+    // makes an immediate removal of the job working directory fail with a sharing error.
+    if active_after == 0 && !tree_pids.is_empty() {
+        let release_started = Instant::now();
+        let released = win_ffi::snapshot::wait_processes_gone(&tree_pids, 1_200).unwrap_or(false);
+        stages.push(StopStage {
+            stage: "handle_release".to_string(),
+            ok: released,
+            elapsed_ms: release_started.elapsed().as_millis() as u64,
+        });
+    }
 
     if active_after == 0 {
         let console = runtime.take_conpty_console();
