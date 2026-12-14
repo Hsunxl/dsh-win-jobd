@@ -1,0 +1,86 @@
+# Sidecar contract v1 (frozen)
+
+Everything in this file is wire-visible. Changing a name, code, or state here is a breaking change.
+
+## 1. Transport
+
+- Named pipe `\\.\pipe\dsh-win-sidecar-v1-<owner-hash>-<profile-hash8>`; `DSH_SIDECAR_PIPE` overrides it (tests).
+- Server: `PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED`; primary listener adds `FILE_FLAG_FIRST_PIPE_INSTANCE`;
+  `PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS (0x8)`.
+- Security: `SECURITY_ATTRIBUTES { bInheritHandle: 0, lpSecurityDescriptor: SDDL "D:P(A;;GA;;;OW)(A;;GA;;;SY)" }`
+  (owner + local system only).
+- Framing: `u32` little-endian payload length, then UTF-8 JSON-RPC 2.0; payload `<= 4_194_304` bytes.
+
+## 2. Handshake
+
+First frame must be `hello`. Token source: `%LOCALAPPDATA%\dsh-win-sidecar\<profile-hash8>\sidecar.lock.json`
+with `{pid, process_seq, pipe, token_hex, proto_version: 1}`; `token_hex` is 32 CSPRNG bytes, lowercase hex.
+Comparison is constant-time. Wrong token -> `ERR_UNAUTHENTICATED` (-32001) and the connection closes.
+Wrong `proto_version` -> `ERR_UNSUPPORTED_PROTO` (-32002).
+
+## 3. Error codes
+
+| code | name | meaning |
+| --- | --- | --- |
+| -32700 | ERR_PARSE | malformed JSON |
+| -32600 | ERR_INVALID_REQUEST | not a JSON-RPC request |
+| -32601 | ERR_METHOD_NOT_FOUND | unknown method |
+| -32001 | ERR_UNAUTHENTICATED | hello not done / bad token |
+| -32002 | ERR_UNSUPPORTED_PROTO | proto_version mismatch |
+| -32003 | ERR_JOB_NOT_FOUND | no such job / not owner |
+| -32004 | ERR_INVALID_STATE | state does not allow the request |
+| -32005 | ERR_OUTPUT_QUOTA | log byte cap hit |
+| -32006 | ERR_SPAWN_FAILED | CreateProcessW / Job assignment failed |
+| -32007 | ERR_PIPE_FAILED | pipe operation failed |
+| -32008 | ERR_DB | registry persistence failed |
+| -32009 | ERR_STALE_FENCING_TOKEN | CAS mismatch |
+| -32010 | ERR_CWD_QUARANTINED | overlapping `cwd_norm` under an `uncertain` job |
+| -32011 | ERR_LOCK_DIAGNOSIS_UNSUPPORTED | diagnosis backend unavailable |
+| -32012 | ERR_NOT_IMPLEMENTED | deferred to a later wave |
+
+## 4. Methods
+
+`hello`, `start_job`, `read_output`, `query_health`, `renew_lease`, `stop_job`, `list_jobs`,
+`remove_job`, `reconcile`, `attach_events`, `diagnose_lock`.
+Shapes live in `crates/sidecar-proto/src/types.rs`; that file is the normative definition.
+
+## 5. Persistence
+
+`registry.db`, pragmas `journal_mode=WAL; synchronous=NORMAL; busy_timeout=5000; foreign_keys=ON;`,
+single writer thread (all mutations serialize there).
+
+`jobs` columns: `job_id TEXT PK` (UUID), `session_id`, `workspace_id`, `command`, `cwd`,
+`cwd_norm`, `done_condition` (written **before** spawn), `mode` (`pipe|conpty`), `log_path`,
+`output_bytes_written`, `output_bytes_cap` (default 536870912), `output_rotated`, `root_pid`,
+`process_seq`, `creation_time_100ns`, `state`, `exit_code`, `failure_class`,
+`incident_receipt_path`, `fencing_token` (default 1), `lease_expires_at_ms`,
+`input_prompt_excerpt`, `health_json`, `created_at_ms`, `updated_at_ms`, `settled_at_ms`.
+
+`job_events` columns: `seq INTEGER PK AUTOINCREMENT`, `job_id`, `ts_ms`, `fencing_token`, `kind`, `payload_json`.
+
+## 6. Fencing and quarantine
+
+- Lease/watchdog mutations carry `expected_fencing_token`; mismatch -> `ERR_STALE_FENCING_TOKEN`.
+- `renew_lease`, `reconcile` settlements, and non-forced `stop_job` increment `fencing_token`.
+- `force_user_stop: true` always wins and increments `fencing_token`.
+- `state == uncertain` quarantines `cwd_norm`; `start_job` whose `cwd_norm` shares a prefix with a
+  quarantined path fails `ERR_CWD_QUARANTINED` until the detached disposer proves
+  `ActiveProcesses == 0` or the identity triple is gone.
+
+## 7. Kernel redlines (enforced in code, audited in review)
+
+- R1: no `JOB_OBJECT_LIMIT_JOB_TIME`; leases are UTC wall clock via `SetWaitableTimer`.
+- R2: never `WaitForSingleObject(hJob)`; bind the Job to an IOCP and wait
+  `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO (4)`.
+- R3: `KILL_ON_JOB_CLOSE (0x2000)`, `JOB_MEMORY (0x200)` only when capped,
+  `CPU_RATE_CONTROL_ENABLE (0x1) | HARD_CAP (0x4)` under class 15 when `cpu_cap_pct` is set;
+  no `BREAKAWAY_OK`, no `SILENT_BREAKAWAY_OK`, no `UIRestrictions`.
+- R4: no `CTRL_C_EVENT` to a non-zero process group; pipe mode uses `CREATE_NEW_PROCESS_GROUP` +
+  `CTRL_BREAK_EVENT`; ConPTY writes `0x03`, omits `CREATE_NEW_PROCESS_GROUP`, closes child
+  `inputReadSide`/`outputWriteSide` immediately, and calls `ClosePseudoConsole` on a dedicated thread.
+- R5: sidecar handles are never inheritable; a single `--broker-worker` child performs
+  `DuplicateHandle` under a mutex, `CreateProcessW(EXTENDED_STARTUPINFO_PRESENT)`, then RAII
+  `DUPLICATE_CLOSE_SOURCE`; the broker never holds its own Job handle (`HANDLE_LIST` filters
+  `0`, `-1`, duplicates, and console pseudo handles).
+- R6: identity is the triple `(pid, NtQueryInformationProcess(92), GetProcessTimes.creation)`.
+- R7/R8: probes live in `crates/win-probes`; no kill on stdout silence alone.

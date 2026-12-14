@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sidecar-proto",
+    "crates/win-ffi",
+    "crates/win-broker",
+    "crates/win-probes",
+    "crates/dsh-win-sidecar",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
