@@ -29,3 +29,32 @@ blocks on a wall-clock timeout again.
 2. `G2_CRASH_RECONCILE_STOP` — kill the client, reattach, `reconcile` matches `process_seq`, `stop_job` reaches `ActiveProcesses == 0`.
 3. `G3_OUTPUT_QUOTA_BOMB` — tight log cap, flood, log on disk `<= cap + slack`, job stops itself.
 4. `G4_TREE_IMMEDIATE_RMDIR` — 3-level tree holding cwd; right after `stop_job` returns `cancelled`, `remove_dir_all` succeeds.
+## Status (wave 1 landed)
+
+| Unit | Files | Tests |
+| --- | --- | --- |
+| `sidecar-proto` (frozen contract) | 6 | 9 |
+| `win-ffi` (raw-dylib bindings + 2 probes) | 22 | 46 |
+| `win-broker` (atomic spawn, broker, log sink) | 14 | 48 |
+| `win-probes` (class-8, ports, WCT, novelty) | 6 | 12 |
+| `dsh-win-sidecar` (registry, pipe server, stop) | 21 | 58 |
+| `packages/dsh-sidecar-adapter` (Node) | 20 | 90 (node --test) |
+
+P0 gates on Windows `10.0.26300.10251`, real processes:
+
+| Gate | Result | Observed |
+| --- | --- | --- |
+| G1 50 concurrent + 2 long | PASS ~14.6 s | 50/50 exit 0, no EOF hang, long jobs stoppable |
+| G2 crash reconcile + stop | PASS ~6.7 s | reattach, `process_seq` matched, `active_processes_after == 0` |
+| G3 output quota bomb | PASS ~32.3 s | 16 MiB cap hit exactly, log stayed at cap, self-settled `quota` |
+| G4 tree immediate rmdir | PASS ~6.6 s | 3-level tree, `rm` 2 ms after `stop_job` returned cancelled |
+
+## Known limitations (measured, not assumed)
+
+- **ConPTY is not usable on this host**: a child created with `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`
+  joins its Job and immediately exits `0xC0000142` (`STATUS_DLL_INIT_FAILED`) with no console output.
+  Reproduced with a bare `win_ffi` spawn (no Job, no broker), so it is host/runtime level, not our code.
+  Pipe mode is the verified path; `query_health.echo_input_disabled` is `None` without a console.
+- `WCT` needs an explicit thread id (`sample_tree_detailed`), because the seam exposes no thread enumeration.
+- Stderr shares the stdout log cap: a job flooding both streams can reach roughly twice the cap.
+- Stop escalates after the polite signal fails: a stubborn tree costs the 5 s grace before the sweep.
