@@ -1,2 +1,8 @@
 [target.x86_64-pc-windows-gnu]
 rustflags = ["-C", "link-self-contained=yes"]
+
+# Real-process tests raise console control events (CTRL_BREAK) and drive Job teardown. Running
+# every harness thread at once lets two of them steal each other's events, which shows up as a
+# 60s+ hang rather than a failure. Two threads keeps the suite under a minute and deterministic.
+[env]
+RUST_TEST_THREADS = "2"

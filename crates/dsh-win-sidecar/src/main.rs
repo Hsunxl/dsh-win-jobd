@@ -66,14 +66,6 @@ fn serve_sidecar(serve: ServeArgs) -> ExitCode {
             return startup_failure(ExitCode::BadArguments, "bad_token_file", &error.to_string());
         }
     };
-    // Boot fingerprint: the `winsqlite3` import is static, so the loader has already chosen a DLL
-    // by the time `main` runs and this is the only place that can report which one answered.
-    eprintln!(
-        "dsh-win-sidecar: sqlite={} state_dir={} pipe={pipe_name}",
-        win_ffi::sqlite::Db::libversion(),
-        serve.state_dir.display()
-    );
-
     let config = SessionConfig {
         state_dir: serve.state_dir.clone(),
         pipe_name: pipe_name.clone(),
@@ -82,7 +74,7 @@ fn serve_sidecar(serve: ServeArgs) -> ExitCode {
         user_hash: paths::owner_hash8(),
         stop_budget_ms: dsh_win_sidecar::DEFAULT_STOP_BUDGET_MS.max(1),
     };
-    let session = match Session::new(config, backend::default_backend()) {
+    let session = match Session::start(config, backend::default_backend(), serve.timing()) {
         Ok(session) => session,
         Err(error) => {
             return startup_failure(ExitCode::RegistryFailed, "registry_failed", &error.to_string());
@@ -165,8 +157,26 @@ fn serve_sidecar(serve: ServeArgs) -> ExitCode {
     use std::io::Write;
     let _ = std::io::stdout().flush();
 
+    // Boot fingerprint on stderr, after the banner: every startup failure above prints one JSON
+    // error line first, so this line may not exist on those paths. It reports the SQLite the
+    // dynamic loader actually resolved and the timing the probe loop is really using.
+    let engine = win_ffi::sqlite::engine_info()
+        .map(|info| format!("{} ({})", info.libversion, info.module_path))
+        .unwrap_or_else(|error| format!("unavailable: {error}"));
+    eprintln!(
+        "dsh-win-sidecar: sqlite={} probe_ms={} lease_ms={} state_dir={} pipe={pipe_name}",
+        engine,
+        serve.timing().probe_interval_ms,
+        serve.timing().lease_ms,
+        serve.state_dir.display()
+    );
+
     SHUTDOWN.set(Arc::clone(&shutdown)).ok();
     install_ctrl_handler();
+    // Second handler, registered after the local one on purpose: Windows runs handlers last-in
+    // first-out, so the shutdown flag is set before `stop` swallows the event. Without it a stray
+    // CTRL_C/CTRL_BREAK in a shared console would kill the server mid-job.
+    let _ = dsh_win_sidecar::stop::install_ctrl_handler();
     while !shutdown.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -177,10 +187,7 @@ fn serve_sidecar(serve: ServeArgs) -> ExitCode {
     ExitCode::Ok
 }
 
-fn debug_logging(level: Option<&str>) -> bool {
-    matches!(level, Some("debug") | Some("trace"))
-}
-
+/// One JSON error line, the shape harnesses parse on every startup failure.
 fn json_error(code: &str, message: &str) -> String {
     serde_json::json!({ "error": code, "message": message }).to_string()
 }
@@ -202,4 +209,3 @@ fn install_ctrl_handler() {
         sys::kernel32::SetConsoleCtrlHandler(Some(console_ctrl_handler), sys::TRUE);
     }
 }
-

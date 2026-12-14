@@ -77,12 +77,47 @@ the Job. Inheritance stays off, and the pseudo console is not combined with `PAR
   `CreateProcessW` + `JOB_LIST`, terminates hold it exclusive and wait for the member process
   handles to signal before `TerminateJobObject`.
 
+## Wave-2 surfaces (landed)
+
+| Surface | Contract |
+| --- | --- |
+| `winsqlite3` | resolved with `LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32)` + `GetProcAddress` vtable; measured module `C:\Windows\System32\winsqlite3.dll`, `3.53.4` |
+| Pipe spawn | through a live broker worker (`PARENT_PROCESS` + serialised `DuplicateHandle` + `HANDLE_LIST` + `JOB_LIST`); ConPTY stays direct |
+| Identity | `(pid, process_seq, creation_time)` verified before any signal or tree sweep |
+| Lease | `--lease-ms` (default 15000) renewed on real progress; `--probe-interval-ms` (default 3000) |
+| Watchdog | `working -> suspected_stall -> input_required`; verdicts applied by CAS on `fencing_token`, stale `-32009`; `TERMINATE_AND_POSTMORTEM` persists `failure_class=watchdog_terminated` |
+| Monitor | `monitor_job` wakes on a condvar push: measured 0.90-1.04 ms, G8 watches it beat a competing reader |
+| Adapter | `monitor()`, `writeStdin()`, `applyWatchdogVerdict()`, `watchdogReviewer`; spawns with `windowsHide`, never `detached` |
+
+## Eight gates on the release binary
+
+`node tools/run-gates.mjs --exe target/release/dsh-win-sidecar.exe` on Windows `10.0.26300.10251`:
+
+| Gate | Result | Observed |
+| --- | --- | --- |
+| G1_50_CONCURRENT_EOF_BROKER | PASS 15.6 s | 52 accepted, 50/50 exit 0, broker pid 660, handle delta 8 (limit 8) |
+| G2_CRASH_RECONCILE_STOP | PASS 2.5 s | reattach, `process_seq_matched=true`, `active_after=0` |
+| G3_OUTPUT_QUOTA_BOMB | PASS 40.3 s | peak == final == `16777216` |
+| G4_TREE_IMMEDIATE_RMDIR | PASS 0.5 s | `stop_ms=68`, `rm_ms=3` |
+| G5_CONPTY_LIVE_RPC | PASS 1.5 s | JSON-RPC conpty output, `0x03` stop, `stop_ms=1275` |
+| G6_QUIET_CPU_AUTO_RENEW | PASS 1.9 s | `max_token=6`, `working>suspected_stall>completed` |
+| G7_STALL_WATCHDOG_FENCING_CAS | PASS 1.7 s | stale verdict `-32009`, valid terminate sets `watchdog_terminated` |
+| G8_LIVELOCK_AND_PUSH_MONITOR | PASS 2.5 s | Drain3 livelock escalated, monitor won by 1 ms |
+
+Test totals on this tree: 248 Rust (`RUST_TEST_THREADS=2`, see `.cargo/config.toml`), 104 Node.
+
 ## Known limitations (measured, not assumed)
 
-- `WCT` needs an explicit thread id (`sample_tree_detailed`), because the seam exposes no thread enumeration.
-- Stderr shares the stdout log cap: a job flooding both streams can reach roughly twice the cap.
-- `winsqlite3` is still a static import, so the loader resolves it before `main` runs; pinning it to
-  `System32` would need a delay-load or `LoadLibraryEx` rewrite (wave 2).
-- Wave-2 unverified: broker `DuplicateHandle`/`HANDLE_LIST` path is unit-tested but not wired into
-  `--serve` (N4); `signal_pipe_group` and `process_tree_pids` still trust a bare pid (N6); the
-  self-audit only scans `win-broker` (N7).
+- `WCT` never reports a cycle end to end: no thread id reaches the runtime, so `wct_is_cycle` is
+  always false and `health.wct_note` says so. The rule and the CAS path are unit-tested only.
+- The silent-job heartbeat budget (`SILENT_RENEW_LIMIT = 4` windows) is a reasoned default, not a
+  contract constant; it is what keeps an alive-but-silent tree from being escalated immediately.
+- G1's handle delta lands exactly on the contract limit of 8, so there is no margin: any new
+  per-job handle would fail it.
+- `cargo test --workspace` needs a bounded harness (`RUST_TEST_THREADS=2` is pinned in
+  `.cargo/config.toml`): concurrent real-process tests otherwise steal each other's console events
+  and one of them hangs past 60 s.
+- Broker request/response reads have no timeout; a wedged helper stalls one spawn until the helper
+  dies.
+- `broker_is_job_free()` is a self-check, not a guard: if the sidecar itself runs inside a Job the
+  broker joins it and a spawned child would sit in two jobs.
