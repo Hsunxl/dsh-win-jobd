@@ -440,6 +440,11 @@ fn wait_for_exit_code(runtime: &JobRuntime) -> Option<i32> {
 
 /// Settle a job whose reader reached end of file.
 fn settle_from_exit(session: &Arc<Session>, runtime: &Arc<JobRuntime>, exit_code: Option<i32>) {
+    // A stop owns the row from the moment it signals: the EOF the stop's own signal causes must
+    // not rewrite `cancelled` into `failed(exit_code: ...)`.
+    if runtime.is_stop_claimed() {
+        return;
+    }
     if !runtime.claim_settlement() {
         return;
     }
@@ -710,6 +715,77 @@ mod tests {
             events.iter().any(|event| event.kind == "quota_exceeded"),
             "events: {:?}",
             events.iter().map(|event| event.kind.clone()).collect::<Vec<_>>()
+        );
+        session.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// N2: an expired lease becomes `suspected_stall` evidence, never a kill, and a renewal that
+    /// lands afterwards pulls the row back to `working` under the unchanged CAS semantics.
+    #[test]
+    fn lease_expiry_marks_suspected_stall_and_a_renewal_restores_working() {
+        let (dir, session) = real_session("lc-lease");
+        let log = dir.join("lease.log");
+        let mut request = params(&dir, &log, "cmd /c ping -n 20 127.0.0.1 >nul");
+        request.lease_ms = Some(40);
+        let started = start_job(&session, request).expect("start_job");
+
+        let stalled = wait_for_state(
+            &session,
+            &started.job_id,
+            &[JobState::SuspectedStall],
+            Duration::from_secs(2),
+        );
+        assert_eq!(stalled.state, JobState::SuspectedStall, "row: {stalled:?}");
+        assert_eq!(stalled.lease_expires_at_ms, started.lease_expires_at_ms);
+        let runtime = session.runtime(&started.job_id).expect("runtime");
+        assert!(
+            runtime.active_processes() > 0,
+            "the lease must not kill the tree (R7/R8)"
+        );
+
+        let events = session.registry().events_since(0, 100).expect("events");
+        let expired = events
+            .iter()
+            .find(|event| event.kind == "lease_expired")
+            .expect("lease_expired event");
+        assert_eq!(expired.job_id, started.job_id);
+        assert!(
+            expired.payload_json.contains("lease_expires_at_ms"),
+            "payload: {}",
+            expired.payload_json
+        );
+
+        let (token, deadline) = session
+            .registry()
+            .renew_lease(
+                &started.job_id,
+                stalled.fencing_token,
+                30_000,
+                crate::unix_ms_now(),
+            )
+            .expect("renew_lease");
+        assert!(deadline > crate::unix_ms_now());
+        let restored = wait_for_state(
+            &session,
+            &started.job_id,
+            &[JobState::Working],
+            Duration::from_secs(2),
+        );
+        assert_eq!(restored.state, JobState::Working, "row: {restored:?}");
+        assert_eq!(restored.fencing_token, token);
+        assert_eq!(restored.lease_expires_at_ms, deadline);
+
+        let _ = run_stop(
+            &session,
+            StopRequest {
+                job_id: started.job_id.clone(),
+                forced: true,
+                expected_fencing_token: None,
+                reason: Some("test_cleanup".to_string()),
+                failure_class: Some("stop:test_cleanup".to_string()),
+                pre_event: None,
+            },
         );
         session.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
