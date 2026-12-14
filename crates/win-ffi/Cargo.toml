@@ -1,0 +1,7 @@
+[package]
+name = "win-ffi"
+version.workspace = true
+edition.workspace = true
+
+# Zero dependencies by design: the FFI layer must build with no network and no SDK.
+[dependencies]

@@ -1,0 +1,61 @@
+# Cross-crate interfaces (wave 1, frozen for the fan-out)
+
+crates/dsh-win-sidecar compiles against exactly these signatures. Sibling crates may add more,
+but changing these is a breaking change for the integrator.
+
+## win_ffi (landed, 44 tests)
+
+- job::{JobObject, JobLimits, CpuRateLimit, create, assign, set_info, query_info, terminate, is_in_job, active_processes, query_basic_accounting, query_basic_and_io, io_counters}
+- process::{SpawnOptions, ChildProcess, AttributeList, EnvironmentBlock, ProcessIdentity, spawn, spawn_with_attributes, process_identity, identity_from_handle, duplicate_handle}
+- pipe::{NamedPipeOptions, create_named_pipe, connect_named_pipe, connect_to_named_pipe, read, write, get_overlapped_result, cancel_io, create_pipe, SecurityDescriptor}
+- iocp::{CompletionPort, CompletionPacket, JobNotification, get_queued, JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO}
+- conpty::{PseudoConsole, create, resize, close}；wct::{WaitChainSession, thread_wait_chain}
+- sqlite::{Db, Stmt, Step, open, exec, prepare, journal_mode, set_journal_mode, busy_timeout, bind_*, step, column_*}
+- timer::Timer；ntdll::process_sequence_number；tcp::listening_ports_for_pid；rm::{RestartManager, holders_of_file}；token::user_sid_string
+
+## win_broker (W1 owns)
+
+```rust
+pub struct SpawnRequest {
+    pub command: String,
+    pub cwd: std::path::PathBuf,
+    pub env: Vec<(String, String)>,
+    pub job: win_ffi::job::JobObject,
+    pub mode: sidecar_proto::JobMode,
+}
+
+pub struct SpawnedProcess {
+    pub pid: u32,
+    pub identity: win_ffi::process::ProcessIdentity,
+    pub job: win_ffi::job::JobObject,
+    pub stdout: win_ffi::sys::OwnedHandle,
+    pub stderr: win_ffi::sys::OwnedHandle,
+}
+
+pub fn spawn_atomic(req: SpawnRequest) -> Result<SpawnedProcess, BrokerError>;
+
+pub enum LogEvent { Bytes(u64), Quota, Ended { exit_code: Option<i32> } }
+
+pub struct LogSink;
+impl LogSink {
+    pub fn start(
+        reader: win_ffi::sys::OwnedHandle,
+        log_path: &std::path::Path,
+        cap: u64,
+        tx: std::sync::mpsc::Sender<LogEvent>,
+    ) -> Result<Self, BrokerError>;
+}
+
+pub fn run_broker_worker(
+    requests: impl std::io::BufRead + Send,
+    replies: impl std::io::Write + Send,
+) -> Result<(), BrokerError>;
+```
+
+## win_probes (W2 owns)
+
+```rust
+pub fn sample_tree(job: &win_ffi::job::JobObject, root_pid: u32, now_ms: i64) -> sidecar_proto::HealthSample;
+pub fn novelty_tracker() -> NoveltyTracker;
+impl NoveltyTracker { pub fn push_line(&mut self, line: &str); pub fn novelty(&self) -> f64; }
+```
