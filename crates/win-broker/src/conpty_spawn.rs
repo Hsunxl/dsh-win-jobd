@@ -75,6 +75,8 @@ pub fn spawn_conpty(req: SpawnRequest, size: ConsoleSize) -> Result<SpawnedConpt
         return Err(BrokerError::InvalidRequest("command is empty".to_string()));
     }
     let cwd = cwd_string(&req.cwd)?;
+    // Same fence as the pipe path: the launch must not straddle a terminate.
+    let _fence = crate::fence::LAUNCH_GATE.spawn_scope();
     let environment = environment_block(&req.env)?;
 
     // Two pipes: console input (we write, the console reads) and console output (the console

@@ -44,17 +44,45 @@ P0 gates on Windows `10.0.26300.10251`, real processes:
 
 | Gate | Result | Observed |
 | --- | --- | --- |
-| G1 50 concurrent + 2 long | PASS ~14.6 s | 50/50 exit 0, no EOF hang, long jobs stoppable |
-| G2 crash reconcile + stop | PASS ~6.7 s | reattach, `process_seq` matched, `active_processes_after == 0` |
-| G3 output quota bomb | PASS ~32.3 s | 16 MiB cap hit exactly, log stayed at cap, self-settled `quota` |
-| G4 tree immediate rmdir | PASS ~6.6 s | 3-level tree, `rm` 2 ms after `stop_job` returned cancelled |
+| G1 50 concurrent + 2 long | PASS 6.2 s | 52/52 accepted, 50/50 exit 0, `max_read_ms=42`, long jobs stoppable |
+| G2 crash reconcile + stop | PASS 2.5 s | reattach, `process_seq_matched=true`, verdict `alive`, `active_processes_after == 0` |
+| G3 output quota bomb | PASS 29.6 s | 16 MiB cap hit exactly (`peak == final == 16777216`), self-settled `cancelled` on quota |
+| G4 tree immediate rmdir | PASS 0.46 s | 3-level tree, `stop_ms=69`, `rm` 2 ms after `stop_job` returned cancelled |
+
+179 Rust tests plus 90 Node tests pass on the same tree (`cargo test --workspace --offline`).
+
+## ConPTY (fixed, proven)
+
+A child used to exit `0xC0000142` with an empty output pipe. Two shape errors were responsible and
+both are now covered by `crates/win-broker/tests/conpty_live.rs`:
+
+1. `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` takes the `HPCON` **by value** (`lpValue = hPC`, `cbSize = 8`).
+   Handing over `&hpc` is what produced `STATUS_DLL_INIT_FAILED`, even with no Job and no other
+   attribute.
+2. The child needs `STARTF_USESTDHANDLES` with three null handles, or it runs with dead standard
+   handles: shell detected (exit 0) but `echo` never reached the console, while `echo x > CONOUT$`
+   did render — the console was attached, the std handles were not.
+
+Evidence: `conpty_live` proves console output (`CONPTY_LIVE_READY`) and a `0x03` stop that empties
+the Job. Inheritance stays off, and the pseudo console is not combined with `PARENT_PROCESS` or
+`HANDLE_LIST`.
+
+## Stop path
+
+- Pipe jobs now share the sidecar console instead of asking for `CREATE_NO_WINDOW`; the polite
+  `CTRL_BREAK` reaches the child, which is why `stop_ms` fell from ~6.2 s to 69 ms.
+- `wait_for_empty` stops spending the budget once `ActiveProcesses` stops moving, so a tree that
+  ignores the signal is swept after ~500 ms instead of blocking the full grace period.
+- Terminate runs under the launch fence (`win-broker::fence`): spawns hold the gate shared across
+  `CreateProcessW` + `JOB_LIST`, terminates hold it exclusive and wait for the member process
+  handles to signal before `TerminateJobObject`.
 
 ## Known limitations (measured, not assumed)
 
-- **ConPTY is not usable on this host**: a child created with `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`
-  joins its Job and immediately exits `0xC0000142` (`STATUS_DLL_INIT_FAILED`) with no console output.
-  Reproduced with a bare `win_ffi` spawn (no Job, no broker), so it is host/runtime level, not our code.
-  Pipe mode is the verified path; `query_health.echo_input_disabled` is `None` without a console.
 - `WCT` needs an explicit thread id (`sample_tree_detailed`), because the seam exposes no thread enumeration.
 - Stderr shares the stdout log cap: a job flooding both streams can reach roughly twice the cap.
-- Stop escalates after the polite signal fails: a stubborn tree costs the 5 s grace before the sweep.
+- `winsqlite3` is still a static import, so the loader resolves it before `main` runs; pinning it to
+  `System32` would need a delay-load or `LoadLibraryEx` rewrite (wave 2).
+- Wave-2 unverified: broker `DuplicateHandle`/`HANDLE_LIST` path is unit-tested but not wired into
+  `--serve` (N4); `signal_pipe_group` and `process_tree_pids` still trust a bare pid (N6); the
+  self-audit only scans `win-broker` (N7).

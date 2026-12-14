@@ -138,7 +138,10 @@ pub fn start_job(
     {
         Ok(guard) => guard,
         Err(detail) => {
-            let _ = child.job.terminate(1);
+            {
+                let _fence = win_broker::fence::LAUNCH_GATE.terminate_scope();
+                let _ = child.job.terminate(1);
+            }
             session.hub().unregister(key);
             settle_failed(session, &job_id, "spawn", &detail, None);
             return Err(rpc_error(ErrorCode::SpawnFailed, detail));
@@ -183,7 +186,10 @@ pub fn start_job(
     ) {
         Ok(row) => row,
         Err(error) => {
-            let _ = runtime.job.terminate(1);
+            {
+                let _fence = win_broker::fence::LAUNCH_GATE.terminate_scope();
+                let _ = runtime.job.terminate(1);
+            }
             session.hub().unregister(key);
             session.remove_runtime(&job_id);
             settle_failed(session, &job_id, "spawn", &error.to_string(), None);

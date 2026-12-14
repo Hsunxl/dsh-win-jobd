@@ -162,10 +162,7 @@ pub fn run_stop(
     // Stage 2: wait for the kernel to prove the tree is empty, through the completion port.
     let wait_started = Instant::now();
     let remaining = budget.saturating_sub(started.elapsed());
-    let iocp_ok = runtime.active_processes() == 0
-        || session
-            .hub()
-            .wait_active_zero(runtime.notification_key, remaining);
+    let iocp_ok = runtime.active_processes() == 0 || wait_for_empty(&runtime, remaining);
     stages.push(StopStage {
         stage: "iocp_wait".to_string(),
         ok: iocp_ok,
@@ -311,19 +308,67 @@ fn signal_conpty_input(runtime: &JobRuntime) -> bool {
     )
 }
 
+/// Wait for the Job to empty, but stop spending budget once the tree stops moving.
+///
+/// The polite signal either lands quickly or not at all: a tree that ignores it will never empty
+/// on its own, and blocking the full stop budget only delays the sweep. `ActiveProcesses` is
+/// polled instead of waiting on the completion port because the counter is the same truth the
+/// packet announces, and a shrink means something is still winding down on its own.
+fn wait_for_empty(runtime: &JobRuntime, budget: Duration) -> bool {
+    // How often the counter is sampled.
+    const POLL: Duration = Duration::from_millis(50);
+    // How long a constant counter counts as "this tree is not leaving by itself".
+    const STALL_WINDOW: Duration = Duration::from_millis(500);
+    let stop = Instant::now() + budget;
+    let mut last = runtime.active_processes();
+    let mut last_change = Instant::now();
+    while Instant::now() < stop {
+        if last == 0 {
+            return true;
+        }
+        if last_change.elapsed() >= STALL_WINDOW {
+            return false;
+        }
+        std::thread::sleep(POLL);
+        let now = runtime.active_processes();
+        if now != last {
+            last = now;
+            last_change = Instant::now();
+        }
+    }
+    last == 0
+}
+
 /// Two rounds of Sweep-and-Gate; returns the process count observed after the sweep.
+
 fn sweep_and_gate(runtime: &JobRuntime, budget: &Duration, started: Instant) -> u32 {
     let mut active = runtime.active_processes();
     for _round in 0..2 {
         if active == 0 {
             return 0;
         }
-        let _ = gate_active_process_limit_zero(runtime);
-        let _ = runtime.job.terminate(1);
+        terminate_under_fence(runtime);
         let remaining = budget.saturating_sub(started.elapsed());
         active = poll_until_zero(runtime, remaining);
     }
     active
+}
+
+/// Terminate the tree under the launch fence.
+///
+/// Three things have to be true before this returns: no spawn can land in the Job while the
+/// teardown runs (exclusive gate), the gate half of Sweep-and-Gate is set (`ActiveProcessLimit =
+/// 0` refuses new members), and the members that exist right now have been waited on. The wait
+/// matters because `ActiveProcesses` and the IOCP packet are hints; the process handles are the
+/// only proof that the kernel is done with them.
+fn terminate_under_fence(runtime: &JobRuntime) {
+    let _fence = win_broker::fence::LAUNCH_GATE.terminate_scope();
+    let _members = win_broker::fence::wait_members_signaled(
+        runtime.job.handle(),
+        Duration::from_millis(250),
+    );
+    let _ = gate_active_process_limit_zero(runtime);
+    let _ = runtime.job.terminate(1);
 }
 
 /// `SetInformationJobObject(ActiveProcessLimit = 0)`: the gate half of Sweep-and-Gate.
@@ -362,8 +407,7 @@ pub fn spawn_detached_disposer(
             let budget = Duration::from_millis(DISPOSER_BUDGET_MS);
             let mut proven = false;
             while started.elapsed() < budget {
-                let _ = gate_active_process_limit_zero(&runtime);
-                let _ = runtime.job.terminate(1);
+                terminate_under_fence(&runtime);
                 if runtime.active_processes() == 0 {
                     proven = true;
                     break;

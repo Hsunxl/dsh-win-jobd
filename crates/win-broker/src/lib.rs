@@ -19,6 +19,7 @@
 pub mod broker;
 pub mod conpty_spawn;
 pub mod error;
+pub mod fence;
 pub mod logsink;
 pub mod spawn;
 

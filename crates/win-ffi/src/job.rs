@@ -153,6 +153,11 @@ impl JobObject {
         active_processes(self.handle())
     }
 
+    /// Member pids from `JobObjectBasicProcessIdList` (information class 3).
+    pub fn process_ids(&self) -> Win32Result<Vec<u32>> {
+        process_ids(self.handle())
+    }
+
     /// Full accounting counters (information class 1).
     pub fn basic_accounting(&self) -> Win32Result<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
         query_basic_accounting(self.handle())
@@ -266,6 +271,25 @@ pub fn is_in_job(job: Handle, process: Handle) -> Win32Result<bool> {
 pub fn active_processes(job: Handle) -> Win32Result<u32> {
     Ok(query_basic_accounting(job)?.ActiveProcesses)
 }
+
+/// Member pids from `JobObjectBasicProcessIdList` (information class 3).
+///
+/// The list is a snapshot, not a lock: a member can leave between this query and the caller
+/// opening it, so per-pid failures are the caller problem, not a query failure here.
+pub fn process_ids(job: Handle) -> Win32Result<Vec<u32>> {
+    // Layout on x64: DWORD assigned, DWORD in_list, then `in_list` pids starting at byte 8.
+    let mut storage = vec![0u8; 8 + 4 * 4096];
+    let _returned = query_info(job, sys::JOB_OBJECT_BASIC_PROCESS_ID_LIST, &mut storage)?;
+    let in_list = u32::from_ne_bytes([storage[4], storage[5], storage[6], storage[7]]) as usize;
+    let available = (storage.len() - 8) / 4;
+    let mut pids = Vec::with_capacity(in_list.min(available));
+    for index in 0..in_list.min(available) {
+        let offset = 8 + index * 4;
+        let bytes = [storage[offset], storage[offset + 1], storage[offset + 2], storage[offset + 3]];
+        pids.push(u32::from_ne_bytes(bytes));
+    }
+    Ok(pids)
+ }
 
 /// Set information class 9.
 pub fn set_extended_limit(

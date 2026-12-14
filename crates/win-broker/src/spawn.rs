@@ -164,6 +164,9 @@ pub fn spawn_with_flags(req: SpawnRequest, extra_flags: u32) -> Result<SpawnedPr
         ));
     }
     let cwd = cwd_string(&req.cwd)?;
+    // The gate stays held across `CreateProcessW` (which carries `JOB_LIST`): a terminate that
+    // started in the middle would produce a child outside every bookkeeping structure.
+    let _fence = crate::fence::LAUNCH_GATE.spawn_scope();
     let environment = environment_block(&req.env)?;
     let flags = default_creation_flags(req.mode) | extra_flags | sys::EXTENDED_STARTUPINFO_PRESENT;
 
