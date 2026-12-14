@@ -18,7 +18,7 @@ at load time and `DSH_JOBS_SEAM_URL` can point it at an absolute `file:` URL.
 - `src/transport.mjs` — the framed socket session, `hello` handshake, bounded reconnect.
 - `src/client.mjs` — one typed call site per method, plus the `wait` health poll.
 - `src/ring.mjs` — the bounded, offset-addressed output mirror.
-- `src/registry.mjs` — `SidecarJobRegistry extends JobRegistry`, the `ctx.jobs` implementation.
+- `src/registry.mjs` — `WinJobdRegistry extends JobRegistry`, the `ctx.jobs` implementation.
 
 ## Composition
 

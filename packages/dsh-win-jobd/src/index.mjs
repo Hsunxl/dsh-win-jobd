@@ -2,7 +2,7 @@
  * Windows background-job sidecar adapters for DeepSeek Harness.
  *
  * Two faces: {@link PipeTransport} + {@link SidecarClient} speak the frozen v1
- * wire contract, and {@link SidecarJobRegistry} implements the `ctx.jobs`
+ * wire contract, and {@link WinJobdRegistry} implements the `ctx.jobs`
  * seam on top of them. Load this package as a plugin row to register
  * `ctx.jobs`; the transport is created from the composition config, or
  * injected through `config.transport` for tests.
@@ -60,7 +60,7 @@ export {
   DEFAULT_DRAIN_BYTES,
   SIDECAR_JOB_MODE,
   SIDECAR_JOB_STATE,
-  SidecarJobRegistry,
+  WinJobdRegistry,
   seamStatusFor,
 } from './registry.mjs'
 export {
@@ -89,4 +89,4 @@ export {
   parseEventPayload,
 } from './watchdog.mjs'
 
-export { SidecarJobRegistry as default } from './registry.mjs'
+export { WinJobdRegistry as default } from './registry.mjs'

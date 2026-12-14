@@ -17,7 +17,7 @@ const { Context } = await import(cordisUrl())
 const { applyEntryPatches } = await import(includeUrl())
 const { JobRegistry } = await import(jobSeamUrl())
 const { default: LocalJobRegistry } = await import(packageUrl('dsh-jobs-local'))
-const { default: SidecarJobRegistry } = await import('../src/index.mjs')
+const { default: WinJobdRegistry } = await import('../src/index.mjs')
 
 /** A sidecar that keeps every job alive and silent, so loading is all that matters. */
 function silentSidecar() {
@@ -46,14 +46,14 @@ async function load(ctx, plugin, config) {
 /** Compose the adapter in a throwaway context. */
 async function composeAdapter() {
   const ctx = new Context()
-  const fiber = ctx.plugin(SidecarJobRegistry, { transport: silentSidecar(), log: () => {}, pollMs: 5 })
+  const fiber = ctx.plugin(WinJobdRegistry, { transport: silentSidecar(), log: () => {}, pollMs: 5 })
   await fiber
   return { ctx, fiber }
 }
 
 test('override: this package registers itself as ctx.jobs', async () => {
   const { ctx, fiber } = await composeAdapter()
-  assert.ok(ctx.jobs instanceof SidecarJobRegistry)
+  assert.ok(ctx.jobs instanceof WinJobdRegistry)
   assert.equal(ctx.jobs.name, 'jobs')
   for (const member of ['start', 'list', 'get', 'read', 'readAt', 'kill', 'wait', 'remove', 'attachController']) {
     assert.equal(typeof ctx.jobs[member], 'function', `ctx.jobs.${member} is present`)
@@ -65,7 +65,7 @@ test('override: this package registers itself as ctx.jobs', async () => {
 test('override: a second implementation in the same context is refused by cordis', async () => {
   const { ctx, fiber } = await composeAdapter()
   const first = ctx.jobs
-  await assert.rejects(load(ctx, SidecarJobRegistry, { transport: silentSidecar(), log: () => {} }), (error) => {
+  await assert.rejects(load(ctx, WinJobdRegistry, { transport: silentSidecar(), log: () => {} }), (error) => {
     assert.match(error.message, /service "jobs" has been registered at/)
     return true
   })
@@ -73,7 +73,7 @@ test('override: a second implementation in the same context is refused by cordis
     assert.match(error.message, /service "jobs" has been registered at/)
     return true
   })
-  assert.ok(ctx.jobs instanceof SidecarJobRegistry, 'the first provider still serves ctx.jobs')
+  assert.ok(ctx.jobs instanceof WinJobdRegistry, 'the first provider still serves ctx.jobs')
   assert.equal(ctx.jobs.name, first.name)
   await fiber.dispose()
 })
@@ -83,7 +83,7 @@ test('override: the reverse order refuses the adapter too, so no provider silent
   const fiber = ctx.plugin(LocalJobRegistry)
   await fiber
   assert.ok(ctx.jobs instanceof LocalJobRegistry)
-  await assert.rejects(load(ctx, SidecarJobRegistry, { transport: silentSidecar(), log: () => {} }), (error) => {
+  await assert.rejects(load(ctx, WinJobdRegistry, { transport: silentSidecar(), log: () => {} }), (error) => {
     assert.match(error.message, /service "jobs" has been registered at/)
     return true
   })
@@ -102,9 +102,9 @@ test('override: after the first provider unloads, the adapter takes over the sam
   await localFiber
   assert.ok(ctx.jobs instanceof LocalJobRegistry)
   await localFiber.dispose()
-  const adapterFiber = ctx.plugin(SidecarJobRegistry, { transport: silentSidecar(), log: () => {}, pollMs: 5 })
+  const adapterFiber = ctx.plugin(WinJobdRegistry, { transport: silentSidecar(), log: () => {}, pollMs: 5 })
   await adapterFiber
-  assert.ok(ctx.jobs instanceof SidecarJobRegistry, 'service provisioning is fiber-scoped, so a reload swaps implementations')
+  assert.ok(ctx.jobs instanceof WinJobdRegistry, 'service provisioning is fiber-scoped, so a reload swaps implementations')
   await adapterFiber.dispose()
 })
 

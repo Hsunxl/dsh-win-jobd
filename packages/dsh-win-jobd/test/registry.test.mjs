@@ -15,7 +15,7 @@ process.env.DSH_JOBS_SEAM_URL = jobSeamUrl()
 
 const { Context } = await import(cordisUrl())
 const { JobError } = await import(jobSeamUrl())
-const { SidecarJobRegistry, SIDECAR_JOB_STATE, seamStatusFor } = await import('../src/registry.mjs')
+const { WinJobdRegistry, SIDECAR_JOB_STATE, seamStatusFor } = await import('../src/registry.mjs')
 
 const POLL_MS = 5
 
@@ -28,7 +28,7 @@ const POLL_MS = 5
 async function compose(handlers, config = {}) {
   const ctx = new Context()
   const sidecar = new FakeSidecar(handlers)
-  const fiber = ctx.plugin(SidecarJobRegistry, {
+  const fiber = ctx.plugin(WinJobdRegistry, {
     transport: sidecar,
     pollMs: POLL_MS,
     log: () => {},
@@ -64,8 +64,8 @@ function idleHandlers(overrides = {}) {
 
 test('registry: loading the plugin registers ctx.jobs as this implementation', async () => {
   const { ctx, registry, stop } = await compose(idleHandlers())
-  assert.ok(registry instanceof SidecarJobRegistry)
-  assert.ok(ctx.jobs instanceof SidecarJobRegistry, 'ctx.jobs resolves to this implementation')
+  assert.ok(registry instanceof WinJobdRegistry)
+  assert.ok(ctx.jobs instanceof WinJobdRegistry, 'ctx.jobs resolves to this implementation')
   assert.equal(ctx.jobs.name, 'jobs', 'the seam binds the service name itself')
   await stop()
 })
@@ -277,7 +277,7 @@ test('registry: an owned job is fenced to its session and a foreign filter hears
   const sidecar = new FakeSidecar(idleHandlers())
   const session = { append: () => {} }
   ctx.provide('agents', { get: id => (id === 'session-1' ? { id: 'session-1', session } : undefined) })
-  const fiber = ctx.plugin(SidecarJobRegistry, { transport: sidecar, pollMs: POLL_MS, log: () => {} })
+  const fiber = ctx.plugin(WinJobdRegistry, { transport: sidecar, pollMs: POLL_MS, log: () => {} })
   await fiber
   const registry = ctx.jobs
   registry.attachController('test')
@@ -310,7 +310,7 @@ test('registry: an ownership claim for a session with no live agent is refused',
   const ctx = new Context()
   const sidecar = new FakeSidecar(idleHandlers())
   ctx.provide('agents', { get: () => undefined })
-  const fiber = ctx.plugin(SidecarJobRegistry, { transport: sidecar, pollMs: POLL_MS, log: () => {} })
+  const fiber = ctx.plugin(WinJobdRegistry, { transport: sidecar, pollMs: POLL_MS, log: () => {} })
   await fiber
   const registry = ctx.jobs
   registry.attachController('test')

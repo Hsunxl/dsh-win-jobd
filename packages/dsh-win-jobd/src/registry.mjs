@@ -10,7 +10,7 @@
  * every mutation through one ordered outbox.
  *
  * Two contract deviations follow from that split and are deliberate:
- * 1. {@link SidecarJobRegistry.start} does **not** call `spec.run`. The
+ * 1. {@link WinJobdRegistry.start} does **not** call `spec.run`. The
  *    producer is the sidecar, not the calling process; a spec's `run` would
  *    spawn a second, unmanaged copy. `config.commandFor(spec)` supplies the
  *    command line (it defaults to `spec.label`, which the seam documents as
@@ -120,7 +120,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   reconnect: undefined,
   /** Per-call RPC timeout passed to the transport. */
   requestTimeoutMs: undefined,
-  /** Launch configuration for {@link SidecarJobRegistry.ensureSidecar}; `null` keeps the transport injected. */
+  /** Launch configuration for {@link WinJobdRegistry.ensureSidecar}; `null` keeps the transport injected. */
   sidecar: null,
   /** Launcher used by `ensureSidecar`; tests inject a stand-in. */
   launchSidecar: null,
@@ -203,7 +203,7 @@ class JobRecord {
  * Loading this class as a plugin registers `ctx.jobs`; loading a second
  * implementation in the same context is cordis' duplicate-service error.
  */
-export class SidecarJobRegistry extends JobRegistry {
+export class WinJobdRegistry extends JobRegistry {
   // Members are underscore-prefixed plain properties, not `#private` slots: cordis
   // hands callers a proxy of the service instance, and a method invoked through that
   // proxy cannot read a `#` slot declared by this class. The seam implementation in
@@ -1222,4 +1222,4 @@ export class SidecarJobRegistry extends JobRegistry {
   }
 }
 
-export default SidecarJobRegistry
+export default WinJobdRegistry

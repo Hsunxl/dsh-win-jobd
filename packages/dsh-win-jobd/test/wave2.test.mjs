@@ -17,7 +17,7 @@ import {
 process.env.DSH_JOBS_SEAM_URL = jobSeamUrl()
 
 const { Context } = await import(cordisUrl())
-const { SidecarJobRegistry, SIDECAR_JOB_STATE } = await import('../src/registry.mjs')
+const { WinJobdRegistry, SIDECAR_JOB_STATE } = await import('../src/registry.mjs')
 const { SidecarClient } = await import('../src/client.mjs')
 const { SidecarRpcError } = await import('../src/errors.mjs')
 const { WATCHDOG_VERDICTS, isStaleFencingToken } = await import('../src/watchdog.mjs')
@@ -34,7 +34,7 @@ const POLL_MS = 5
 async function compose(handlers, config = {}) {
   const ctx = new Context()
   const sidecar = new FakeSidecar(handlers)
-  const fiber = ctx.plugin(SidecarJobRegistry, { transport: sidecar, pollMs: POLL_MS, log: () => {}, ...config })
+  const fiber = ctx.plugin(WinJobdRegistry, { transport: sidecar, pollMs: POLL_MS, log: () => {}, ...config })
   await fiber
   return {
     sidecar,
@@ -368,7 +368,7 @@ test('adapter: ensureSidecar wires a client once and stops what it launched', as
   const ctx = new Context()
   const launched = []
   const transports = []
-  const fiber = ctx.plugin(SidecarJobRegistry, {
+  const fiber = ctx.plugin(WinJobdRegistry, {
     pollMs: POLL_MS,
     log: () => {},
     launchSidecar: async (configuration) => {
