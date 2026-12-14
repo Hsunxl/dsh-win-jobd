@@ -13,7 +13,9 @@ import { assertWatchdogVerdict } from './watchdog.mjs'
 export const READ_OUTPUT_MAX_BYTES = 1024 * 1024
 
 /** Largest stdin payload one `write_stdin` may carry, before base64 expansion. */
-export const WRITE_STDIN_MAX_BYTES = 1024 * 1024
+// The server rejects anything above its own 64 KiB stdin cap, so the adapter fails locally with a
+// clear error instead of round-tripping a request that cannot succeed.
+export const WRITE_STDIN_MAX_BYTES = 64 * 1024
 /** Default poll cadence for {@link SidecarClient.waitForTerminal}. */
 export const DEFAULT_HEALTH_POLL_MS = 150
 

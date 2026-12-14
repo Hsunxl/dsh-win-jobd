@@ -1316,6 +1316,13 @@ pub mod pattern {
                 'n' => Ok(Node::Char('\n')),
                 'r' => Ok(Node::Char('\r')),
                 't' => Ok(Node::Char('\t')),
+                // Alphabetic escapes this engine does not implement must fail loudly: treating
+                // `\b` or `\p{L}` as a literal would silently match the wrong text, and the
+                // contract makes a bad pattern `ERR_INVALID_REQUEST` rather than a guess.
+                other if other.is_ascii_alphanumeric() => Err(format!(
+                    "unsupported escape '\\{other}' at offset {}",
+                    self.pos.saturating_sub(2)
+                )),
                 other => Ok(Node::Char(other)),
             }
         }

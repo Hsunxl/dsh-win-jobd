@@ -15,6 +15,9 @@ report instead of silently diverging: the gates and the adapter are written agai
 `src/main.rs` belongs to the integrator alone: it carries the config wiring between U2's flags and
 U1's console handler.
 
+The in-process pipe path survives only as the explicit `DSH_SIDECAR_SPAWN=inproc` fallback and under
+`cfg!(test)`; `--serve` uses the broker by default and G1 proves it (`helper_broker_live`).
+
 No subagent may run `git commit`, `git checkout`, `git stash`, `git reset`, or edit another unit's
 files. `cargo build/test` may run concurrently: cargo's lock serialises them, wait instead of
 killing the other process.
@@ -130,7 +133,7 @@ not use `detached: true`.
 
 ## 8. Redlines
 
-- Nothing outside `D:/A_Whats_DSH/dsh-win-sidecar` may change.
+- Nothing outside this repository may change.
 - No secrets, no user paths, no vendor-internal names in any file; the audit enforces it.
 - Never kill a job because stdout went quiet (R8). A quiet job is renewed or escalated, never
   terminated, unless a Tier-1 verdict with a fresh fencing token says so.

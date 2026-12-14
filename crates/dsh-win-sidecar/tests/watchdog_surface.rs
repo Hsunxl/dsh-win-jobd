@@ -573,7 +573,7 @@ fn renew_lease_extends_the_lease_and_recovers_suspected_stall() {
 }
 
 #[test]
-fn terminate_and_postmortem_stops_the_tree_and_persists_a_receipt() {
+fn terminate_and_postmortem_marks_the_job_and_persists_a_receipt() {
     let dir = scratch("terminate");
     let backend = ScriptedBackend::new(0, false);
     let session = session(&dir, Arc::clone(&backend), 100, 200);

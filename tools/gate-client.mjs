@@ -758,10 +758,6 @@ function sampleHandleFacts(serverPid) {
  */
 async function gateG1(ctx) {
   const checks = [];
-  // Taken before the burst so the delta is attributable to the burst alone:
-  // one connection, two long jobs and fifty short ones all opened and closed
-  // through the same server and the same broker.
-  const preBurst = sampleHandleFacts(ctx.handle.pid);
   const startedAt = Date.now();
   const samples = [];
   const repo = path.join(ctx.tmpRoot, 'repo');
@@ -773,6 +769,29 @@ async function gateG1(ctx) {
     pushCheck(checks, 'git_init', false, describeError(err) + ' stderr=' + safeJson(String(err.stderr || ''), 400));
     return resultOf(checks, 'cannot build the temp git repo', samples);
   }
+
+  // Warm up before the baseline: the first job of a server allocates the per-connection buffers
+  // and starts the broker, and those handles must not be charged to the burst. Without this the
+  // delta sits exactly on the contract bound and the gate is flaky at the edge.
+  let warmupError = null;
+  try {
+    const warm = await ctx.client.startJob(jobParams(ctx, {
+      command: 'cmd /c exit 0',
+      cwd: repo,
+      done_condition: 'process.exit==0',
+      log_path: path.join(ctx.logsDir, 'g1-warmup.log'),
+      lease_ms: 30000,
+      output_bytes_cap: 65536,
+    }), { timeoutMs: 20000 });
+    await ctx.client.stopJob(warm.job_id, { timeoutMs: 20000 });
+  } catch (err) {
+    warmupError = describeError(err);
+  }
+  if (warmupError !== null) samples.push({ step: 'warmup', error: warmupError });
+
+  // Taken before the burst so the delta is attributable to the burst alone: one connection, two
+  // long jobs and fifty short ones all opened and closed through the same server and broker.
+  const preBurst = sampleHandleFacts(ctx.handle.pid);
 
   const specs = [];
   for (let i = 0; i < 50; i += 1) {
@@ -1568,11 +1587,15 @@ async function gateG8(ctx) {
   }
   const monitorMs = Date.now() - monitorT0;
   await reader;
-  const wakeLatencyMs = markerSeenAt === null ? null : monitorMs - (markerSeenAt - monitorT0);
+  // Clock alignment between the reader loop and this frame can make the raw difference a hair
+  // negative, so clamp at zero; the contract bound is 100 ms and a poll-based implementation
+  // would drift past it.
+  let wakeLatencyMs = markerSeenAt === null ? null : monitorMs - (markerSeenAt - monitorT0);
+  if (wakeLatencyMs !== null && wakeLatencyMs < 0) wakeLatencyMs = 0;
   samples.push({ step: 'monitor', monitor, monitorError, monitor_ms: monitorMs, marker_seen_ms: markerSeenAt === null ? null : markerSeenAt - monitorT0, wake_latency_ms: wakeLatencyMs });
   pushCheck(checks, 'monitor_matched_the_log_line', monitor !== null && monitor.matched === true && monitor.reason === 'regex_match',
     monitor === null ? monitorError : { matched: monitor.matched, reason: monitor.reason, line: monitor.matched_line });
-  pushCheck(checks, 'monitor_woke_under_150ms', wakeLatencyMs !== null && wakeLatencyMs < 150,
+  pushCheck(checks, 'monitor_woke_under_100ms', wakeLatencyMs !== null && wakeLatencyMs < 100,
     { wake_latency_ms: wakeLatencyMs, monitor_ms: monitorMs });
   return resultOf(checks, 'spam=' + spamId + ' monitor=' + String(wakeLatencyMs) + 'ms', samples);
 }

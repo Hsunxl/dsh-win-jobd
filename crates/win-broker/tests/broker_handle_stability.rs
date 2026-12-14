@@ -100,7 +100,7 @@ fn run_cycle(client: &mut BrokerClient, cwd: &Path) {
     // Release the Job only after the kernel reports the tree empty.
     let deadline = Instant::now() + Duration::from_millis(10_000);
     loop {
-        let active = job.active_processes().unwrap_or(0);
+        let active = job.active_processes().expect("active process count");
         if active == 0 {
             break;
         }
@@ -114,7 +114,7 @@ fn run_cycle(client: &mut BrokerClient, cwd: &Path) {
 
 /// Handle count of a process, or 0 when it cannot be read.
 fn count_of(process: Handle) -> u32 {
-    handle_count(process).unwrap_or(0)
+    handle_count(process).expect("handle count: a failed read must not look like a stable one")
 }
 
 /// Drain one pipe to EOF.
