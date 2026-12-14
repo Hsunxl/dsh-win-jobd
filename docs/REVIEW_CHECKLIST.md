@@ -6,7 +6,7 @@ Audited against `git diff`/`git log` and fresh command output, never against a s
 
 | id | expectation | how to check |
 | --- | --- | --- |
-| R1 | no `JOB_OBJECT_LIMIT_JOB_TIME`; lease via `SetWaitableTimer` | `grep -rn "JOB_TIME\|JobTime" crates/` returns nothing; timer call present |
+| R1 | `JOB_OBJECT_LIMIT_JOB_TIME` is never defined or set; leases are judged by a `SetWaitableTimer` UTC deadline | grep for the flag finds comments and the self-audit needle only (`JOB_OBJECT_MSG_JOB_TIME_LIMIT` may be declared but is never set); the lease watchdog thread must show timer calls |
 | R2 | no `WaitForSingleObject` on a Job handle; IOCP `ACTIVE_PROCESS_ZERO` | `grep -rn "WaitForSingleObject" crates/` reviewed by hand; `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` present |
 | R3 | `KILL_ON_JOB_CLOSE`; no `BREAKAWAY_OK`/`SILENT_BREAKAWAY_OK`/`UIRestrictions`; `CPU_RATE_CONTROL_ENABLE|HARD_CAP` only under class 15 | `grep -rn "BREAKAWAY\|UIRestrictions" crates/` empty |
 | R4 | no `CTRL_C_EVENT` to a non-zero pgid; pipe mode `CTRL_BREAK_EVENT`; ConPTY writes `0x03`, no `CREATE_NEW_PROCESS_GROUP`, dedicated-thread `ClosePseudoConsole` | grep + read the shutdown path |

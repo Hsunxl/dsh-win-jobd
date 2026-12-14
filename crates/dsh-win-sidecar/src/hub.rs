@@ -101,7 +101,13 @@ impl NotificationHub {
                             }
                         }
                         Ok(None) => {}
-                        Err(_) => break,
+                        Err(error) => {
+                            // The completion port is the only thing that can observe
+                            // `ACTIVE_PROCESS_ZERO`; one bad packet must not kill the thread that
+                            // every stop waits on. Log, back off, keep polling until shutdown.
+                            eprintln!("dsh-win-sidecar: job notification error: {error}");
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
                     }
                 }
             })
