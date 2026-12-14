@@ -20,10 +20,10 @@ fn class_92_on_an_exited_process_handle() {
     assert!(matches!(outcome, sys::WaitOutcome::Signaled(_)), "child never signalled");
     assert_eq!(exit_code(process).expect("exit code"), 7);
 
-    let after = process_sequence_number(process);
-    println!("CLASS92 before={before:#x} after={after:?}");
-    match after {
-        Ok(sequence) => assert_eq!(sequence, before, "a reused handle must keep its sequence"),
-        Err(error) => println!("CLASS92 status={error:?}"),
-    }
+    // Measured on 10.0.26300.10251: the query still returns `STATUS_SUCCESS` (0x00000000) and the
+    // same sequence number (0x2b8e4 = 178404) after the process object is signalled, so identity
+    // capture is safe against a handle whose process already exited. Not `0xC000010A`.
+    let after = process_sequence_number(process)
+        .expect("class 92 must still answer for a signalled process handle");
+    assert_eq!(after, before, "an exited process keeps its sequence number");
 }
