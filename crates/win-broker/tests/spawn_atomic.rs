@@ -165,7 +165,9 @@ fn managed_jobs_kill_their_tree_when_the_last_handle_closes() {
 #[test]
 fn pipe_mode_defaults_are_the_documented_flag_set() {
     let flags = default_creation_flags(JobMode::Pipe);
-    assert_eq!(flags & sys::CREATE_NO_WINDOW, sys::CREATE_NO_WINDOW);
+    // The console is shared with the sidecar on purpose: a private console would make the
+    // polite stop path a no-op. See `default_creation_flags`.
+    assert_eq!(flags & sys::CREATE_NO_WINDOW, 0);
     assert_eq!(
         flags & sys::CREATE_NEW_PROCESS_GROUP,
         sys::CREATE_NEW_PROCESS_GROUP

@@ -123,9 +123,12 @@ pub fn managed_job() -> Result<JobObject, BrokerError> {
 /// because a console control event aimed at a process group would collide with the pseudo console.
 pub fn default_creation_flags(mode: JobMode) -> u32 {
     match mode {
-        JobMode::Pipe => {
-            sys::CREATE_NO_WINDOW | sys::CREATE_NEW_PROCESS_GROUP | sys::CREATE_UNICODE_ENVIRONMENT
-        }
+        // No `CREATE_NO_WINDOW`: that flag gives every job its own hidden console, and a
+        // console control event raised by this process then never reaches the child (measured:
+        // the raise call returns TRUE while the child handler never fires). Sharing the sidecar
+        // console keeps the polite stop path real; stdio is redirected to pipes, so nothing
+        // leaks onto that console.
+        JobMode::Pipe => sys::CREATE_NEW_PROCESS_GROUP | sys::CREATE_UNICODE_ENVIRONMENT,
         JobMode::Conpty => sys::CREATE_UNICODE_ENVIRONMENT,
     }
 }
@@ -268,9 +271,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pipe_mode_flags_ask_for_a_hidden_console_and_a_process_group() {
+    fn pipe_mode_flags_share_the_parent_console_and_request_a_process_group() {
         let flags = default_creation_flags(JobMode::Pipe);
-        assert_eq!(flags & sys::CREATE_NO_WINDOW, sys::CREATE_NO_WINDOW);
+        // A private console would swallow every console control event raised for the job.
+        assert_eq!(flags & sys::CREATE_NO_WINDOW, 0);
         assert_eq!(
             flags & sys::CREATE_NEW_PROCESS_GROUP,
             sys::CREATE_NEW_PROCESS_GROUP
