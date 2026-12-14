@@ -9,7 +9,7 @@
 use std::io::Read;
 use std::time::{Duration, Instant};
 
-use sidecar_proto::JobMode;
+use jobd_proto::JobMode;
 use win_broker::conpty_spawn::{close_conpty_on_thread, spawn_conpty};
 use win_broker::spawn::{managed_job, SpawnRequest};
 use win_ffi::conpty::ConsoleSize;

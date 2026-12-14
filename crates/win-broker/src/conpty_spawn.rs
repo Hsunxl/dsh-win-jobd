@@ -11,7 +11,7 @@
 
 use std::thread::JoinHandle;
 
-use sidecar_proto::JobMode;
+use jobd_proto::JobMode;
 use win_ffi::conpty::{ConsoleSize, PseudoConsole};
 use win_ffi::pipe::{self, create_pipe, IoStatus};
 use win_ffi::process::{identity_from_handle, spawn_with_attributes, ProcessIdentity, SpawnOptions};

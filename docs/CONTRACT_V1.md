@@ -4,7 +4,7 @@ Everything in this file is wire-visible. Changing a name, code, or state here is
 
 ## 1. Transport
 
-- Named pipe `\\.\pipe\dsh-win-sidecar-v1-<owner-hash>-<profile-hash8>`; `DSH_SIDECAR_PIPE` overrides it (tests).
+- Named pipe `\\.\pipe\dsh-win-jobd-v1-<owner-hash>-<profile-hash8>`; `DSH_JOBD_PIPE` overrides it (tests).
 - Server: `PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED`; primary listener adds `FILE_FLAG_FIRST_PIPE_INSTANCE`;
   `PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS (0x8)`.
 - Security: `SECURITY_ATTRIBUTES { bInheritHandle: 0, lpSecurityDescriptor: SDDL "D:P(A;;GA;;;OW)(A;;GA;;;SY)" }`
@@ -13,7 +13,7 @@ Everything in this file is wire-visible. Changing a name, code, or state here is
 
 ## 2. Handshake
 
-First frame must be `hello`. Token source: `%LOCALAPPDATA%\dsh-win-sidecar\<profile-hash8>\sidecar.lock.json`
+First frame must be `hello`. Token source: `%LOCALAPPDATA%\dsh-win-jobd\<profile-hash8>\jobd.lock.json`
 with `{pid, process_seq, pipe, token_hex, proto_version: 1}`; `token_hex` is 32 CSPRNG bytes, lowercase hex.
 Comparison is constant-time. Wrong token -> `ERR_UNAUTHENTICATED` (-32001) and the connection closes.
 Wrong `proto_version` -> `ERR_UNSUPPORTED_PROTO` (-32002).
@@ -42,7 +42,7 @@ Wrong `proto_version` -> `ERR_UNSUPPORTED_PROTO` (-32002).
 
 `hello`, `start_job`, `read_output`, `query_health`, `renew_lease`, `stop_job`, `list_jobs`,
 `remove_job`, `reconcile`, `attach_events`, `diagnose_lock`.
-Shapes live in `crates/sidecar-proto/src/types.rs`; that file is the normative definition.
+Shapes live in `crates/jobd-proto/src/types.rs`; that file is the normative definition.
 
 ## 5. Persistence
 

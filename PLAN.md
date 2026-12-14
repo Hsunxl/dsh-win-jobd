@@ -1,8 +1,9 @@
-# dsh-win-sidecar — plan
+# dsh-win-jobd — plan
 
-Windows background-job sidecar for DSH: an out-of-process control plane that owns process trees,
-Job objects, leases, a durable registry, and multi-signal health probes, so the agent host never
-blocks on a wall-clock timeout again.
+Out-of-process Windows Job custody, kernel stall attribution, and provable quiescence daemon for
+DeepSeek Harness. It picks up where a deadline guard stops: the child tree is reaped and proven
+empty even after the host and its runner are gone. Override the default `ctx.jobs` provider via
+Cordis composition (`disabled: true` + `insert`); zero edits to DSH core or `dsh-flash-presets`.
 
 ## Constraints (hard)
 
@@ -16,14 +17,14 @@ blocks on a wall-clock timeout again.
 
 | Wave | Units | Exit criteria |
 | --- | --- | --- |
-| W0 | `sidecar-proto`, `win-ffi` | frozen enum/params, framing tests, FFI probes recorded |
+| W0 | `jobd-proto`, `win-ffi` | frozen enum/params, framing tests, FFI probes recorded |
 | W1 | `win-broker` | atomic `JOB_LIST`, broker handoff, ConPTY/overlapped pipe, log quota |
 | W1 | `win-probes` | class-8 I/O delta, handle count, listening ports, WCT cycle, echo-input, template novelty |
-| W1 | `dsh-win-sidecar` | SQLite registry + fencing CAS + reconcile + hardened pipe server + 3-stage shutdown |
-| W1 | `packages/dsh-sidecar-adapter` | `JobRegistry` subclass over the pipe + upstream issue draft |
-| W2 | integration | 4 P0 stress gates on real Win11 processes |
+| W1 | `dsh-win-jobd` | SQLite registry + fencing CAS + reconcile + hardened pipe server + 3-stage shutdown |
+| W1 | `packages/dsh-win-jobd` | `JobRegistry` subclass over the pipe + upstream issue draft |
+| W2 | hardening + P1-B | 8 live gates on Win11 real processes, broker in serve, winsqlite3 System32 pin |
 
-## P0 stress gates (acceptance, never toy tests)
+## Acceptance gates (G1-G8, real Win11 processes)
 
 1. `G1_50_CONCURRENT_EOF` — 50 parallel short `git status` + 2 long jobs, 50/50 exit 0, no EOF hang.
 2. `G2_CRASH_RECONCILE_STOP` — kill the client, reattach, `reconcile` matches `process_seq`, `stop_job` reaches `ActiveProcesses == 0`.
@@ -33,12 +34,12 @@ blocks on a wall-clock timeout again.
 
 | Unit | Files | Tests |
 | --- | --- | --- |
-| `sidecar-proto` (frozen contract) | 6 | 9 |
+| `jobd-proto` (frozen contract) | 6 | 9 |
 | `win-ffi` (raw-dylib bindings + 2 probes) | 22 | 46 |
 | `win-broker` (atomic spawn, broker, log sink) | 14 | 48 |
 | `win-probes` (class-8, ports, WCT, novelty) | 6 | 12 |
-| `dsh-win-sidecar` (registry, pipe server, stop) | 21 | 58 |
-| `packages/dsh-sidecar-adapter` (Node) | 20 | 90 (node --test) |
+| `dsh-win-jobd` (registry, pipe server, stop) | 21 | 58 |
+| `packages/dsh-win-jobd` (Node) | 20 | 90 (node --test) |
 
 P0 gates on Windows `10.0.26300.10251`, real processes:
 
@@ -91,7 +92,7 @@ the Job. Inheritance stays off, and the pseudo console is not combined with `PAR
 
 ## Eight gates on the release binary
 
-`node tools/run-gates.mjs --exe target/release/dsh-win-sidecar.exe` on Windows `10.0.26300.10251`:
+`node tools/run-gates.mjs --exe target/release/dsh-win-jobd.exe` on Windows `10.0.26300.10251`:
 
 | Gate | Result | Observed |
 | --- | --- | --- |

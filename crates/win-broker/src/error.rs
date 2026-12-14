@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use sidecar_proto::ErrorCode;
+use jobd_proto::ErrorCode;
 
 /// Failure of an atomic spawn, a log sink, or the broker worker loop.
 #[derive(Debug)]

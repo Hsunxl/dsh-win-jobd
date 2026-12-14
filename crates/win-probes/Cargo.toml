@@ -4,5 +4,5 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-sidecar-proto = { path = "../sidecar-proto" }
+jobd-proto = { path = "../jobd-proto" }
 win-ffi = { path = "../win-ffi" }

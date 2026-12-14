@@ -18,7 +18,7 @@
 //! anything, and it has no `TerminateProcess`/`TerminateJobObject` call site; a silent log alone
 //! can never make the probes kill a tree.
 
-use sidecar_proto::{HealthSample, IoCounters, JobState};
+use jobd_proto::{HealthSample, IoCounters, JobState};
 use win_ffi::job::{self, JobObject};
 use win_ffi::process;
 use win_ffi::sys;

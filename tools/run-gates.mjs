@@ -37,7 +37,7 @@ function logLine(text) { process.stderr.write('[run-gates] ' + text + '\n'); }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const exe = typeof args.exe === 'string' ? args.exe : (process.env.DSH_SIDECAR_EXE || '');
+  const exe = typeof args.exe === 'string' ? args.exe : (process.env.DSH_JOBD_EXE || '');
   const keep = args.keep === true;
   const outPath = typeof args.out === 'string' ? args.out : null;
   const forceReal = args['force-real'] === true;
@@ -50,7 +50,7 @@ async function main() {
     process.stderr.write('unknown gate(s): ' + unknown.join(', ') + '\nknown gates: ' + GATES.join(', ') + '\n');
     process.exit(2);
   }
-  if (exe.trim().length === 0) logLine('no --exe / DSH_SIDECAR_EXE: every gate will report startup_failure');
+  if (exe.trim().length === 0) logLine('no --exe / DSH_JOBD_EXE: every gate will report startup_failure');
   if (isMock) logLine('exe looks like the in-memory mock (' + exe + '); real-process gates will be skipped');
   if (keep) logLine('--keep: per-gate temp state dirs stay on disk (see each result sidecar.state_dir)');
 
@@ -83,7 +83,7 @@ async function main() {
     else totals.skip += 1;
   }
   const summary = {
-    harness: 'dsh-win-sidecar P0 gates',
+    harness: 'dsh-win-jobd P0 gates',
     protocol: 'u32-le-prefixed jsonrpc 2.0 over a named pipe (v1)',
     exe: exe.length > 0 ? exe : null,
     exe_is_mock: isMock,

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * In-memory mock of dsh-win-sidecar, used only to self-test the gate harness.
+ * In-memory mock of dsh-win-jobd, used only to self-test the gate harness.
  *
  * It speaks the real wire contract (u32 LE length prefix + JSON-RPC 2.0 over a named pipe,
- * methods and error codes copied from crates/sidecar-proto/src/types.rs and errors.rs) and the
- * real CLI contract from docs/SIDECAR_CLI.md, but it has NO process-tree semantics:
+ * methods and error codes copied from crates/jobd-proto/src/types.rs and errors.rs) and the
+ * real CLI contract from docs/JOBD_CLI.md, but it has NO process-tree semantics:
  *   - 'short' jobs settle on a timer with exit_code 0;
  *   - 'long' jobs stay `working` until stop_job;
  *   - 'quota' jobs (flood + small output_bytes_cap) write cap bytes and settle cancelled with
@@ -49,7 +49,7 @@ function flagValue(name, fallback = null) {
 }
 
 if (hasFlag('--version')) {
-  process.stdout.write('dsh-win-sidecar mock 0.0.0 proto=' + PROTO_VERSION + '\n');
+  process.stdout.write('dsh-win-jobd mock 0.0.0 proto=' + PROTO_VERSION + '\n');
   process.exit(0);
 }
 if (!hasFlag('--serve')) {
@@ -59,13 +59,13 @@ if (!hasFlag('--serve')) {
 
 const stateDir = path.resolve(flagValue('--state-dir', fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-mock-sidecar-'))));
 fs.mkdirSync(stateDir, { recursive: true });
-const lockPath = path.join(stateDir, 'sidecar.lock.json');
+const lockPath = path.join(stateDir, 'jobd.lock.json');
 const tokenFile = flagValue('--token-file', null);
 const token = tokenFile && fs.existsSync(tokenFile)
   ? fs.readFileSync(tokenFile, 'utf8').trim()
   : crypto.randomBytes(32).toString('hex');
 let pipeName = flagValue('--pipe', null);
-if (!pipeName) pipeName = PIPE_ROOT + 'dsh-win-sidecar-v1-mock-' + crypto.randomBytes(4).toString('hex');
+if (!pipeName) pipeName = PIPE_ROOT + 'dsh-win-jobd-v1-mock-' + crypto.randomBytes(4).toString('hex');
 else if (!pipeName.startsWith(PIPE_ROOT)) pipeName = PIPE_ROOT + pipeName;
 const verbose = hasFlag('--verbose') || flagValue('--log-level', '') === 'debug';
 function trace(text) { if (verbose) process.stderr.write('[mock] ' + text + '\n'); }

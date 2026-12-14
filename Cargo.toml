@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/sidecar-proto",
+    "crates/jobd-proto",
     "crates/win-ffi",
     "crates/win-broker",
     "crates/win-probes",
-    "crates/dsh-win-sidecar",
+    "crates/dsh-win-jobd",
 ]
 
 [workspace.package]

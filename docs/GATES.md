@@ -1,12 +1,12 @@
 # Acceptance gates (G1–G8)
 
 Driven by `tools/run-gates.mjs` over `tools/gate-client.mjs` (wire client + gate bodies). Protocol under test:
-`crates/sidecar-proto/src/types.rs` — u32 LE length prefix + JSON-RPC 2.0 over a named pipe, `hello` with the
-lock-file token (`docs/CONTRACT_V1.md`, `docs/SIDECAR_CLI.md`). Each gate boots its own sidecar with a private
+`crates/jobd-proto/src/types.rs` — u32 LE length prefix + JSON-RPC 2.0 over a named pipe, `hello` with the
+lock-file token (`docs/CONTRACT_V1.md`, `docs/JOBD_CLI.md`). Each gate boots its own sidecar with a private
 `--state-dir`, parses the one-line stdout banner, drives the scenario, then tears everything down.
 
 ```bash
-node tools/run-gates.mjs --exe <dsh-win-sidecar.exe>                     # all eight gates, JSON on stdout
+node tools/run-gates.mjs --exe <dsh-win-jobd.exe>                     # all eight gates, JSON on stdout
 node tools/run-gates.mjs --exe <exe> --only G5_CONPTY_LIVE_RPC --keep    # one gate, scratch tree kept
 node tools/run-gates.mjs --exe "node tools/mock-sidecar.mjs"             # harness self-test, real-only gates SKIP
 node tools/gate-client.mjs G7_STALL_WATCHDOG_FENCING_CAS --exe <exe>      # one gate, single JSON line
@@ -127,7 +127,7 @@ mock for wire-level triage, and every mock result carries the note that it prove
 
 ## Latest real run
 
-`target/debug/dsh-win-sidecar.exe` at `HEAD 39291d2` plus the uncommitted wave-2 work in the tree, Windows 11
+`target/debug/dsh-win-jobd.exe` at `HEAD 39291d2` plus the uncommitted wave-2 work in the tree, Windows 11
 `10.0.26300.10251`, one run per gate:
 
 | Gate | Result | Observed |
@@ -142,6 +142,6 @@ mock for wire-level triage, and every mock result carries the note that it prove
 | G8 | PASS 31.7 s | `drain3_livelock` true at novelty 0.005 after 888 960 bytes; monitor matched `WAKE_MARK_OK`, wake −1 ms |
 
 `G6` and `G7` are the two gate bodies whose contract behaviour is not in the binary yet: the probe loop marks a
-stall (`crates/dsh-win-sidecar/src/probe_loop.rs`) but neither renews the lease of a quiet job nor records an
+stall (`crates/dsh-win-jobd/src/probe_loop.rs`) but neither renews the lease of a quiet job nor records an
 escalation event for the transition it detects, because the row is already `suspected_stall` when the branch runs.
 Both gates are written to `docs/WAVE2_CONTRACT.md` section 6 and must not be relaxed to match the binary.

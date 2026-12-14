@@ -4,11 +4,11 @@
  *
  * Wire contract (never drift from it):
  *   - framing: u32 LE byte length prefix + UTF-8 JSON-RPC 2.0 payload, payload <= 4 MiB
- *     (crates/sidecar-proto/src/frame.rs)
- *   - method names, params and error codes: crates/sidecar-proto/src/types.rs and
- *     crates/sidecar-proto/src/errors.rs
+ *     (crates/jobd-proto/src/frame.rs)
+ *   - method names, params and error codes: crates/jobd-proto/src/types.rs and
+ *     crates/jobd-proto/src/errors.rs
  *   - transport: named pipe, docs/CONTRACT_V1.md section 1
- *   - startup banner: docs/SIDECAR_CLI.md
+ *   - startup banner: docs/JOBD_CLI.md
  *
  * Exports:
  *   connect({ pipe, token, clientName })      -> GateClient with hello already done
@@ -390,7 +390,7 @@ export function connect({ pipe, token, clientName, timeoutMs = DEFAULT_CALL_TIME
 export function resolveExe(spec) {
   const text = spec === undefined || spec === null ? '' : String(spec).trim();
   if (text.length === 0) {
-    throw new StartupError('startup_failure: no sidecar executable given (use --exe <path> or DSH_SIDECAR_EXE)');
+    throw new StartupError('startup_failure: no sidecar executable given (use --exe <path> or DSH_JOBD_EXE)');
   }
   if (fs.existsSync(text)) return { cmd: text, args: [] };
   const parts = text.split(' ').filter((part) => part.length > 0);
@@ -398,7 +398,7 @@ export function resolveExe(spec) {
   return { cmd: text, args: [] };
 }
 
-/** Lock file fallback: CONTRACT_V1 section 2 stores token_hex, SIDECAR_CLI prints token. */
+/** Lock file fallback: CONTRACT_V1 section 2 stores token_hex, JOBD_CLI prints token. */
 export function readLockToken(lockPath) {
   const candidates = [lockPath, lockPath + '.json'];
   for (const candidate of candidates) {
@@ -487,9 +487,9 @@ export function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-/** Launch `dsh-win-sidecar --serve ...` and wait for the one-line startup banner. */
+/** Launch `dsh-win-jobd --serve ...` and wait for the one-line startup banner. */
 export async function launchSidecar(opts = {}) {
-  const exeSpec = opts.exe === undefined ? process.env.DSH_SIDECAR_EXE : opts.exe;
+  const exeSpec = opts.exe === undefined ? process.env.DSH_JOBD_EXE : opts.exe;
   const { cmd, args } = resolveExe(exeSpec);
   const ownsStateDir = !opts.stateDir;
   const stateDir = opts.stateDir ? path.resolve(String(opts.stateDir)) : fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-gate-state-'));
@@ -581,7 +581,7 @@ export async function launchSidecar(opts = {}) {
     throw err;
   }
 
-  const lockPath = typeof ready.lock === 'string' && ready.lock.length > 0 ? ready.lock : path.join(stateDir, 'sidecar.lock.json');
+  const lockPath = typeof ready.lock === 'string' && ready.lock.length > 0 ? ready.lock : path.join(stateDir, 'jobd.lock.json');
   let token = typeof ready.token === 'string' && ready.token.length > 0 ? ready.token : null;
   if (!token) token = readLockToken(lockPath);
   if (!token) {

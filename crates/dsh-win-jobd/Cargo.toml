@@ -1,0 +1,16 @@
+[package]
+name = "dsh-win-jobd"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "dsh-win-jobd"
+path = "src/main.rs"
+
+[dependencies]
+jobd-proto = { path = "../jobd-proto" }
+win-ffi = { path = "../win-ffi" }
+win-broker = { path = "../win-broker" }
+win-probes = { path = "../win-probes" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

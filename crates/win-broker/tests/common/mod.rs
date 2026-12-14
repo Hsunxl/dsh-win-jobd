@@ -1,6 +1,6 @@
 //! Shared harness for the broker-client integration tests.
 //!
-//! The helper child of a real `--serve` process is `dsh-win-sidecar.exe --broker-worker`, which a
+//! The helper child of a real `--serve` process is `dsh-win-jobd.exe --broker-worker`, which a
 //! `win-broker` test cannot start (it is another package's binary). These tests therefore start
 //! *this test binary* as the helper: libtest runs only the `worker_child` test with `--exact`, and
 //! that test serves the protocol over the control pipe named in the environment. The protocol never

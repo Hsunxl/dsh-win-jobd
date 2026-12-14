@@ -1,0 +1,32 @@
+{
+  "name": "dsh-win-jobd",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Cordis adapters for the Windows background-job sidecar: a length-prefixed JSON-RPC named-pipe transport and a ctx.jobs registry implementation.",
+  "license": "MIT",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./frame": "./src/frame.mjs",
+    "./rpc": "./src/rpc.mjs",
+    "./errors": "./src/errors.mjs",
+    "./pipe": "./src/pipe.mjs",
+    "./ring": "./src/ring.mjs",
+    "./transport": "./src/transport.mjs",
+    "./client": "./src/client.mjs",
+    "./registry": "./src/registry.mjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.15"
+  },
+  "scripts": {
+    "test": "node --test test/",
+    "test:unit": "node --test test/frame.test.mjs test/hello.test.mjs test/errors.test.mjs test/readat.test.mjs test/pipe.test.mjs test/registry.test.mjs test/wave2.test.mjs"
+  }
+}

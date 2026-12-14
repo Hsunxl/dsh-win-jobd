@@ -5,7 +5,7 @@ edition.workspace = true
 
 # Wave 1: atomic Job spawn, helper broker, log quota.
 [dependencies]
-sidecar-proto = { path = "../sidecar-proto" }
+jobd-proto = { path = "../jobd-proto" }
 # The FFI layer is the only source of truth for Win32 names and constants.
 win-ffi = { path = "../win-ffi" }
 serde = { version = "1", features = ["derive"] }

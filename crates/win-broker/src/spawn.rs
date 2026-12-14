@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
-use sidecar_proto::JobMode;
+use jobd_proto::JobMode;
 use win_ffi::job::{JobLimits, JobObject};
 use win_ffi::pipe::create_pipe;
 use win_ffi::process::{

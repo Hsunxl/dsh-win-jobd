@@ -85,11 +85,11 @@ const OWNERS: &[(&str, &str, usize)] = &[
     // The stop ladder owns the polite signal, and the console handler has to name the event it
     // swallows; nowhere else in the sidecar may a console control event exist.
     (
-        "crates/dsh-win-sidecar/src/stop.rs",
+        "crates/dsh-win-jobd/src/stop.rs",
         concat!("GenerateConsole", "CtrlEvent"),
         1,
     ),
-    ("crates/dsh-win-sidecar/src/stop.rs", concat!("CTRL_C_", "EVENT"), 1),
+    ("crates/dsh-win-jobd/src/stop.rs", concat!("CTRL_C_", "EVENT"), 1),
 ];
 
 /// Assert that every forbidden needle stays inside the file that owns it.
@@ -123,15 +123,15 @@ fn no_forbidden_kernel_primitive_escapes_its_owner() {
 fn the_scan_covers_every_workspace_crate() {
     let sources = workspace_sources();
     for needle in [
-        "crates/sidecar-proto/src/types.rs",
+        "crates/jobd-proto/src/types.rs",
         "crates/win-ffi/src/sys.rs",
         "crates/win-ffi/src/process.rs",
         "crates/win-ffi/src/snapshot.rs",
         "crates/win-broker/src/broker.rs",
         "crates/win-broker/src/spawn.rs",
         "crates/win-probes/src/sample.rs",
-        "crates/dsh-win-sidecar/src/stop.rs",
-        "crates/dsh-win-sidecar/src/backend_win.rs",
+        "crates/dsh-win-jobd/src/stop.rs",
+        "crates/dsh-win-jobd/src/backend_win.rs",
     ] {
         assert!(
             sources.iter().any(|(path, _)| path == needle),
@@ -273,7 +273,7 @@ fn frozen_signatures_still_match_the_documented_shapes() {
         cwd: std::path::PathBuf::new(),
         env: Vec::new(),
         job: win_ffi::job::JobObject::anonymous().expect("job"),
-        mode: sidecar_proto::JobMode::Pipe,
+        mode: jobd_proto::JobMode::Pipe,
     };
     assert!(request.env.is_empty());
     let spawned: Option<crate::spawn::SpawnedProcess> = None;

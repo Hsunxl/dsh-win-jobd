@@ -1,10 +1,10 @@
 # Architecture
 
 ```
-Agent host (DSH) ── ctx.jobs (seam) ── adapter plugin (packages/dsh-sidecar-adapter)
+Agent host (DSH) ── ctx.jobs (seam) ── adapter plugin (packages/dsh-win-jobd)
                                              │  u32 LE + JSON-RPC 2.0 over \\.\pipe\...
                                              ▼
-                                   dsh-win-sidecar (server)
+                                   dsh-win-jobd (server)
         ┌──────────────────┬───────────────┬──────────────┬────────────────┐
    registry (SQLite)   spawner        probes          log writer      disposer
    single writer       Job+JOB_LIST   class8/WCT      OVERLAPPED      uncertain
@@ -13,8 +13,8 @@ Agent host (DSH) ── ctx.jobs (seam) ── adapter plugin (packages/dsh-side
 
 ## Processes
 
-- `dsh-win-sidecar --serve` owns the pipe, the registry, and every managed Job.
-- `dsh-win-sidecar --broker-worker` is an optional handoff child: it duplicates the three stdio
+- `dsh-win-jobd --serve` owns the pipe, the registry, and every managed Job.
+- `dsh-win-jobd --broker-worker` is an optional handoff child: it duplicates the three stdio
   handles exactly once per job, creates the target with `PARENT_PROCESS` + `HANDLE_LIST`, and
   closes its duplicated sources immediately after `CreateProcessW` returns.
 - Managed jobs never inherit a sidecar handle: `bInheritHandle = FALSE` everywhere except the

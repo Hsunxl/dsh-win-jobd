@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use sidecar_proto::JobMode;
+use jobd_proto::JobMode;
 use win_broker::error::BrokerError;
 use win_broker::spawn::{default_creation_flags, managed_job, spawn_atomic, spawn_with_flags, SpawnRequest};
 use win_ffi::job::JobObject;

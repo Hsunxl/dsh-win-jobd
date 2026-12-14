@@ -3,7 +3,7 @@
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
-use sidecar_proto::{HealthSample, JobState};
+use jobd_proto::{HealthSample, JobState};
 use win_ffi::job::{JobLimits, JobObject};
 use win_ffi::process::{self, SpawnOptions};
 use win_ffi::sys;

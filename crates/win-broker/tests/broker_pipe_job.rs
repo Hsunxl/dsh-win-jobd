@@ -12,7 +12,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use sidecar_proto::JobMode;
+use jobd_proto::JobMode;
 use win_broker::broker::{BrokerClient, PipeSpawn};
 use win_broker::{default_creation_flags, managed_job};
 use win_ffi::job::JobObject;

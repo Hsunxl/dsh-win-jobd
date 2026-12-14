@@ -82,7 +82,7 @@ actually attached.
 
 ## Broker worker
 
-`dsh-win-sidecar --broker-worker` runs `run_broker_worker(stdin, stdout)`: one JSON request per line,
+`dsh-win-jobd --broker-worker` runs `run_broker_worker(stdin, stdout)`: one JSON request per line,
 one JSON reply per line, flushed per reply. A request is flat:
 
 ```json

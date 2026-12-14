@@ -8,14 +8,14 @@ report instead of silently diverging: the gates and the adapter are written agai
 
 | Unit | Owns (may edit) | Must not edit |
 | --- | --- | --- |
-| U1 P0 hardening | `crates/win-ffi/src/sqlite.rs`, `crates/win-ffi/src/sys.rs`, `crates/win-ffi/src/snapshot.rs`, `crates/win-ffi/src/process.rs`, `crates/win-broker/src/audit.rs`, `crates/win-broker/src/broker.rs`, `crates/dsh-win-sidecar/src/backend_win.rs`, `crates/dsh-win-sidecar/src/stop.rs`, `crates/win-ffi/tests/**`, `crates/win-broker/tests/**` | `src/session.rs`, `src/lifecycle.rs`, `src/dispatch.rs`, `src/registry.rs`, `src/hub.rs`, `src/watchdog.rs`, `crates/sidecar-proto/**`, `packages/**`, `tools/**`, `docs/UPSTREAM_*` |
-| U2 P1-B lease/watchdog/monitor | `crates/sidecar-proto/src/**`, `crates/dsh-win-sidecar/src/session.rs`, `src/lifecycle.rs`, `src/dispatch.rs`, `src/registry.rs`, `src/hub.rs`, `src/args.rs`, new `src/watchdog.rs`, new `src/probe_loop.rs`, `src/lib.rs`, `crates/dsh-win-sidecar/tests/**` | `src/stop.rs`, `src/main.rs`, `src/backend_win.rs`, `crates/win-ffi/**`, `crates/win-broker/**`, `packages/**`, `tools/**`, `docs/UPSTREAM_*` |
-| U3 adapter + upstream doc + gates | `packages/dsh-sidecar-adapter/src/**`, `packages/dsh-sidecar-adapter/test/**`, `docs/UPSTREAM_ISSUE_DEEPSEEK_HARNESS.md`, `tools/gate-client.mjs`, `tools/run-gates.mjs`, `tools/gates/**` (new), `docs/GATES.md` | `crates/**` |
+| U1 P0 hardening | `crates/win-ffi/src/sqlite.rs`, `crates/win-ffi/src/sys.rs`, `crates/win-ffi/src/snapshot.rs`, `crates/win-ffi/src/process.rs`, `crates/win-broker/src/audit.rs`, `crates/win-broker/src/broker.rs`, `crates/dsh-win-jobd/src/backend_win.rs`, `crates/dsh-win-jobd/src/stop.rs`, `crates/win-ffi/tests/**`, `crates/win-broker/tests/**` | `src/session.rs`, `src/lifecycle.rs`, `src/dispatch.rs`, `src/registry.rs`, `src/hub.rs`, `src/watchdog.rs`, `crates/jobd-proto/**`, `packages/**`, `tools/**`, `docs/UPSTREAM_*` |
+| U2 P1-B lease/watchdog/monitor | `crates/jobd-proto/src/**`, `crates/dsh-win-jobd/src/session.rs`, `src/lifecycle.rs`, `src/dispatch.rs`, `src/registry.rs`, `src/hub.rs`, `src/args.rs`, new `src/watchdog.rs`, new `src/probe_loop.rs`, `src/lib.rs`, `crates/dsh-win-jobd/tests/**` | `src/stop.rs`, `src/main.rs`, `src/backend_win.rs`, `crates/win-ffi/**`, `crates/win-broker/**`, `packages/**`, `tools/**`, `docs/UPSTREAM_*` |
+| U3 adapter + upstream doc + gates | `packages/dsh-win-jobd/src/**`, `packages/dsh-win-jobd/test/**`, `docs/UPSTREAM_ISSUE_DEEPSEEK_HARNESS.md`, `tools/gate-client.mjs`, `tools/run-gates.mjs`, `tools/gates/**` (new), `docs/GATES.md` | `crates/**` |
 
 `src/main.rs` belongs to the integrator alone: it carries the config wiring between U2's flags and
 U1's console handler.
 
-The in-process pipe path survives only as the explicit `DSH_SIDECAR_SPAWN=inproc` fallback and under
+The in-process pipe path survives only as the explicit `DSH_JOBD_SPAWN=inproc` fallback and under
 `cfg!(test)`; `--serve` uses the broker by default and G1 proves it (`helper_broker_live`).
 
 No subagent may run `git commit`, `git checkout`, `git stash`, `git reset`, or edit another unit's
@@ -24,7 +24,7 @@ killing the other process.
 
 ## 2. New protocol surface (frozen)
 
-Error codes already reserved in `sidecar-proto/src/errors.rs`: `ERR_STALE_FENCING_TOKEN = -32009`.
+Error codes already reserved in `jobd-proto/src/errors.rs`: `ERR_STALE_FENCING_TOKEN = -32009`.
 Payload shape for that error: `data: { current_fencing_token: u64, state: JobState }`.
 
 ### 2.1 `write_stdin`
@@ -81,7 +81,7 @@ foreground_nudge:    { job_id, fencing_token, reason }
 
 `JobState` gains `input_required` next to the existing `working`, `suspected_stall`, `cancelled`,
 `failed`, `completed`, `quarantined`, `starting`, `starting_failed` (keep the existing discriminator
-spelling conventions of `sidecar-proto/src/types.rs`).
+spelling conventions of `jobd-proto/src/types.rs`).
 
 `health_json` (persisted each probe cycle) carries at least:
 
@@ -108,7 +108,7 @@ await adapter.applyWatchdogVerdict(jobId, { expectedFencingToken, verdict, exten
 adapter.watchdogReviewer = async (context) => undefined;
 ```
 
-`packages/dsh-sidecar-adapter` must spawn `dsh-win-sidecar.exe` with `windowsHide: true` and must
+`packages/dsh-win-jobd` must spawn `dsh-win-jobd.exe` with `windowsHide: true` and must
 not use `detached: true`.
 
 ## 6. Eight gates (release exe)
@@ -127,8 +127,8 @@ not use `detached: true`.
 ## 7. Merge order and verification
 
 1. U1, U2, U3 land without commits; the integrator reviews `git diff`, then commits per unit.
-2. `cargo test --workspace --offline` and `node --test` inside `packages/dsh-sidecar-adapter`.
-3. `cargo build --release --offline`, then `node tools/run-gates.mjs --exe target/release/dsh-win-sidecar.exe`.
+2. `cargo test --workspace --offline` and `node --test` inside `packages/dsh-win-jobd`.
+3. `cargo build --release --offline`, then `node tools/run-gates.mjs --exe target/release/dsh-win-jobd.exe`.
 4. `node scripts/privacy-audit.mjs` must report `0 hits`.
 
 ## 8. Redlines

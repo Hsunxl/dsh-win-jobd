@@ -5,3 +5,7 @@ Cargo.lock
 *.db-shm
 *.log
 probe/
+g8*.json
+g8b*.json
+tools/.u2-*.mjs
+*.gate-tmp*

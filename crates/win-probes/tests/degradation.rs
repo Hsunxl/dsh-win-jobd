@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use sidecar_proto::JobState;
+use jobd_proto::JobState;
 use win_ffi::job::JobObject;
 use win_ffi::sys;
 use win_probes::{sample_tree_detailed, sample_tree_with_notes, wct_cycle_for_thread};

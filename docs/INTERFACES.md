@@ -1,6 +1,6 @@
 # Cross-crate interfaces (wave 1, frozen for the fan-out)
 
-crates/dsh-win-sidecar compiles against exactly these signatures. Sibling crates may add more,
+crates/dsh-win-jobd compiles against exactly these signatures. Sibling crates may add more,
 but changing these is a breaking change for the integrator.
 
 ## win_ffi (landed, 44 tests)
@@ -21,7 +21,7 @@ pub struct SpawnRequest {
     pub cwd: std::path::PathBuf,
     pub env: Vec<(String, String)>,
     pub job: win_ffi::job::JobObject,
-    pub mode: sidecar_proto::JobMode,
+    pub mode: jobd_proto::JobMode,
 }
 
 pub struct SpawnedProcess {
@@ -55,7 +55,7 @@ pub fn run_broker_worker(
 ## win_probes (W2 owns)
 
 ```rust
-pub fn sample_tree(job: &win_ffi::job::JobObject, root_pid: u32, now_ms: i64) -> sidecar_proto::HealthSample;
+pub fn sample_tree(job: &win_ffi::job::JobObject, root_pid: u32, now_ms: i64) -> jobd_proto::HealthSample;
 pub fn novelty_tracker() -> NoveltyTracker;
 impl NoveltyTracker { pub fn push_line(&mut self, line: &str); pub fn novelty(&self) -> f64; }
 ```
