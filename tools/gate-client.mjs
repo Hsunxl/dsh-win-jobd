@@ -1,0 +1,1223 @@
+#!/usr/bin/env node
+/**
+ * P0 gate client + orchestrator for the Windows background-job sidecar.
+ *
+ * Wire contract (never drift from it):
+ *   - framing: u32 LE byte length prefix + UTF-8 JSON-RPC 2.0 payload, payload <= 4 MiB
+ *     (crates/sidecar-proto/src/frame.rs)
+ *   - method names, params and error codes: crates/sidecar-proto/src/types.rs and
+ *     crates/sidecar-proto/src/errors.rs
+ *   - transport: named pipe, docs/CONTRACT_V1.md section 1
+ *   - startup banner: docs/SIDECAR_CLI.md
+ *
+ * Exports:
+ *   connect({ pipe, token, clientName })      -> GateClient with hello already done
+ *   client.rpc(method, params, { timeoutMs }) -> parsed JSON-RPC result
+ *   client.close()
+ *   rpc({ pipe, token }, method, params)    -> one-shot connect/call/close helper
+ *   launchSidecar({ exe, stateDir, ... })     -> sidecar process handle
+ *   runGate(name, { exe, keep })              -> { gate, status, duration_ms, detail, samples }
+ *
+ * CLI:
+ *   node tools/gate-client.mjs <gate> [--exe <binary-or-'node script.mjs'>] [--keep]
+ *   node tools/gate-client.mjs --as-client      internal: the G2 crash child
+ */
+import net from 'node:net';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawn, execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+export const PROTO_VERSION = 1;
+export const MAX_FRAME_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_CALL_TIMEOUT_MS = 15000;
+export const TERMINAL_STATES = new Set(['completed', 'failed', 'cancelled']);
+/** A job is still alive: working, or flipped to suspected_stall by a watchdog window. */
+export const ALIVE_STATES = new Set(['working', 'suspected_stall', 'input_required']);
+export const GATES = [
+  'G1_50_CONCURRENT_EOF',
+  'G2_CRASH_RECONCILE_STOP',
+  'G3_OUTPUT_QUOTA_BOMB',
+  'G4_TREE_IMMEDIATE_RMDIR',
+];
+export const GATE_BUDGET_MS = {
+  G1_50_CONCURRENT_EOF: 120000,
+  G2_CRASH_RECONCILE_STOP: 120000,
+  G3_OUTPUT_QUOTA_BOMB: 90000,
+  G4_TREE_IMMEDIATE_RMDIR: 120000,
+};
+
+// ---------------------------------------------------------------- errors ---
+
+export class GateError extends Error {
+  constructor(code, message, extra = {}) {
+    super(message);
+    this.name = 'GateError';
+    this.code = code;
+    for (const [k, v] of Object.entries(extra)) if (v !== undefined) this[k] = v;
+  }
+}
+
+export class RpcError extends Error {
+  constructor(rpcCode, rpcMessage, data) {
+    super('jsonrpc ' + rpcCode + ' ' + rpcMessage);
+    this.name = 'RpcError';
+    this.rpcCode = rpcCode;
+    this.rpcMessage = rpcMessage;
+    this.data = data;
+  }
+}
+
+export class StartupError extends Error {
+  constructor(message, extra = {}) {
+    super(message);
+    this.name = 'StartupError';
+    this.code = 'startup_failure';
+    if (extra.stderr !== undefined) this.stderr = extra.stderr;
+    if (extra.exitCode !== undefined) this.exitCode = extra.exitCode;
+    if (extra.signal !== undefined) this.signal = extra.signal;
+  }
+}
+
+export class TimeoutError extends Error {
+  constructor(label, ms) {
+    super(label + ' did not answer within ' + ms + 'ms');
+    this.name = 'TimeoutError';
+    this.code = 'timeout';
+    this.label = label;
+    this.timeoutMs = ms;
+  }
+}
+
+export function safeJson(value, max = 600) {
+  let text;
+  try { text = JSON.stringify(value); } catch (err) { text = String(value); }
+  if (text === undefined) text = String(value);
+  return text.length > max ? text.slice(0, max) + '...' : text;
+}
+
+/** Flatten an error into one line that always carries code / errno / rpc code. */
+export function describeError(err) {
+  if (!err) return 'unknown_error';
+  if (err instanceof RpcError) {
+    return 'jsonrpc ' + err.rpcCode + ' ' + err.rpcMessage + (err.data === undefined ? '' : ' data=' + safeJson(err.data, 400));
+  }
+  const bits = [err.name || 'Error'];
+  if (err.code !== undefined && err.code !== null) bits.push('code=' + err.code);
+  if (err.errno !== undefined && err.errno !== null) bits.push('errno=' + err.errno);
+  if (err.syscall) bits.push('syscall=' + err.syscall);
+  if (err.path) bits.push('path=' + err.path);
+  if (err.rpcCode !== undefined) bits.push('rpc=' + err.rpcCode);
+  bits.push('message=' + String(err.message === undefined ? err : err.message));
+  return bits.join(' ');
+}
+
+// --------------------------------------------------------------- framing ---
+
+/** Wrap one JSON-RPC object in a u32 LE length-prefixed frame. */
+export function encodeFrame(value) {
+  const payload = Buffer.from(JSON.stringify(value), 'utf8');
+  if (payload.length === 0) throw new GateError('empty_frame', 'refusing to send an empty frame');
+  if (payload.length > MAX_FRAME_BYTES) {
+    throw new GateError('frame_too_large', 'payload ' + payload.length + ' bytes exceeds ' + MAX_FRAME_BYTES);
+  }
+  const head = Buffer.allocUnsafe(4);
+  head.writeUInt32LE(payload.length, 0);
+  return Buffer.concat([head, payload]);
+}
+
+export class FrameDecoder {
+  constructor() { this.buf = Buffer.alloc(0); }
+  push(chunk) { this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk]); }
+  /** Next complete payload, or null when more bytes are needed. Throws on framing violation. */
+  next() {
+    if (this.buf.length < 4) return null;
+    const declared = this.buf.readUInt32LE(0);
+    if (declared === 0) throw new GateError('empty_frame', 'peer sent a zero-length frame');
+    if (declared > MAX_FRAME_BYTES) throw new GateError('frame_too_large', 'peer declared ' + declared + ' bytes');
+    if (this.buf.length < 4 + declared) return null;
+    const payload = this.buf.subarray(4, 4 + declared);
+    this.buf = this.buf.subarray(4 + declared);
+    return payload;
+  }
+}
+
+// ---------------------------------------------------------------- client ---
+
+/** One-shot helper that mirrors the connect/rpc/close triple for a single call. */
+export async function rpc({ pipe, token, clientName } = {}, method, params = {}, callOpts = {}) {
+  const client = await connect({ pipe, token, clientName });
+  try {
+    return await client.rpc(method, params, callOpts);
+  } finally {
+    await client.close();
+  }
+}
+
+export class GateClient {
+  #socket;
+  #decoder = new FrameDecoder();
+  #nextId = 1;
+  #pending = new Map();
+  #closed = false;
+  #closeReason = null;
+  #helloResult = null;
+
+  constructor(socket, { clientName = 'dsh-gate-client' } = {}) {
+    this.#socket = socket;
+    this.clientName = clientName;
+    socket.on('data', (chunk) => this.#onData(chunk));
+    socket.on('error', (err) => this.#fail('socket_error:' + (err.code || err.message)));
+    socket.on('close', () => this.#fail('socket_closed'));
+  }
+
+  get closed() { return this.#closed; }
+  get closeReason() { return this.#closeReason; }
+  get helloResult() { return this.#helloResult; }
+
+  #onData(chunk) {
+    this.#decoder.push(chunk);
+    for (;;) {
+      let payload;
+      try { payload = this.#decoder.next(); } catch (err) { this.#fail('framing_error:' + err.message); return; }
+      if (payload === null) return;
+      let msg;
+      try { msg = JSON.parse(payload.toString('utf8')); } catch (err) { this.#fail('parse_error:' + err.message); return; }
+      this.#dispatch(msg);
+    }
+  }
+
+  #dispatch(msg) {
+    if (!msg || typeof msg !== 'object') return;
+    const id = msg.id;
+    if (id === null || id === undefined) return;
+    const entry = this.#pending.get(id);
+    if (!entry) return;
+    this.#pending.delete(id);
+    clearTimeout(entry.timer);
+    if (msg.error) entry.reject(new RpcError(msg.error.code, msg.error.message, msg.error.data));
+    else entry.resolve(msg.result);
+  }
+
+  #fail(reason) {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#closeReason = reason;
+    for (const entry of this.#pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new GateError('connection_closed', reason));
+    }
+    this.#pending.clear();
+  }
+
+  /** One JSON-RPC call. Always settles: resolves the result or rejects with RpcError/GateError/TimeoutError. */
+  rpc(method, params = {}, opts = {}) {
+    const timeoutMs = opts.timeoutMs === undefined ? DEFAULT_CALL_TIMEOUT_MS : opts.timeoutMs;
+    if (this.#closed) {
+      return Promise.reject(new GateError('connection_closed', method + ': ' + (this.#closeReason || 'closed')));
+    }
+    const id = this.#nextId++;
+    let frame;
+    try { frame = encodeFrame({ jsonrpc: '2.0', id, method, params }); } catch (err) { return Promise.reject(err); }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.#pending.delete(id);
+        reject(new TimeoutError(method + '#' + id, timeoutMs));
+      }, timeoutMs);
+      this.#pending.set(id, { resolve, reject, timer });
+      this.#socket.write(frame, (err) => {
+        if (!err) return;
+        const entry = this.#pending.get(id);
+        if (!entry) return;
+        clearTimeout(entry.timer);
+        this.#pending.delete(id);
+        reject(new GateError('write_failed', method + ': ' + (err.code || err.message)));
+      });
+    });
+  }
+
+  async hello(token, opts = {}) {
+    if (!token) throw new GateError('bad_args', 'hello: token is required');
+    const result = await this.rpc('hello', { token, client_name: this.clientName, proto_version: PROTO_VERSION }, opts);
+    this.#helloResult = result;
+    return result;
+  }
+
+  startJob(params, opts = {}) { return this.rpc('start_job', params, opts); }
+
+  readOutput(jobId, offsetBytes, maxBytes, opts = {}) {
+    const params = { job_id: jobId, offset_bytes: offsetBytes, max_bytes: maxBytes };
+    if (opts.sessionId) params.session_id = opts.sessionId;
+    return this.rpc('read_output', params, opts);
+  }
+
+  queryHealth(jobId, opts = {}) { return this.rpc('query_health', { job_id: jobId }, opts); }
+
+  stopJob(jobId, opts = {}) {
+    const params = { job_id: jobId, force_user_stop: opts.force === true };
+    if (opts.expectedFencingToken !== undefined) params.expected_fencing_token = opts.expectedFencingToken;
+    if (opts.reason !== undefined) params.reason = opts.reason;
+    return this.rpc('stop_job', params, opts);
+  }
+
+  renewLease(jobId, expectedFencingToken, leaseMs, opts = {}) {
+    return this.rpc('renew_lease', { job_id: jobId, expected_fencing_token: expectedFencingToken, lease_ms: leaseMs }, opts);
+  }
+
+  listJobs(sessionId, opts = {}) {
+    return this.rpc('list_jobs', sessionId ? { session_id: sessionId } : {}, opts);
+  }
+
+  removeJob(jobId, opts = {}) {
+    const params = { job_id: jobId };
+    if (opts.expectedFencingToken !== undefined) params.expected_fencing_token = opts.expectedFencingToken;
+    return this.rpc('remove_job', params, opts);
+  }
+
+  reconcile(opts = {}) { return this.rpc('reconcile', {}, opts); }
+
+  attachEvents(sinceSeq, opts = {}) {
+    return this.rpc('attach_events', { since_seq: sinceSeq, limit: opts.limit === undefined ? 1000 : opts.limit }, opts);
+  }
+
+  close() {
+    if (this.#closed) return Promise.resolve();
+    const socket = this.#socket;
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => { if (done) return; done = true; clearTimeout(timer); resolve(); };
+      const timer = setTimeout(() => { try { socket.destroy(); } catch (err) { /* already gone */ } finish(); }, 750);
+      socket.once('close', finish);
+      try { socket.end(); } catch (err) { try { socket.destroy(); } catch (e2) { /* already gone */ } finish(); }
+    });
+  }
+}
+
+export function connect({ pipe, token, clientName, timeoutMs = DEFAULT_CALL_TIMEOUT_MS } = {}) {
+  if (!pipe) return Promise.reject(new GateError('bad_args', 'connect: pipe is required'));
+  if (!token) return Promise.reject(new GateError('bad_args', 'connect: token is required'));
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const socket = net.connect({ path: pipe });
+    const client = new GateClient(socket, { clientName });
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { socket.destroy(); } catch (err) { /* ignore */ }
+      reject(new TimeoutError('connect(' + pipe + ')', timeoutMs));
+    }, timeoutMs);
+    socket.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { socket.destroy(); } catch (e2) { /* ignore */ }
+      reject(new GateError('connect_failed', pipe + ' -> ' + (err && (err.code || err.message))));
+    });
+    socket.once('connect', () => {
+      client.hello(token, { timeoutMs }).then((res) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(client);
+      }, (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try { socket.destroy(); } catch (e2) { /* ignore */ }
+        reject(err);
+      });
+    });
+  });
+}
+
+// ---------------------------------------------------------- sidecar boot ---
+
+/** `--exe` accepts either one binary path or 'node path/to/mock-sidecar.mjs'. */
+export function resolveExe(spec) {
+  const text = spec === undefined || spec === null ? '' : String(spec).trim();
+  if (text.length === 0) {
+    throw new StartupError('startup_failure: no sidecar executable given (use --exe <path> or DSH_SIDECAR_EXE)');
+  }
+  if (fs.existsSync(text)) return { cmd: text, args: [] };
+  const parts = text.split(' ').filter((part) => part.length > 0);
+  if (parts.length >= 2) return { cmd: parts[0], args: parts.slice(1) };
+  return { cmd: text, args: [] };
+}
+
+/** Lock file fallback: CONTRACT_V1 section 2 stores token_hex, SIDECAR_CLI prints token. */
+export function readLockToken(lockPath) {
+  const candidates = [lockPath, lockPath + '.json'];
+  for (const candidate of candidates) {
+    let raw;
+    try { raw = fs.readFileSync(candidate, 'utf8'); } catch (err) { continue; }
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch (err) { continue; }
+    for (const key of ['token_hex', 'token']) {
+      if (typeof parsed[key] === 'string' && parsed[key].length > 0) return parsed[key];
+    }
+  }
+  return null;
+}
+
+export function killTree(pid) {
+  if (!pid) return;
+  try {
+    execFileSync('taskkill', ['/F', '/T', '/PID', String(pid)], { stdio: 'ignore', windowsHide: true, timeout: 20000 });
+  } catch (err) { /* already dead, or no taskkill: nothing left to do */ }
+}
+
+export function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+
+export function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** Launch `dsh-win-sidecar --serve ...` and wait for the one-line startup banner. */
+export async function launchSidecar(opts = {}) {
+  const exeSpec = opts.exe === undefined ? process.env.DSH_SIDECAR_EXE : opts.exe;
+  const { cmd, args } = resolveExe(exeSpec);
+  const ownsStateDir = !opts.stateDir;
+  const stateDir = opts.stateDir ? path.resolve(String(opts.stateDir)) : fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-gate-state-'));
+  fs.mkdirSync(stateDir, { recursive: true });
+  const startupTimeoutMs = opts.startupTimeoutMs === undefined ? 30000 : opts.startupTimeoutMs;
+  const argv = args.concat(['--serve', '--state-dir', stateDir]);
+  if (opts.pipe) argv.push('--pipe', String(opts.pipe));
+  if (opts.tokenFile) argv.push('--token-file', String(opts.tokenFile));
+  if (opts.logLevel) argv.push('--log-level', String(opts.logLevel));
+
+  let proc;
+  try {
+    proc = spawn(cmd, argv, {
+      cwd: process.cwd(),
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: Object.assign({}, process.env, opts.env || {}),
+    });
+  } catch (err) {
+    throw new StartupError('startup_failure: spawn ' + cmd + ' threw: ' + describeError(err), { stderr: '' });
+  }
+
+  let stdoutBuf = '';
+  let stderrBuf = '';
+  let banner = null;
+  let exitInfo = null;
+  let bannerSettled = false;
+  let settleBanner = null;
+  let failBanner = null;
+  const bannerPromise = new Promise((resolve, reject) => { settleBanner = resolve; failBanner = reject; });
+  const resolveBanner = (value) => {
+    if (bannerSettled) return;
+    bannerSettled = true;
+    clearTimeout(startupTimer);
+    settleBanner(value);
+  };
+  const rejectBanner = (err) => {
+    if (bannerSettled) return;
+    bannerSettled = true;
+    clearTimeout(startupTimer);
+    failBanner(err);
+  };
+  const startupTimer = setTimeout(() => {
+    rejectBanner(new StartupError('startup_failure: no startup banner within ' + startupTimeoutMs + 'ms for ' + cmd + ' ' + argv.join(' '), { stderr: stderrBuf }));
+  }, startupTimeoutMs);
+
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', (chunk) => {
+    stdoutBuf += chunk;
+    if (banner) return;
+    const nl = stdoutBuf.indexOf('\n');
+    // Tolerate a banner without a trailing newline: a complete JSON object is enough.
+    const line = (nl < 0 ? (stdoutBuf.trim().endsWith('}') ? stdoutBuf : '') : stdoutBuf.slice(0, nl)).trim();
+    if (line.length === 0) return;
+    let parsed;
+    try { parsed = JSON.parse(line); } catch (err) { return; }
+    if (!parsed || typeof parsed.pipe !== 'string' || parsed.pipe.length === 0) return;
+    banner = parsed;
+    resolveBanner(parsed);
+  });
+  proc.stderr.setEncoding('utf8');
+  proc.stderr.on('data', (chunk) => {
+    stderrBuf += chunk;
+    if (stderrBuf.length > 65536) stderrBuf = stderrBuf.slice(-65536);
+  });
+  proc.once('error', (err) => {
+    rejectBanner(new StartupError('startup_failure: cannot launch ' + cmd + ': ' + describeError(err), { stderr: stderrBuf }));
+  });
+  proc.once('exit', (code, signal) => { exitInfo = { code, signal }; });
+  // 'close' (not 'exit') so the stderr tail is already flushed into the failure report.
+  proc.once('close', (code, signal) => {
+    exitInfo = { code, signal };
+    rejectBanner(new StartupError('startup_failure: sidecar exited rc=' + code + ' signal=' + signal + ' before printing the banner', { stderr: stderrBuf, exitCode: code, signal }));
+  });
+
+  let ready;
+  try {
+    ready = await bannerPromise;
+  } catch (err) {
+    try { proc.kill('SIGKILL'); } catch (e2) { /* ignore */ }
+    killTree(proc.pid);
+    if (ownsStateDir) removeDirHard(stateDir);
+    throw err;
+  }
+
+  const lockPath = typeof ready.lock === 'string' && ready.lock.length > 0 ? ready.lock : path.join(stateDir, 'sidecar.lock.json');
+  let token = typeof ready.token === 'string' && ready.token.length > 0 ? ready.token : null;
+  if (!token) token = readLockToken(lockPath);
+  if (!token) {
+    try { proc.kill('SIGKILL'); } catch (err) { /* ignore */ }
+    killTree(proc.pid);
+    if (ownsStateDir) removeDirHard(stateDir);
+    throw new StartupError('startup_failure: banner carried no token and ' + lockPath + ' has no token_hex/token field', { stderr: stderrBuf });
+  }
+
+  const handle = {
+    cmd,
+    argv,
+    stateDir,
+    pipe: ready.pipe,
+    token,
+    lockPath,
+    pid: typeof ready.pid === 'number' ? ready.pid : proc.pid,
+    protoVersion: typeof ready.proto_version === 'number' ? ready.proto_version : null,
+    banner: ready,
+    proc,
+    stderrText: () => stderrBuf,
+    stdoutText: () => stdoutBuf,
+    exitInfo: () => exitInfo,
+    async stop(stopOpts = {}) {
+      const graceMs = stopOpts.timeoutMs === undefined ? 5000 : stopOpts.timeoutMs;
+      if (exitInfo) return exitInfo;
+      const exitPromise = new Promise((resolve) => {
+        if (exitInfo) { resolve(exitInfo); return; }
+        proc.once('exit', (code, signal) => { exitInfo = { code, signal }; resolve(exitInfo); });
+      });
+      try { proc.kill('SIGTERM'); } catch (err) { /* already gone */ }
+      const graceful = await Promise.race([exitPromise, sleep(graceMs).then(() => null)]);
+      if (graceful) return graceful;
+      killTree(proc.pid);
+      const forced = await Promise.race([exitPromise, sleep(4000).then(() => null)]);
+      if (forced) return forced;
+      try { proc.kill('SIGKILL'); } catch (err) { /* ignore */ }
+      const last = await Promise.race([exitPromise, sleep(2000).then(() => null)]);
+      if (last) return last;
+      throw new GateError('shutdown_timeout', 'sidecar pid ' + proc.pid + ' survived TERM, tree-kill and SIGKILL');
+    },
+  };
+  return handle;
+}
+
+export async function openSidecar(opts = {}) {
+  const handle = await launchSidecar(opts);
+  try {
+    const client = await connect({
+      pipe: handle.pipe,
+      token: handle.token,
+      clientName: opts.clientName || 'dsh-gate-client',
+      timeoutMs: opts.connectTimeoutMs === undefined ? 20000 : opts.connectTimeoutMs,
+    });
+    return { handle, client };
+  } catch (err) {
+    await handle.stop().catch(() => null);
+    throw new StartupError('startup_failure: pipe answered the banner but hello/connect failed: ' + describeError(err), {
+      stderr: handle.stderrText(),
+      exitCode: handle.exitInfo() ? handle.exitInfo().code : undefined,
+    });
+  }
+}
+
+// ------------------------------------------------------------- temp dirs ---
+
+export function makeTempRoot(label) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-gates-' + label.toLowerCase() + '-'));
+}
+
+/** Delete a temp tree; Windows keeps handles briefly, so retry a few times. */
+export function removeDirHard(dir, opts = {}) {
+  if (!dir) return { ok: true, attempts: 0 };
+  const attempts = opts.attempts === undefined ? 12 : opts.attempts;
+  const delayMs = opts.delayMs === undefined ? 120 : opts.delayMs;
+  let lastError = null;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 1, retryDelay: 50 });
+    } catch (err) {
+      lastError = err;
+    }
+    if (!fs.existsSync(dir)) return { ok: true, attempts: i + 1, lastError: lastError ? describeError(lastError) : null };
+    sleepSync(delayMs);
+  }
+  return { ok: !fs.existsSync(dir), attempts, lastError: lastError ? describeError(lastError) : 'still present' };
+}
+
+// -------------------------------------------------------- gate plumbing ---
+
+export function selfPath() { return fileURLToPath(import.meta.url); }
+
+function pushCheck(checks, name, ok, observed) {
+  checks.push({ name, ok: ok === true, observed: observed === undefined ? null : observed });
+  return ok === true;
+}
+
+export function summarize(checks, extra = '') {
+  const failed = checks.filter((c) => !c.ok);
+  const tail = extra ? '; ' + extra : '';
+  if (failed.length === 0) return 'all ' + checks.length + ' checks passed' + tail;
+  return failed.map((c) => c.name + ' -> observed=' + safeJson(c.observed, 500)).join('; ') + tail;
+}
+
+function resultOf(checks, extra, samples) {
+  return {
+    status: checks.every((c) => c.ok) ? 'PASS' : 'FAIL',
+    detail: summarize(checks, extra),
+    checks,
+    samples: samples === undefined ? [] : samples,
+  };
+}
+
+function jobParams(ctx, extra) {
+  return Object.assign({ session_id: ctx.sessionId, mode: 'pipe' }, extra);
+}
+
+/** Read until the job reports a terminal state; every read is bounded by its own timeout. */
+async function drainJob(ctx, jobId, deadlineMs) {
+  const windowMs = Math.max(0, deadlineMs - Date.now());
+  const record = { job_id: jobId, reads: 0, max_read_ms: 0, offset: 0, state: null, exit_code: null, total_written: 0, error: null };
+  let offset = 0;
+  while (Date.now() < deadlineMs) {
+    const t0 = Date.now();
+    let r;
+    try {
+      r = await ctx.client.readOutput(jobId, offset, 65536, { timeoutMs: 5000 });
+    } catch (err) {
+      record.error = describeError(err);
+      break;
+    }
+    const dt = Date.now() - t0;
+    record.reads += 1;
+    if (dt > record.max_read_ms) record.max_read_ms = dt;
+    if (typeof r.next_offset === 'number') offset = r.next_offset;
+    if (typeof r.total_written === 'number') record.total_written = r.total_written;
+    if (TERMINAL_STATES.has(r.state)) {
+      record.state = r.state;
+      record.exit_code = r.exit_code === undefined ? null : r.exit_code;
+      break;
+    }
+    await sleep(25);
+  }
+  record.offset = offset;
+  if (record.state === null && record.error === null) {
+    record.error = 'read_deadline: no terminal state within the ' + Math.round(windowMs / 1000) + 's read window';
+  }
+  return record;
+}
+
+// ---------------------------------------------------------------- gate 1 ---
+
+/** G1: 50 concurrent short `git status` jobs + 2 long-lived jobs; 50/50 exit 0, no read hang. */
+async function gateG1(ctx) {
+  const checks = [];
+  const startedAt = Date.now();
+  const samples = [];
+  const repo = path.join(ctx.tmpRoot, 'repo');
+  fs.mkdirSync(repo, { recursive: true });
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo, stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000, windowsHide: true });
+    fs.writeFileSync(path.join(repo, 'README.md'), '# gate repo\n');
+  } catch (err) {
+    pushCheck(checks, 'git_init', false, describeError(err) + ' stderr=' + safeJson(String(err.stderr || ''), 400));
+    return resultOf(checks, 'cannot build the temp git repo', samples);
+  }
+
+  const specs = [];
+  for (let i = 0; i < 50; i += 1) {
+    specs.push({
+      kind: 'short',
+      params: jobParams(ctx, {
+        command: 'git status',
+        cwd: repo,
+        done_condition: 'process.exit==0',
+        log_path: path.join(ctx.logsDir, 'g1-short-' + i + '.log'),
+        lease_ms: 60000,
+        output_bytes_cap: 8388608,
+        // Parallel `git status` must not fight over .git/index.lock; this is git's own opt-out.
+        env: { GIT_OPTIONAL_LOCKS: '0' },
+      }),
+    });
+  }
+  for (let i = 0; i < 2; i += 1) {
+    specs.push({
+      kind: 'long',
+      params: jobParams(ctx, {
+        command: 'cmd /c ping -n 30 127.0.0.1 >nul',
+        cwd: repo,
+        done_condition: 'manual',
+        log_path: path.join(ctx.logsDir, 'g1-long-' + i + '.log'),
+        lease_ms: 180000,
+        output_bytes_cap: 1048576,
+      }),
+    });
+  }
+
+  const startT0 = Date.now();
+  const started = await Promise.all(specs.map(async (spec) => {
+    try {
+      const job = await ctx.client.startJob(spec.params, { timeoutMs: 25000 });
+      return { kind: spec.kind, ok: true, job };
+    } catch (err) {
+      return { kind: spec.kind, ok: false, error: describeError(err) };
+    }
+  }));
+  const startMs = Date.now() - startT0;
+  const failedStarts = started.filter((s) => !s.ok);
+  pushCheck(checks, 'start_job_52_accepted', failedStarts.length === 0, failedStarts.length === 0
+    ? '52/52 accepted in ' + startMs + 'ms'
+    : failedStarts.slice(0, 5).map((s) => s.error));
+  samples.push({ step: 'start_burst', accepted: started.length - failedStarts.length, elapsed_ms: startMs });
+  if (failedStarts.length === started.length) {
+    return resultOf(checks, 'every start_job failed; nothing to observe', samples);
+  }
+
+  const shorts = started.filter((s) => s.kind === 'short' && s.ok);
+  const longs = started.filter((s) => s.kind === 'long' && s.ok);
+  const readDeadline = Date.now() + 60000;
+  const drains = await Promise.all(shorts.map((s) => drainJob(ctx, s.job.job_id, readDeadline)));
+
+  const settled = drains.filter((d) => d.state !== null).length;
+  const exit0 = drains.filter((d) => d.state === 'completed' && d.exit_code === 0).length;
+  const readHangs = drains.filter((d) => d.error !== null);
+  const readSummary = drains.map((d) => ({
+    job_id: d.job_id, state: d.state, exit_code: d.exit_code, reads: d.reads, max_read_ms: d.max_read_ms, error: d.error,
+  }));
+
+  pushCheck(checks, 'short_jobs_settled', settled === shorts.length, settled + '/' + shorts.length + ' settled');
+  pushCheck(checks, 'short_jobs_exit0', exit0 === 50 && shorts.length === 50, exit0 + '/50 exit 0'
+    + (exit0 === 50 ? '' : ' states=' + safeJson(readSummary.filter((r) => !(r.state === 'completed' && r.exit_code === 0)).slice(0, 6), 700)));
+  pushCheck(checks, 'no_read_hang', readHangs.length === 0, readHangs.length === 0
+    ? 'reads=' + drains.reduce((a, d) => a + d.reads, 0) + ' max_read_ms=' + Math.max(0, ...drains.map((d) => d.max_read_ms))
+    : readHangs.slice(0, 5).map((d) => ({ job_id: d.job_id, error: d.error })));
+
+  const healthSamples = [];
+  for (const s of longs) {
+    try {
+      const h = await ctx.client.queryHealth(s.job.job_id, { timeoutMs: 10000 });
+      healthSamples.push({
+        job_id: s.job.job_id,
+        state: h && h.health ? h.health.state : null,
+        active_processes: h && h.health ? h.health.active_processes : null,
+      });
+    } catch (err) {
+      healthSamples.push({ job_id: s.job.job_id, error: describeError(err) });
+    }
+  }
+  pushCheck(checks, 'long_jobs_still_alive', longs.length === 2 && healthSamples.every((h) => ALIVE_STATES.has(h.state)), healthSamples);
+
+  const stopSamples = [];
+  for (const s of longs) {
+    try {
+      const r = await ctx.client.stopJob(s.job.job_id, { force: true, reason: 'gate G1 shutdown', timeoutMs: 30000 });
+      stopSamples.push({ job_id: s.job.job_id, state: r.state, active_processes_after: r.active_processes_after, stages: r.stages });
+    } catch (err) {
+      stopSamples.push({ job_id: s.job.job_id, error: describeError(err) });
+    }
+  }
+  pushCheck(checks, 'long_jobs_stoppable', longs.length === 2 && stopSamples.every((s) => s.state === 'cancelled'), stopSamples);
+
+  const elapsed = Date.now() - startedAt;
+  pushCheck(checks, 'within_120s_budget', elapsed <= 120000, elapsed + 'ms');
+  samples.push(...readSummary, { step: 'long_health', health: healthSamples }, { step: 'long_stop', stop: stopSamples });
+  return resultOf(checks, 'elapsed=' + elapsed + 'ms', samples);
+}
+
+// ---------------------------------------------------------------- gate 2 ---
+
+/** G2: a child client dies mid-job; reattach, reconcile must prove the job alive, stop must reach 0 procs. */
+async function gateG2(ctx) {
+  const checks = [];
+  const samples = [];
+  const cwd = path.join(ctx.tmpRoot, 'g2-cwd');
+  fs.mkdirSync(cwd, { recursive: true });
+  const outFile = path.join(ctx.tmpRoot, 'g2-child-job.json');
+  const logPath = path.join(ctx.logsDir, 'g2-long.log');
+  const env = Object.assign({}, process.env, {
+    DSH_GATE_PIPE: ctx.handle.pipe,
+    DSH_GATE_TOKEN: ctx.handle.token,
+    DSH_GATE_SESSION: ctx.sessionId,
+    DSH_GATE_CWD: cwd,
+    DSH_GATE_LOG: logPath,
+    DSH_GATE_OUT: outFile,
+  });
+  const child = spawn(process.execPath, [selfPath(), '--as-client'], {
+    cwd: process.cwd(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env,
+  });
+  let childStdout = '';
+  let childStderr = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { childStdout += chunk; });
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => { childStderr += chunk; });
+
+  const exit = await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      killTree(child.pid);
+      resolve({ code: null, signal: null, timedOut: true });
+    }, 30000);
+    child.once('exit', (code, signal) => { clearTimeout(timer); resolve({ code, signal, timedOut: false }); });
+    child.once('error', (err) => { clearTimeout(timer); resolve({ code: null, signal: null, timedOut: false, error: describeError(err) }); });
+  });
+  samples.push({ step: 'crash_child', exit, stdout: childStdout.slice(0, 300), stderr: childStderr.slice(-400) });
+
+  if (exit.timedOut) {
+    pushCheck(checks, 'crash_child_died', false, 'still running after 30s, tree-killed by the harness');
+    return resultOf(checks, 'the crash child never self-terminated', samples);
+  }
+  pushCheck(checks, 'crash_child_died', exit.code !== 0 || exit.signal !== null, { code: exit.code, signal: exit.signal });
+
+  let payload = null;
+  let payloadError = null;
+  try { payload = JSON.parse(fs.readFileSync(outFile, 'utf8')); } catch (err) { payloadError = describeError(err); }
+  pushCheck(checks, 'crash_child_started_job', !!(payload && payload.job_id), payload || payloadError || childStderr.slice(-300));
+  if (!payload || !payload.job_id) {
+    return resultOf(checks, 'the crashed child left no job id, cannot reconcile', samples);
+  }
+  const jobId = payload.job_id;
+
+  let reattachError = null;
+  try { await ctx.reconnect(); } catch (err) { reattachError = describeError(err); }
+  pushCheck(checks, 'reattach_after_crash', reattachError === null, reattachError || 'new connection authenticated');
+  if (reattachError) return resultOf(checks, 'cannot inspect the job without a live connection', samples);
+
+  const rec = await ctx.client.reconcile({ timeoutMs: 30000 });
+  const entry = (rec.reconciled || []).find((r) => r.job_id === jobId) || null;
+  samples.push({ step: 'reconcile', entry, reconciled_count: (rec.reconciled || []).length, quarantined_cwd: rec.quarantined_cwd || [] });
+  pushCheck(checks, 'reconcile_reports_job', !!entry, entry || 'job_id ' + jobId + ' missing from reconcile.reconciled');
+  pushCheck(checks, 'process_seq_matched', !!entry && entry.process_seq_matched === true, entry ? entry.process_seq_matched : null);
+  pushCheck(checks, 'verdict_alive', !!entry && entry.verdict === 'alive', entry ? entry.verdict : null);
+
+  let healthBefore = null;
+  try { healthBefore = await ctx.client.queryHealth(jobId, { timeoutMs: 15000 }); } catch (err) { healthBefore = { error: describeError(err) }; }
+  samples.push({ step: 'health_before_stop', healthBefore });
+
+  let stop = null;
+  let stopError = null;
+  try {
+    stop = await ctx.client.stopJob(jobId, { force: true, reason: 'gate G2 crash reconcile', timeoutMs: 60000 });
+  } catch (err) {
+    stopError = describeError(err);
+  }
+  samples.push({ step: 'stop', stop, stopError });
+  pushCheck(checks, 'stop_returns_cancelled', !!stop && stop.state === 'cancelled', stop ? stop.state : stopError);
+  pushCheck(checks, 'active_processes_after_zero', !!stop && stop.active_processes_after === 0, stop ? stop.active_processes_after : stopError);
+
+  let healthAfter = null;
+  try { healthAfter = await ctx.client.queryHealth(jobId, { timeoutMs: 15000 }); } catch (err) { healthAfter = { error: describeError(err) }; }
+  samples.push({ step: 'health_after_stop', healthAfter });
+  return resultOf(checks, 'job=' + jobId, samples);
+}
+
+// ---------------------------------------------------------------- gate 3 ---
+
+/** Heuristic: drop path-shaped strings so a temp path cannot fake a quota keyword match. */
+function looksLikePath(text) {
+  return text.length > 3 && (text.includes('\\') || text.includes('/')) && !text.includes(' ');
+}
+
+/** G3: a log flood must hit output_bytes_cap, settle itself, and stay on disk under cap + 1 MiB. */
+/** Collect failure-ish strings (failure_class / notes / message / kind) from an event payload. */
+function collectFailureText(node, out, depth = 0) {
+  if (depth > 5 || node === null || node === undefined) return;
+  if (typeof node === 'string') {
+    if (!looksLikePath(node)) out.push(node);
+    return;
+  }
+  if (Array.isArray(node)) {
+    for (const item of node) collectFailureText(item, out, depth + 1);
+    return;
+  }
+  if (typeof node === 'object') {
+    for (const [key, value] of Object.entries(node)) {
+      if (typeof value === 'string') {
+        if (/failure|note|error|reason|class|state|kind|message/i.test(key) && !looksLikePath(value)) out.push(value);
+      } else if (value !== null && typeof value === 'object') {
+        collectFailureText(value, out, depth + 1);
+      }
+    }
+  }
+}
+
+async function gateG3(ctx) {
+  const checks = [];
+  const samples = [];
+  const startedAt = Date.now();
+  const cap = 16 * 1024 * 1024;
+  const slack = 1024 * 1024;
+  const cwd = path.join(ctx.tmpRoot, 'g3-cwd');
+  fs.mkdirSync(cwd, { recursive: true });
+  const logPath = path.join(ctx.logsDir, 'g3-flood.log');
+  const command = 'cmd /c for /L %i in (1,1,200000) do @echo 0123456789012345678901234567890123456789';
+  let job;
+  try {
+    job = await ctx.client.startJob(jobParams(ctx, {
+      command, cwd, done_condition: 'log cap reached', log_path: logPath, output_bytes_cap: cap, lease_ms: 120000,
+    }), { timeoutMs: 25000 });
+  } catch (err) {
+    pushCheck(checks, 'flood_job_started', false, describeError(err));
+    return resultOf(checks, 'cannot start the flood job', samples);
+  }
+  const jobId = job.job_id;
+  pushCheck(checks, 'flood_job_started', true, { job_id: jobId, state: job.state, cap });
+
+  const deadline = Date.now() + 80000;
+  let view = null;
+  let logSize = 0;
+  let peakLogSize = 0;
+  let polls = 0;
+  let lastState = null;
+  let terminal = null;
+  while (Date.now() < deadline) {
+    polls += 1;
+    await sleep(150);
+    try {
+      const list = await ctx.client.listJobs(ctx.sessionId, { timeoutMs: 10000 });
+      const found = (list.jobs || []).find((j) => j.job_id === jobId);
+      if (found) view = found;
+    } catch (err) {
+      samples.push({ step: 'list_jobs_error', error: describeError(err) });
+    }
+    try { logSize = fs.statSync(logPath).size; } catch (err) {
+      if (err.code !== 'ENOENT') samples.push({ step: 'log_stat_error', error: describeError(err) });
+    }
+    if (logSize > peakLogSize) peakLogSize = logSize;
+    if (view && view.state !== lastState) {
+      lastState = view.state;
+      samples.push({ step: 'state', polls, at_ms: Date.now() - startedAt, state: view.state, log_size: logSize, output_bytes_written: view.output_bytes_written });
+    }
+    if (view && TERMINAL_STATES.has(view.state)) { terminal = view; break; }
+  }
+  samples.push({ step: 'poll_summary', polls, peak_log_size: peakLogSize, final_log_size: logSize, terminal_state: terminal ? terminal.state : null });
+
+  let events = [];
+  try {
+    const replay = await ctx.client.attachEvents(-1, { limit: 1000, timeoutMs: 20000 });
+    events = (replay.events || []).filter((e) => e.job_id === jobId);
+  } catch (err) {
+    samples.push({ step: 'attach_events_error', error: describeError(err) });
+  }
+  const evidence = [];
+  for (const event of events) {
+    if (typeof event.kind === 'string') evidence.push(event.kind);
+    try { collectFailureText(JSON.parse(event.payload_json || '{}'), evidence); } catch (err) { evidence.push(String(event.payload_json || '')); }
+  }
+  for (const key of ['failure_class', 'error', 'notes', 'reason', 'message']) {
+    if (terminal && typeof terminal[key] === 'string') evidence.push(terminal[key]);
+  }
+  const quotaPattern = /quota|output|cap|byte|limit|oversize|truncat/i;
+  const matched = evidence.filter((text) => quotaPattern.test(text)).slice(0, 8);
+  samples.push({ step: 'evidence', event_count: events.length, matched, sample: evidence.slice(0, 12) });
+
+  const finalState = terminal ? terminal.state : null;
+  pushCheck(checks, 'settled_within_budget', terminal !== null, terminal ? finalState + ' after ' + (Date.now() - startedAt) + 'ms' : 'still ' + String(view && view.state) + ' after 80s of polling');
+  pushCheck(checks, 'terminal_state_is_quota_like', finalState === 'cancelled' || finalState === 'failed', finalState);
+  pushCheck(checks, 'failure_evidence_names_quota_or_output', matched.length > 0, matched.length > 0 ? matched : { searched: evidence.slice(0, 10) });
+  pushCheck(checks, 'log_on_disk_within_cap_plus_1MiB', logSize <= cap + slack && peakLogSize <= cap + slack, { final_log_size: logSize, peak_log_size: peakLogSize, cap, slack });
+  pushCheck(checks, 'flood_actually_reached_cap', peakLogSize >= Math.floor(cap * 0.9), 'peak=' + peakLogSize + ' (>=90% of ' + cap + ' expected)');
+  return resultOf(checks, 'job=' + jobId + ' peak_log=' + peakLogSize + ' final_log=' + logSize, samples);
+}
+
+// ---------------------------------------------------------------- gate 4 ---
+
+/** G4: a 3-level tree holds the cwd; right after stop_job returns cancelled the directory must delete. */
+async function gateG4(ctx) {
+  const checks = [];
+  const samples = [];
+  const cwd = path.join(ctx.tmpRoot, 'g4-cwd');
+  fs.mkdirSync(cwd, { recursive: true });
+  const holdPath = path.join(cwd, 'hold.txt');
+  const logPath = path.join(ctx.logsDir, 'g4-tree.log');
+  const inner = "const fs=require('fs');const fd=fs.openSync('hold.txt','w');fs.writeSync(fd,'held');setInterval(()=>{},1000)";
+  const command = 'cmd /c cmd /c node -e "' + inner + '"';
+  let job;
+  try {
+    job = await ctx.client.startJob(jobParams(ctx, {
+      command, cwd, done_condition: 'manual', log_path: logPath, lease_ms: 120000, output_bytes_cap: 1048576,
+    }), { timeoutMs: 25000 });
+  } catch (err) {
+    pushCheck(checks, 'tree_job_started', false, describeError(err));
+    return resultOf(checks, 'cannot start the tree job', samples);
+  }
+  const jobId = job.job_id;
+  const deadline = Date.now() + 25000;
+  const holdWaitDeadline = Date.now() + 10000;
+  let health = null;
+  let state = job.state;
+  let holdSeen = fs.existsSync(holdPath);
+  while (Date.now() < deadline) {
+    await sleep(100);
+    try {
+      const h = await ctx.client.queryHealth(jobId, { timeoutMs: 10000 });
+      health = h.health;
+      state = health.state;
+    } catch (err) {
+      samples.push({ step: 'health_error', error: describeError(err) });
+    }
+    if (fs.existsSync(holdPath)) holdSeen = true;
+    if (holdSeen && state === 'working') break;
+    // A sidecar that never creates the file cannot pass; fail fast instead of burning 25s.
+    if (!holdSeen && state !== null && Date.now() > holdWaitDeadline) break;
+  }
+  samples.push({ step: 'tree_ready', state, active_processes: health ? health.active_processes : null, hold_file: holdSeen, command });
+  pushCheck(checks, 'tree_started_working', state === 'working', state);
+  pushCheck(checks, 'tree_opened_file_in_cwd', holdSeen, holdSeen ? holdPath.replace(ctx.tmpRoot, '<tmp>') : 'hold.txt never appeared in the job cwd');
+
+  let stop = null;
+  let stopError = null;
+  const stopT0 = Date.now();
+  try {
+    stop = await ctx.client.stopJob(jobId, { force: true, reason: 'gate G4 immediate rmdir', timeoutMs: 60000 });
+  } catch (err) {
+    stopError = describeError(err);
+  }
+  const stopMs = Date.now() - stopT0;
+  pushCheck(checks, 'stop_returns_cancelled', !!stop && stop.state === 'cancelled', stop ? stop.state : stopError);
+
+  const rmT0 = Date.now();
+  const delayAfterStopMs = rmT0 - (stopT0 + stopMs);
+  let rmError = null;
+  let rmOk = false;
+  try {
+    fs.rmSync(cwd, { recursive: true, force: true });
+    rmOk = !fs.existsSync(cwd);
+  } catch (err) {
+    rmError = err;
+    rmOk = false;
+  }
+  const rmMs = Date.now() - rmT0;
+  samples.push({
+    step: 'rmdir',
+    stop_ms: stopMs,
+    delay_after_stop_ms: delayAfterStopMs,
+    rm_ms: rmMs,
+    rm_ok: rmOk,
+    rm_error: rmError ? { code: rmError.code, errno: rmError.errno, syscall: rmError.syscall, path: String(rmError.path || '').replace(ctx.tmpRoot, '<tmp>') } : null,
+    stop: stop ? { state: stop.state, active_processes_after: stop.active_processes_after, stages: stop.stages } : null,
+  });
+  pushCheck(checks, 'immediate_rmdir_succeeded', rmOk && rmError === null, rmError
+    ? describeError(rmError)
+    : 'removed in ' + rmMs + 'ms, ' + delayAfterStopMs + 'ms after stop_job returned');
+  pushCheck(checks, 'no_busy_eperm_sharing_violation', rmError === null, rmError ? { code: rmError.code, errno: rmError.errno } : 'none');
+  return resultOf(checks, 'job=' + jobId + ' stop_ms=' + stopMs + ' rm_ms=' + rmMs, samples);
+}
+
+const IMPLS = {
+  G1_50_CONCURRENT_EOF: gateG1,
+  G2_CRASH_RECONCILE_STOP: gateG2,
+  G3_OUTPUT_QUOTA_BOMB: gateG3,
+  G4_TREE_IMMEDIATE_RMDIR: gateG4,
+};
+
+/** Keep the temp root out of the report so the harness output carries no user path. */
+function redactTmp(value) {
+  const tmp = os.tmpdir();
+  const needles = [];
+  if (typeof tmp === 'string' && tmp.length > 2) {
+    needles.push(tmp);
+    try { needles.push(path.resolve(tmp)); } catch (err) { /* cwd gone: keep the raw form */ }
+  }
+  const walk = (node, depth) => {
+    if (depth > 12 || node === null || node === undefined) return node;
+    if (typeof node === 'string') {
+      let text = node;
+      for (const needle of needles) {
+        if (needle && needle.length > 2 && text.includes(needle)) text = text.split(needle).join('<tmp>');
+      }
+      return text;
+    }
+    if (Array.isArray(node)) return node.map((item) => walk(item, depth + 1));
+    if (typeof node === 'object') {
+      const out = {};
+      for (const [key, item] of Object.entries(node)) out[key] = walk(item, depth + 1);
+      return out;
+    }
+    return node;
+  };
+  return walk(value, 0);
+}
+
+// ------------------------------------------------------------- run gate ----
+
+/**
+ * Run one P0 gate end to end: boot a private sidecar, drive the scenario, tear everything down.
+ * Always resolves to { gate, status, duration_ms, detail, samples, checks }.
+ */
+export async function runGate(name, opts = {}) {
+  const startedAt = Date.now();
+  if (!GATES.includes(name)) {
+    return { gate: name, status: 'FAIL', duration_ms: 0, detail: 'unknown_gate: known gates are ' + GATES.join(', '), samples: [], checks: [] };
+  }
+  const samples = [];
+  let tmpRoot = null;
+  let handle = null;
+  let client = null;
+  let outcome = null;
+  try {
+    tmpRoot = makeTempRoot(name.toLowerCase());
+    const logsDir = path.join(tmpRoot, 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    const opened = await openSidecar({
+      exe: opts.exe,
+      // Keep the sidecar state next to the gate scratch tree so one cleanup covers both.
+      stateDir: path.join(tmpRoot, 'state'),
+      startupTimeoutMs: opts.startupTimeoutMs,
+      logLevel: opts.logLevel,
+      clientName: 'dsh-gates/' + name,
+    });
+    handle = opened.handle;
+    client = opened.client;
+    const ctx = {
+      name,
+      opts,
+      tmpRoot,
+      logsDir,
+      handle,
+      samples,
+      sessionId: 'gate-' + name.toLowerCase() + '-' + crypto.randomBytes(4).toString('hex'),
+      get client() { return client; },
+      async reconnect() {
+        try { await client.close(); } catch (err) { /* ignore */ }
+        await sleep(100);
+        client = await connect({
+          pipe: handle.pipe,
+          token: handle.token,
+          clientName: 'dsh-gates/' + name + '-reattach',
+          timeoutMs: 20000,
+        });
+        return client;
+      },
+    };
+    outcome = await IMPLS[name](ctx);
+  } catch (err) {
+    const extra = [];
+    // A failed boot carries its own stderr tail; a live sidecar keeps it on the handle.
+    const stderr = err && typeof err.stderr === 'string' ? err.stderr : (handle ? handle.stderrText() : '');
+    if (stderr && stderr.trim().length > 0) extra.push('sidecar_stderr=' + safeJson(stderr.trim().slice(-2000), 2000));
+    if (err && err.exitCode !== undefined) extra.push('sidecar_rc=' + err.exitCode);
+    if (handle) {
+      const exit = handle.exitInfo();
+      if (exit) extra.push('sidecar_exit=' + safeJson(exit, 200));
+    }
+    outcome = {
+      status: 'FAIL',
+      detail: describeError(err) + (extra.length > 0 ? '; ' + extra.join('; ') : ''),
+      checks: [],
+      samples,
+    };
+  } finally {
+    if (client) { try { await client.close(); } catch (err) { /* ignore */ } }
+    if (handle) {
+      try { await handle.stop({ timeoutMs: 5000 }); } catch (err) {
+        if (outcome) outcome.detail += '; sidecar_stop=' + describeError(err);
+      }
+    }
+    if (tmpRoot && opts.keep !== true) {
+      const cleanup = removeDirHard(tmpRoot);
+      if (!cleanup.ok && outcome) outcome.detail += '; temp_cleanup_failed=' + String(cleanup.lastError);
+    }
+  }
+
+  if (tmpRoot && opts.keep === true) {
+    // The JSON report keeps temp paths redacted; the operator gets the real path here.
+    process.stderr.write('[gate] ' + name + ' kept scratch tree at ' + tmpRoot + '\n');
+  }
+
+  const durationMs = Date.now() - startedAt;
+  const budget = GATE_BUDGET_MS[name];
+  const result = {
+    gate: name,
+    status: outcome.status,
+    duration_ms: durationMs,
+    detail: outcome.detail,
+    checks: outcome.checks || [],
+    samples: outcome.samples || samples,
+    budget_ms: budget,
+    within_budget: budget === undefined ? null : durationMs <= budget,
+    sidecar: handle
+      ? { pid: handle.pid, pipe: handle.pipe, proto_version: handle.protoVersion, state_dir: tmpRoot, kept: opts.keep === true }
+      : null,
+  };
+  return redactTmp(result);
+}
+
+// ------------------------------------------------------------------- cli ---
+
+export function parseArgs(argv) {
+  const out = { _: [] };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (!arg.startsWith('--')) { out._.push(arg); continue; }
+    const body = arg.slice(2);
+    const eq = body.indexOf('=');
+    if (eq >= 0) { out[body.slice(0, eq)] = body.slice(eq + 1); continue; }
+    const next = argv[i + 1];
+    if (next === undefined || next.startsWith('--')) { out[body] = true; continue; }
+    out[body] = next;
+    i += 1;
+  }
+  return out;
+}
+
+/** G2 helper: start one long job, persist the id, then die without closing the connection. */
+async function runCrashChild() {
+  const pipe = process.env.DSH_GATE_PIPE;
+  const token = process.env.DSH_GATE_TOKEN;
+  const outFile = process.env.DSH_GATE_OUT;
+  if (!pipe || !token || !outFile) {
+    process.stderr.write('as-client: DSH_GATE_PIPE/DSH_GATE_TOKEN/DSH_GATE_OUT are required\n');
+    process.exit(2);
+    return;
+  }
+  const client = await connect({ pipe, token, clientName: 'gate-g2-crash-child', timeoutMs: 20000 });
+  const job = await client.startJob({
+    session_id: process.env.DSH_GATE_SESSION,
+    command: 'cmd /c ping -n 60 127.0.0.1 >nul',
+    cwd: process.env.DSH_GATE_CWD,
+    done_condition: 'manual',
+    mode: 'pipe',
+    log_path: process.env.DSH_GATE_LOG,
+    lease_ms: 300000,
+    output_bytes_cap: 1048576,
+  }, { timeoutMs: 25000 });
+  const record = { job_id: job.job_id, root_pid: job.root_pid, process_seq: job.process_seq, started_at_ms: Date.now() };
+  const fd = fs.openSync(outFile, 'w');
+  try {
+    fs.writeSync(fd, JSON.stringify(record));
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  process.kill(process.pid, 'SIGKILL');
+  setTimeout(() => process.exit(1), 3000);
+}
+
+async function main(argv) {
+  const args = parseArgs(argv);
+  if (args['as-client']) { await runCrashChild(); return; }
+  const gate = args._[0];
+  if (!gate) {
+    process.stderr.write('usage: node tools/gate-client.mjs <gate> [--exe <bin>] [--keep]\ngates: ' + GATES.join(', ') + '\n');
+    process.exitCode = 2;
+    return;
+  }
+  const result = await runGate(gate, { exe: args.exe, keep: args.keep === true });
+  const code = result.status === 'FAIL' ? 1 : 0;
+  process.stdout.write(JSON.stringify(result) + '\n', () => process.exit(code));
+}
+
+const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : '';
+const modulePath = path.resolve(fileURLToPath(import.meta.url));
+if (invokedPath === modulePath) {
+  main(process.argv.slice(2)).catch((err) => {
+    process.stderr.write('gate-client fatal: ' + describeError(err) + '\n');
+    process.exit(2);
+  });
+}
