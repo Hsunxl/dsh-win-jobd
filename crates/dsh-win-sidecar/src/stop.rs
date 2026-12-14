@@ -184,16 +184,6 @@ pub fn run_stop(
     // Stage 4: prove the terminated processes released their handles. `ActiveProcesses == 0`
     // only reports that they exited; their directory handles can outlive that by ~150ms, which
     // makes an immediate removal of the job working directory fail with a sharing error.
-    if active_after == 0 && !tree_pids.is_empty() {
-        let release_started = Instant::now();
-        let released = win_ffi::snapshot::wait_processes_gone(&tree_pids, 1_200).unwrap_or(false);
-        stages.push(StopStage {
-            stage: "handle_release".to_string(),
-            ok: released,
-            elapsed_ms: release_started.elapsed().as_millis() as u64,
-        });
-    }
-
     if active_after == 0 {
         let console = runtime.take_conpty_console();
         if let Some(console) = console {
@@ -204,6 +194,17 @@ pub fn run_stop(
                 state: JobState::Cancelled,
                 active_processes_after: 0,
                 stages,
+            });
+        }
+        // Claim settlement first: the log monitor settles on process exit, and it must not win
+        // the race while this stage still runs. Only then prove the handles were released.
+        if !tree_pids.is_empty() {
+            let release_started = Instant::now();
+            let released = win_ffi::snapshot::wait_processes_gone(&tree_pids, 1_200).unwrap_or(false);
+            stages.push(StopStage {
+                stage: "handle_release".to_string(),
+                ok: released,
+                elapsed_ms: release_started.elapsed().as_millis() as u64,
             });
         }
         let settled = session
