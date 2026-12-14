@@ -15,7 +15,8 @@ use sidecar_proto::JobMode;
 use win_ffi::conpty::{ConsoleSize, PseudoConsole};
 use win_ffi::pipe::{self, create_pipe, IoStatus};
 use win_ffi::process::{identity_from_handle, spawn_with_attributes, ProcessIdentity, SpawnOptions};
-use win_ffi::sys::{self, OwnedHandle};
+use win_ffi::process::StdHandles;
+use win_ffi::sys::{self, Handle, OwnedHandle};
 
 use crate::error::BrokerError;
 use crate::spawn::{cwd_string, environment_block, SpawnRequest};
@@ -92,8 +93,16 @@ pub fn spawn_conpty(req: SpawnRequest, size: ConsoleSize) -> Result<SpawnedConpt
         current_directory: Some(cwd),
         creation_flags: conpty_creation_flags(),
         inherit_handles: false,
-        // The pseudo console supplies the three standard handles; nothing is inherited.
-        std_handles: None,
+        // `STARTF_USESTDHANDLES` with three null handles is what makes the console host install
+        // the pseudo console as the child standard handles. Leaving the flag out makes the child
+        // run with dead handles on this host (measured on 10.0.26300.10251: exit 0, no output,
+        // while `echo x > CONOUT$` still renders), and inheritance stays off so nothing else
+        // leaks into the child.
+        std_handles: Some(StdHandles {
+            input: Handle::NULL,
+            output: Handle::NULL,
+            error: Handle::NULL,
+        }),
         environment: Some(environment),
         job_list: vec![req.job.handle()],
         parent_process: None,

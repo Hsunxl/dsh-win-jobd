@@ -1,12 +1,11 @@
 //! Real ConPTY spawn: pseudo console, atomic Job membership, dedicated close thread.
 //!
-//! Measured on this host (Windows 11 26300, `x86_64-pc-windows-gnu`): the pseudo console is created
-//! and the child is spawned into the Job, but the child then exits with `STATUS_DLL_INIT_FAILED`
-//! (`0xC0000142`) and no console output ever reaches the host-side pipe. The same failure reproduces
-//! with a bare `spawn_with_attributes` that carries only `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` (no
-//! `JOB_LIST`, no Job object, stock `win-ffi` path), so it is a console-host limitation of this
-//! session, not a `win-broker` decision. The structural contract is asserted here; output capture is
-//! reported, not required, until a session proves it.
+//! Measured on this host (Windows 11 26300, `x86_64-pc-windows-gnu`): the child used to exit with
+//! `STATUS_DLL_INIT_FAILED` (`0xC0000142`) and no console output ever reached the host-side pipe.
+//! Two shape errors were responsible and are now asserted by `conpty_live.rs`: the
+//! `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` value must be `hPC` itself rather than a pointer to it, and
+//! the child needs `STARTF_USESTDHANDLES` with three null handles or it runs with dead standard
+//! handles. This file keeps the structural contract; the live proof lives next door.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};

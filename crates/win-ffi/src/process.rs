@@ -154,7 +154,6 @@ pub struct AttributeList {
     // ERROR_INVALID_HANDLE from CreateProcessW). Boxed so the address never moves with the
     // AttributeList value.
     parent_process: Option<Box<isize>>,
-    pseudo_console: Option<Box<isize>>,
     capacity: u32,
 }
 
@@ -195,7 +194,6 @@ impl AttributeList {
             job_list: Vec::new(),
             handle_list: Vec::new(),
             parent_process: None,
-            pseudo_console: None,
             capacity,
         })
     }
@@ -258,9 +256,11 @@ impl AttributeList {
 
     /// `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`.
     pub fn set_pseudo_console(&mut self, pseudo_console: Handle) -> Win32Result<()> {
-        self.pseudo_console = Some(Box::new(pseudo_console.raw()));
-        let pointer = self.pseudo_console.as_ref().expect("console value").as_ref()
-            as *const isize as *const c_void;
+        // Unique among the attributes: the value *is* the HPCON handle, not a pointer to it.
+        // `lpValue` must be `hPC as *mut c_void` with `cbSize = 8`; handing over `&hpc` makes
+        // the child die in its console attach with 0xC0000142 (STATUS_DLL_INIT_FAILED) even
+        // when no Job and no other attribute is involved (measured on 10.0.26300.10251).
+        let pointer = pseudo_console.raw() as *const c_void;
         update_attribute(
             self.list,
             sys::PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
@@ -287,7 +287,6 @@ impl core::fmt::Debug for AttributeList {
             .field("jobs", &self.job_list.len())
             .field("handles", &self.handle_list.len())
             .field("parent_process", &self.parent_process)
-            .field("pseudo_console", &self.pseudo_console)
             .finish()
     }
 }
@@ -466,7 +465,6 @@ fn build_launch(options: &SpawnOptions) -> Win32Result<Launch> {
     }
 
     let inherit_handles = options.inherit_handles
-        || options.std_handles.is_some()
         || !options.handle_list.is_empty();
 
     Ok(Launch {
