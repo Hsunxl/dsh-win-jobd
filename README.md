@@ -52,6 +52,11 @@ cargo build --release --offline
 # => target/release/dsh-win-jobd.exe
 ```
 
+`cargo` bakes the absolute path of helper binaries (`CARGO_BIN_EXE_*`) into test executables, so a
+`target/` directory that was built in a different location (a moved or renamed checkout) reuses test
+binaries whose baked paths no longer exist, and those tests fail with `Win32Error(3)`
+(`ERROR_PATH_NOT_FOUND`). Run `cargo clean` once after moving the checkout; a clean tree is green.
+
 Run the Cordis adapter tests:
 
 ```powershell
