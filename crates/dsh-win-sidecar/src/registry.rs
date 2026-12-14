@@ -10,11 +10,13 @@
 use std::any::Any;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use sidecar_proto::{JobMode, JobState, RegistryEvent};
 use win_ffi::sqlite::{Db, SqliteError, Stmt, Step};
+
+use crate::hub::WakeHub;
 
 /// Column list shared by every `SELECT`, so row decoding has one source of truth.
 const JOB_COLUMNS: &str = "job_id, session_id, workspace_id, command, cwd, cwd_norm, done_condition, \
@@ -248,6 +250,45 @@ pub struct Transition {
     pub now_ms: i64,
 }
 
+/// One fencing-checked verdict transition (contract §2.2).
+///
+/// Stricter than [`Transition`] on purpose: the expected token is mandatory, the lease deadline and
+/// the input excerpt can move in the same transaction, and a terminal row is refused unless
+/// `allow_terminal` is set (the postmortem receipt lands after the stop already settled the row).
+#[derive(Debug, Clone)]
+pub struct VerdictTransition {
+    /// Target job.
+    pub job_id: String,
+    /// Fencing CAS: a mismatch is [`RegistryError::StaleFencingToken`] and mutates nothing.
+    pub expected_fencing_token: u64,
+    /// New state.
+    pub state: JobState,
+    /// Increment `fencing_token` as part of the verdict.
+    pub bump_fencing_token: bool,
+    /// New absolute lease deadline, when the verdict moves it.
+    pub lease_expires_at_ms: Option<i64>,
+    /// New `input_prompt_excerpt`, when the verdict sets one.
+    pub input_prompt_excerpt: Option<String>,
+    /// Clear `input_prompt_excerpt` (a human answered, or the job moved on).
+    pub clear_input_prompt_excerpt: bool,
+    /// Latest health record, written in the same transaction when present.
+    pub health_json: Option<String>,
+    /// Mark the row settled at `now_ms`.
+    pub settle: bool,
+    /// `failure_class` to record.
+    pub failure_class: Option<String>,
+    /// Incident/postmortem receipt path to record.
+    pub incident_receipt_path: Option<String>,
+    /// Event kind appended to `job_events`.
+    pub event_kind: String,
+    /// Event payload (JSON text).
+    pub event_payload_json: String,
+    /// Timestamp for the row and the event.
+    pub now_ms: i64,
+    /// Allow a verdict on a row that already settled (postmortem bookkeeping only).
+    pub allow_terminal: bool,
+}
+
 // ------------------------------------------------------------------ actor ----
 
 type TaskResult = Result<Box<dyn Any + Send>, RegistryError>;
@@ -267,6 +308,7 @@ enum Message {
 pub struct Registry {
     tx: Mutex<Sender<Message>>,
     join: Mutex<Option<JoinHandle<()>>>,
+    wake: Arc<WakeHub>,
 }
 
 impl Registry {
@@ -286,6 +328,7 @@ impl Registry {
             Ok(Ok(())) => Ok(Self {
                 tx: Mutex::new(tx),
                 join: Mutex::new(Some(join)),
+                wake: Arc::new(WakeHub::new()),
             }),
             Ok(Err(error)) => {
                 let _ = join.join();
@@ -335,11 +378,32 @@ impl Registry {
         }
     }
 
+    /// The in-process wake broadcast (contract §2.3).
+    ///
+    /// Producers signal it from the log monitor (each chunk) and from every mutation below, so a
+    /// `monitor_job` waiter never polls.
+    pub fn wake(&self) -> Arc<WakeHub> {
+        Arc::clone(&self.wake)
+    }
+
+    /// Like [`Self::call`], but signals the wake broadcast once the mutation committed.
+    ///
+    /// Only mutations use this: a read must not look like a state change to a waiter.
+    fn call_signalled<T, F>(&self, task: F) -> Result<T, RegistryError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut RegistryConn) -> Result<T, RegistryError> + Send + 'static,
+    {
+        let value = self.call(task)?;
+        self.wake.signal();
+        Ok(value)
+    }
+
     // --- typed operations: every one of these runs on the writer thread -------------------
 
     /// Insert the `spawning` row plus its `registered` event.
     pub fn insert_job(&self, job: NewJob) -> Result<JobRow, RegistryError> {
-        self.call(move |conn| conn.insert_job(&job))
+        self.call_signalled(move |conn| conn.insert_job(&job))
     }
 
     /// Move a `spawning` row to `working` with the identity triple (no token bump).
@@ -350,12 +414,20 @@ impl Registry {
         now_ms: i64,
     ) -> Result<JobRow, RegistryError> {
         let job_id = job_id.to_string();
-        self.call(move |conn| conn.mark_working(&job_id, identity, now_ms))
+        self.call_signalled(move |conn| conn.mark_working(&job_id, identity, now_ms))
     }
 
     /// Apply one transition with optional fencing CAS.
     pub fn apply(&self, transition: Transition) -> Result<JobRow, RegistryError> {
-        self.call(move |conn| conn.apply(&transition))
+        self.call_signalled(move |conn| conn.apply(&transition))
+    }
+
+    /// Apply one fencing-checked verdict atomically (contract §2.2).
+    ///
+    /// The CAS, the token bump, the state, the lease, the input excerpt, the health record and the
+    /// event all commit together, so a caller can never observe half a verdict.
+    pub fn apply_verdict(&self, verdict: VerdictTransition) -> Result<JobRow, RegistryError> {
+        self.call_signalled(move |conn| conn.apply_verdict(&verdict))
     }
 
     /// Record log progress (not a state change, so no event row).
@@ -393,7 +465,7 @@ impl Registry {
         let job_id = job_id.to_string();
         let kind = kind.to_string();
         let payload_json = payload_json.to_string();
-        self.call(move |conn| conn.record_event(&job_id, &kind, &payload_json, now_ms))
+        self.call_signalled(move |conn| conn.record_event(&job_id, &kind, &payload_json, now_ms))
     }
 
     /// `renew_lease`: CAS, bump the token and move the deadline.
@@ -405,7 +477,7 @@ impl Registry {
         now_ms: i64,
     ) -> Result<(u64, i64), RegistryError> {
         let job_id = job_id.to_string();
-        self.call(move |conn| {
+        self.call_signalled(move |conn| {
             conn.renew_lease(&job_id, expected_fencing_token, lease_ms, now_ms)
         })
     }
@@ -449,7 +521,7 @@ impl Registry {
         now_ms: i64,
     ) -> Result<bool, RegistryError> {
         let job_id = job_id.to_string();
-        self.call(move |conn| conn.delete_job(&job_id, expected_fencing_token, now_ms))
+        self.call_signalled(move |conn| conn.delete_job(&job_id, expected_fencing_token, now_ms))
     }
 
     /// Stop the writer thread and wait for it.
@@ -711,6 +783,70 @@ impl RegistryConn {
         })
     }
 
+    /// Apply one verdict atomically: CAS, token bump, state, lease, excerpt, health, event.
+    ///
+    /// A stale token returns [`RegistryError::StaleFencingToken`] before any write happens, so a
+    /// Tier-1 verdict that lost the race leaves the row byte-identical (contract §2.2).
+    pub fn apply_verdict(&mut self, verdict: &VerdictTransition) -> Result<JobRow, RegistryError> {
+        let job_id = verdict.job_id.clone();
+        let now_ms = verdict.now_ms;
+        self.in_transaction(|db| {
+            let row = fetch_job(db, &job_id)?
+                .ok_or_else(|| RegistryError::NotFound(job_id.clone()))?;
+            if row.fencing_token != verdict.expected_fencing_token {
+                return Err(RegistryError::StaleFencingToken);
+            }
+            if row.state.is_terminal() && !verdict.allow_terminal {
+                return Err(RegistryError::InvalidState(format!(
+                    "{job_id} is {} and accepts no further verdict",
+                    row.state.as_str()
+                )));
+            }
+            let next_token = if verdict.bump_fencing_token {
+                row.fencing_token + 1
+            } else {
+                row.fencing_token
+            };
+            let settled_at = if verdict.settle { Some(now_ms) } else { None };
+            let mut stmt = db
+                .prepare(
+                    "UPDATE jobs SET state = ?, fencing_token = ?, \
+                     lease_expires_at_ms = COALESCE(?, lease_expires_at_ms), \
+                     input_prompt_excerpt = CASE WHEN ? THEN NULL ELSE COALESCE(?, input_prompt_excerpt) END, \
+                     health_json = COALESCE(?, health_json), \
+                     failure_class = COALESCE(?, failure_class), \
+                     incident_receipt_path = COALESCE(?, incident_receipt_path), \
+                     settled_at_ms = COALESCE(?, settled_at_ms), updated_at_ms = ? \
+                     WHERE job_id = ?",
+                )
+                .map_err(RegistryError::from)?;
+            {
+                let mut binder = Binder::new(&mut stmt);
+                binder.text(verdict.state.as_str())?;
+                binder.int(next_token as i64)?;
+                binder.opt_int(verdict.lease_expires_at_ms)?;
+                binder.int(i64::from(verdict.clear_input_prompt_excerpt))?;
+                binder.opt_text(verdict.input_prompt_excerpt.as_deref())?;
+                binder.opt_text(verdict.health_json.as_deref())?;
+                binder.opt_text(verdict.failure_class.as_deref())?;
+                binder.opt_text(verdict.incident_receipt_path.as_deref())?;
+                binder.opt_int(settled_at)?;
+                binder.int(now_ms)?;
+                binder.text(&job_id)?;
+                binder.finish()?;
+            }
+            drop(stmt);
+            append_event(
+                db,
+                &job_id,
+                now_ms,
+                next_token,
+                &verdict.event_kind,
+                &verdict.event_payload_json,
+            )?;
+            fetch_job(db, &job_id)?.ok_or_else(|| RegistryError::NotFound(job_id.clone()))
+        })
+    }
     /// Record log progress without touching the event log.
     pub fn record_output(
         &mut self,
@@ -1439,6 +1575,173 @@ mod tests {
         let unsettled = registry.unsettled_jobs().expect("unsettled");
         assert_eq!(unsettled.len(), 1);
         assert_eq!(unsettled[0].job_id, "job-live");
+        registry.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Fencing-checked verdicts and the wake broadcast they raise (contract §2.2/§2.3).
+#[cfg(test)]
+mod verdict_tests {
+    use super::*;
+    use crate::paths::normalize_cwd;
+    use crate::registry::tests_support::temp_dir;
+
+    fn insert(registry: &Registry, job_id: &str, now: i64) -> JobRow {
+        registry
+            .insert_job(NewJob {
+                job_id: job_id.to_string(),
+                session_id: "s1".to_string(),
+                workspace_id: None,
+                command: "cmd /c ping -n 30 127.0.0.1 >nul".to_string(),
+                cwd: "C:/Work/Job".to_string(),
+                cwd_norm: normalize_cwd("C:/Work/Job"),
+                done_condition: "exit_code == 0".to_string(),
+                mode: JobMode::Pipe,
+                log_path: "C:/Work/Job/job.log".to_string(),
+                output_bytes_cap: 1 << 20,
+                lease_expires_at_ms: now + 1_000,
+                created_at_ms: now,
+            })
+            .expect("insert")
+    }
+
+    fn verdict(kind: &str, state: JobState) -> VerdictTransition {
+        VerdictTransition {
+            job_id: "job-v".to_string(),
+            expected_fencing_token: 1,
+            state,
+            bump_fencing_token: true,
+            lease_expires_at_ms: None,
+            input_prompt_excerpt: None,
+            clear_input_prompt_excerpt: false,
+            health_json: None,
+            settle: false,
+            failure_class: None,
+            incident_receipt_path: None,
+            event_kind: kind.to_string(),
+            event_payload_json: "{}".to_string(),
+            now_ms: 1_000,
+            allow_terminal: false,
+        }
+    }
+
+    #[test]
+    fn a_verdict_bumps_the_token_and_moves_lease_health_and_excerpt_atomically() {
+        let dir = temp_dir("verdict-apply");
+        let registry = Registry::open_in(&dir).expect("registry");
+        let now = crate::unix_ms_now();
+        insert(&registry, "job-v", now);
+
+        let mut request = verdict("renewed", JobState::Working);
+        request.lease_expires_at_ms = Some(now + 5_000);
+        request.health_json = Some("{\"silent_windows\":0}".to_string());
+        request.clear_input_prompt_excerpt = true;
+        request.now_ms = now + 10;
+        let row = registry.apply_verdict(request).expect("verdict");
+        assert_eq!(row.state, JobState::Working);
+        assert_eq!(row.fencing_token, 2);
+        assert_eq!(row.lease_expires_at_ms, now + 5_000);
+        assert_eq!(row.health_json.as_deref(), Some("{\"silent_windows\":0}"));
+
+        let events = registry.events_since(0, 100).expect("events");
+        let kinds: Vec<&str> = events.iter().map(|event| event.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["registered", "renewed"]);
+        assert_eq!(events.last().unwrap().fencing_token, 2);
+        registry.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stale_verdict_token_changes_nothing() {
+        let dir = temp_dir("verdict-stale");
+        let registry = Registry::open_in(&dir).expect("registry");
+        let now = crate::unix_ms_now();
+        let inserted = insert(&registry, "job-v", now);
+        let mut request = verdict("escalated", JobState::SuspectedStall);
+        request.expected_fencing_token = inserted.fencing_token + 4;
+        request.lease_expires_at_ms = Some(now + 99_000);
+        request.input_prompt_excerpt = Some("Password:".to_string());
+        request.now_ms = now + 10;
+        assert_eq!(
+            registry.apply_verdict(request),
+            Err(RegistryError::StaleFencingToken)
+        );
+
+        let row = registry.get_job("job-v").expect("select").expect("row");
+        assert_eq!(row, inserted, "a stale verdict must not touch the row");
+        let events = registry.events_since(0, 100).expect("events");
+        assert_eq!(events.len(), 1, "a stale verdict must not append an event");
+        registry.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_settled_row_refuses_a_verdict_unless_the_write_is_postmortem_bookkeeping() {
+        let dir = temp_dir("verdict-terminal");
+        let registry = Registry::open_in(&dir).expect("registry");
+        let now = crate::unix_ms_now();
+        insert(&registry, "job-v", now);
+        let settled = registry
+            .apply(Transition {
+                job_id: "job-v".to_string(),
+                expected_fencing_token: None,
+                bump_fencing_token: true,
+                state: JobState::Cancelled,
+                exit_code: None,
+                failure_class: Some("watchdog_terminated".to_string()),
+                incident_receipt_path: None,
+                settle: true,
+                event_kind: "settled".to_string(),
+                event_payload_json: "{}".to_string(),
+                now_ms: now + 1,
+            })
+            .expect("settle");
+        assert_eq!(settled.fencing_token, 2);
+
+        let mut request = verdict("renewed", JobState::Working);
+        request.expected_fencing_token = settled.fencing_token;
+        request.bump_fencing_token = false;
+        assert!(matches!(
+            registry.apply_verdict(request.clone()),
+            Err(RegistryError::InvalidState(_))
+        ));
+
+        let mut receipt = request;
+        receipt.allow_terminal = true;
+        receipt.state = JobState::Cancelled;
+        receipt.incident_receipt_path = Some("C:/state/postmortems/job-v.json".to_string());
+        receipt.event_kind = "postmortem".to_string();
+        let row = registry.apply_verdict(receipt).expect("postmortem");
+        assert_eq!(row.state, JobState::Cancelled);
+        assert_eq!(
+            row.incident_receipt_path.as_deref(),
+            Some("C:/state/postmortems/job-v.json")
+        );
+        assert_eq!(row.failure_class.as_deref(), Some("watchdog_terminated"));
+        registry.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mutations_advance_the_wake_generation_and_reads_do_not() {
+        let dir = temp_dir("verdict-wake");
+        let registry = Registry::open_in(&dir).expect("registry");
+        let wake = registry.wake();
+        let now = crate::unix_ms_now();
+        let before_insert = wake.generation();
+        insert(&registry, "job-v", now);
+        let after_insert = wake.generation();
+        assert!(after_insert > before_insert, "insert must signal");
+
+        let _ = registry.get_job("job-v").expect("select");
+        let _ = registry.unsettled_jobs().expect("list");
+        assert_eq!(wake.generation(), after_insert, "reads must not signal");
+
+        let mut request = verdict("renewed", JobState::Working);
+        request.now_ms = now + 2;
+        let _ = registry.apply_verdict(request).expect("verdict");
+        assert!(wake.generation() > after_insert, "a verdict must signal");
         registry.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

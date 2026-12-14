@@ -1,4 +1,4 @@
-//! JSON-RPC 2.0 dispatch: the 11 contract methods, the handshake and the error mapping.
+//! JSON-RPC 2.0 dispatch: the 14 contract methods, the handshake and the error mapping.
 //!
 //! Contract §2/§3: nothing but `hello` is served before the handshake, the token is compared in
 //! constant time, an unknown method is `-32601`, and a malformed frame is `-32700` with a `null` id.
@@ -11,11 +11,12 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use sidecar_proto::{
-    methods, AttachEventsParams, AttachEventsResult, DiagnoseLockParams, DiagnoseLockResult,
-    ErrorCode, HelloParams, HelloResult, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
-    ListJobsParams, ListJobsResult, LockHolder, QueryHealthParams, ReadOutputParams,
-    ReadOutputResult, ReconcileResult, RegistryEvent, RemoveJobParams, RemoveJobResult,
-    RenewLeaseParams, RenewLeaseResult, StartJobParams, StopJobParams, StopJobResult,
+    methods, ApplyWatchdogVerdictParams, AttachEventsParams, AttachEventsResult,
+    DiagnoseLockParams, DiagnoseLockResult, ErrorCode, HelloParams, HelloResult, JsonRpcError,
+    JsonRpcRequest, JsonRpcResponse, ListJobsParams, ListJobsResult, LockHolder, MonitorJobParams,
+    QueryHealthParams, ReadOutputParams, ReadOutputResult, ReconcileResult, RegistryEvent,
+    RemoveJobParams, RemoveJobResult, RenewLeaseParams, RenewLeaseResult, StartJobParams,
+    StopJobParams, StopJobResult, WriteStdinParams,
 };
 
 use crate::hexcodec::base64_encode;
@@ -194,6 +195,18 @@ fn dispatch(
             let params: DiagnoseLockParams = parse_params(params)?;
             let result: DiagnoseLockResult = handle_diagnose_lock(&params).map_err(no_close)?;
             to_value(result)
+        }
+        methods::WRITE_STDIN => {
+            let params: WriteStdinParams = parse_params(params)?;
+            to_value(crate::watchdog::handle_write_stdin(session, params).map_err(no_close)?)
+        }
+        methods::APPLY_WATCHDOG_VERDICT => {
+            let params: ApplyWatchdogVerdictParams = parse_params(params)?;
+            to_value(crate::watchdog::handle_verdict(session, params).map_err(no_close)?)
+        }
+        methods::MONITOR_JOB => {
+            let params: MonitorJobParams = parse_params(params)?;
+            to_value(crate::watchdog::handle_monitor_job(session, params).map_err(no_close)?)
         }
         other => Err((
             rpc_error(ErrorCode::MethodNotFound, format!("unknown method: {other}")),

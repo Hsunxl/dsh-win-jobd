@@ -34,6 +34,12 @@ pub mod methods {
     pub const ATTACH_EVENTS: &str = "attach_events";
     /// Lock-holder diagnosis for a path.
     pub const DIAGNOSE_LOCK: &str = "diagnose_lock";
+    /// Write bytes into the live stdin of a job waiting for input.
+    pub const WRITE_STDIN: &str = "write_stdin";
+    /// Apply one Tier-1 watchdog verdict under fencing CAS.
+    pub const APPLY_WATCHDOG_VERDICT: &str = "apply_watchdog_verdict";
+    /// Block until a regex matches new output or the job reaches a wake state.
+    pub const MONITOR_JOB: &str = "monitor_job";
 }
 
 /// Lifecycle state persisted in `jobs.state`.
@@ -258,8 +264,12 @@ pub struct HealthSample {
 pub struct QueryHealthResult {
     /// Target job.
     pub job_id: String,
-    /// Latest sample.
-    pub health: HealthSample,
+    /// Health record for the job (contract §3).
+    ///
+    /// Carries the six sampled signals of `HealthSample` plus the keys only the watchdog probe
+    /// can produce (`drain3_livelock`, `silent_windows`, the per-window deltas), so a caller sees
+    /// the same record that is persisted in `health_json` instead of a probe-blind sample.
+    pub health: serde_json::Value,
 }
 
 /// `renew_lease` request.
@@ -486,6 +496,205 @@ pub struct DiagnoseLockResult {
     pub notes: Vec<String>,
 }
 
+
+// ------------------------------------------------------- wave-2 surface ----
+
+/// `write_stdin` request (contract §2.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteStdinParams {
+    /// Target job.
+    pub job_id: String,
+    /// Bytes to write, standard padded base64.
+    pub data_b64: String,
+    /// Fencing CAS; when present it must equal the stored token.
+    #[serde(default)]
+    pub expected_fencing_token: Option<u64>,
+}
+
+/// `write_stdin` response (contract §2.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteStdinResult {
+    /// Target job.
+    pub job_id: String,
+    /// Bytes actually handed to the stdin pipe.
+    pub bytes_written: u32,
+    /// State after the write; an `input_required` answer moves the job back to `working`.
+    pub state: JobState,
+    /// Fencing token after the write (incremented when the job left `input_required`).
+    pub fencing_token: u64,
+}
+
+/// One Tier-1 watchdog verdict (contract §2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WatchdogVerdict {
+    /// Renew the lease and bump the token; `suspected_stall` returns to `working`.
+    RenewLease,
+    /// The job is blocked on a human answer.
+    EscalateInputRequired,
+    /// Ask the host to move the job to the foreground.
+    NudgeForeground,
+    /// Stop the tree, settle `cancelled` and record a postmortem receipt.
+    TerminateAndPostmortem,
+}
+
+impl WatchdogVerdict {
+    /// Canonical wire spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WatchdogVerdict::RenewLease => "RENEW_LEASE",
+            WatchdogVerdict::EscalateInputRequired => "ESCALATE_INPUT_REQUIRED",
+            WatchdogVerdict::NudgeForeground => "NUDGE_FOREGROUND",
+            WatchdogVerdict::TerminateAndPostmortem => "TERMINATE_AND_POSTMORTEM",
+        }
+    }
+}
+
+/// `apply_watchdog_verdict` request (contract §2.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyWatchdogVerdictParams {
+    /// Target job.
+    pub job_id: String,
+    /// Fencing CAS: a mismatch is `ERR_STALE_FENCING_TOKEN` and changes nothing.
+    pub expected_fencing_token: u64,
+    /// Verdict to apply atomically.
+    pub verdict: WatchdogVerdict,
+    /// `RENEW_LEASE` lease extension; defaults to the configured lease.
+    #[serde(default)]
+    pub extend_ms: Option<u64>,
+    /// Excerpt stored for `ESCALATE_INPUT_REQUIRED`.
+    #[serde(default)]
+    pub prompt_excerpt: Option<String>,
+    /// Why the reviewer chose this verdict; recorded in the event payload.
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// `apply_watchdog_verdict` response (contract §2.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyWatchdogVerdictResult {
+    /// Target job.
+    pub job_id: String,
+    /// Verdict that was applied.
+    pub verdict: WatchdogVerdict,
+    /// State after the verdict.
+    pub state: JobState,
+    /// Fencing token after the verdict.
+    pub fencing_token: u64,
+    /// New lease deadline, present for verdicts that extend the lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at_ms: Option<i64>,
+    /// True when the verdict ran the three-stage stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<bool>,
+    /// `failure_class` recorded by the verdict, when it recorded one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_class: Option<String>,
+}
+
+/// Why a `monitor_job` call returned (contract §2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorWakeReason {
+    /// The pattern matched a log line.
+    RegexMatch,
+    /// The job entered one of `wake_states`.
+    StateChange,
+    /// `timeout_ms` elapsed first.
+    Timeout,
+}
+
+/// `monitor_job` request (contract §2.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorJobParams {
+    /// Target job.
+    pub job_id: String,
+    /// Absolute log offset to scan from; defaults to `0`.
+    #[serde(default)]
+    pub from_offset: Option<u64>,
+    /// Pattern to match against log lines.
+    #[serde(default)]
+    pub regex_pattern: Option<String>,
+    /// States that end the wait.
+    #[serde(default)]
+    pub wake_states: Option<Vec<JobState>>,
+    /// Upper bound on the wait, in milliseconds.
+    pub timeout_ms: u64,
+}
+
+/// `monitor_job` response (contract §2.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorJobResult {
+    /// True when a pattern matched or a wake state was reached.
+    pub matched: bool,
+    /// Which condition ended the wait.
+    pub reason: MonitorWakeReason,
+    /// The line the pattern matched, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_line: Option<String>,
+    /// Offset the next `monitor_job` call should pass as `from_offset`.
+    pub next_offset: u64,
+    /// Job state at return.
+    pub state: JobState,
+    /// Fencing token at return.
+    pub fencing_token: u64,
+}
+
+/// `data` payload carried by `ERR_STALE_FENCING_TOKEN` (contract §2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleFencingTokenData {
+    /// Token stored right now; the caller must retry with this value.
+    pub current_fencing_token: u64,
+    /// State the row is in right now.
+    pub state: JobState,
+}
+
+/// `attach_events` kind: the job is waiting for a human answer (contract §2.4).
+pub const EVENT_INPUT_REQUIRED: &str = "input_required";
+/// `attach_events` kind: the watchdog escalated a suspected stall (contract §2.4).
+pub const EVENT_WATCHDOG_ESCALATION: &str = "watchdog_escalation";
+/// `attach_events` kind: the host was asked to foreground the job (contract §2.4).
+pub const EVENT_FOREGROUND_NUDGE: &str = "foreground_nudge";
+
+/// Payload of [`EVENT_INPUT_REQUIRED`] (contract §2.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputRequiredEvent {
+    /// Target job.
+    pub job_id: String,
+    /// Fencing token at emission time.
+    pub fencing_token: u64,
+    /// Bounded excerpt of the prompt the job is blocked on.
+    pub prompt_excerpt: String,
+    /// Why the watchdog concluded the job needs input.
+    pub reason: String,
+}
+
+/// Payload of [`EVENT_WATCHDOG_ESCALATION`] (contract §2.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchdogEscalationEvent {
+    /// Target job.
+    pub job_id: String,
+    /// Fencing token at emission time.
+    pub fencing_token: u64,
+    /// Why the watchdog escalated.
+    pub reason: String,
+    /// The probe record that produced the escalation.
+    pub health: serde_json::Value,
+    /// Bounded tail excerpt of the job log.
+    pub tail_excerpt: String,
+}
+
+/// Payload of [`EVENT_FOREGROUND_NUDGE`] (contract §2.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForegroundNudgeEvent {
+    /// Target job.
+    pub job_id: String,
+    /// Fencing token at emission time.
+    pub fencing_token: u64,
+    /// Why the host should foreground the job.
+    pub reason: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,5 +716,196 @@ mod tests {
         assert_eq!(p.mode, JobMode::Pipe);
         assert_eq!(p.output_bytes_cap, None);
         assert!(p.done_condition.is_empty());
+    }
+}
+
+/// Wave-2 surface: the shapes `apply_watchdog_verdict`, `monitor_job` and `write_stdin` freeze.
+#[cfg(test)]
+mod wave2_tests {
+    use super::*;
+
+    #[test]
+    fn wave2_method_names_are_frozen() {
+        assert_eq!(methods::WRITE_STDIN, "write_stdin");
+        assert_eq!(methods::APPLY_WATCHDOG_VERDICT, "apply_watchdog_verdict");
+        assert_eq!(methods::MONITOR_JOB, "monitor_job");
+    }
+
+    #[test]
+    fn input_required_is_a_wire_state() {
+        let json = serde_json::to_string(&JobState::InputRequired).unwrap();
+        assert_eq!(json, "\"input_required\"");
+        assert_eq!(JobState::InputRequired.as_str(), "input_required");
+        assert!(!JobState::InputRequired.is_terminal());
+        let back: JobState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, JobState::InputRequired);
+    }
+
+    #[test]
+    fn write_stdin_roundtrips_and_defaults_the_token_to_none() {
+        let params: WriteStdinParams =
+            serde_json::from_str(r#"{"job_id":"j1","data_b64":"aGk="}"#).unwrap();
+        assert_eq!(params.job_id, "j1");
+        assert_eq!(params.expected_fencing_token, None);
+        let with_token: WriteStdinParams =
+            serde_json::from_str(r#"{"job_id":"j1","data_b64":"aGk=","expected_fencing_token":7}"#)
+                .unwrap();
+        assert_eq!(with_token.expected_fencing_token, Some(7));
+
+        let result = WriteStdinResult {
+            job_id: "j1".to_string(),
+            bytes_written: 2,
+            state: JobState::Working,
+            fencing_token: 8,
+        };
+        let text = serde_json::to_string(&result).unwrap();
+        assert!(text.contains("\"bytes_written\":2"), "{text}");
+        assert!(text.contains("\"fencing_token\":8"), "{text}");
+        assert!(text.contains("\"state\":\"working\""), "{text}");
+        let back: WriteStdinResult = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, result);
+    }
+
+    #[test]
+    fn watchdog_verdicts_use_the_frozen_spellings() {
+        let cases = [
+            (WatchdogVerdict::RenewLease, "RENEW_LEASE"),
+            (WatchdogVerdict::EscalateInputRequired, "ESCALATE_INPUT_REQUIRED"),
+            (WatchdogVerdict::NudgeForeground, "NUDGE_FOREGROUND"),
+            (WatchdogVerdict::TerminateAndPostmortem, "TERMINATE_AND_POSTMORTEM"),
+        ];
+        for (verdict, name) in cases {
+            assert_eq!(verdict.as_str(), name);
+            let json = serde_json::to_string(&verdict).unwrap();
+            assert_eq!(json, format!("\"{name}\""));
+            let back: WatchdogVerdict = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, verdict);
+        }
+    }
+
+    #[test]
+    fn apply_watchdog_verdict_roundtrips_and_omits_absent_optionals() {
+        let text = r#"{"job_id":"j2","expected_fencing_token":4,"verdict":"RENEW_LEASE",
+                      "reason":"class-8 cpu delta","extend_ms":900}"#;
+        let params: ApplyWatchdogVerdictParams = serde_json::from_str(text).unwrap();
+        assert_eq!(params.verdict, WatchdogVerdict::RenewLease);
+        assert_eq!(params.extend_ms, Some(900));
+        assert_eq!(params.prompt_excerpt, None);
+        let back: ApplyWatchdogVerdictParams =
+            serde_json::from_str(&serde_json::to_string(&params).unwrap()).unwrap();
+        assert_eq!(back, params);
+
+        let result = ApplyWatchdogVerdictResult {
+            job_id: "j2".to_string(),
+            verdict: WatchdogVerdict::RenewLease,
+            state: JobState::Working,
+            fencing_token: 5,
+            lease_expires_at_ms: Some(1_700_000_000_000),
+            stopped: None,
+            failure_class: None,
+        };
+        let text = serde_json::to_string(&result).unwrap();
+        assert!(!text.contains("stopped"), "{text}");
+        assert!(!text.contains("failure_class"), "{text}");
+        assert!(text.contains("\"lease_expires_at_ms\":1700000000000"), "{text}");
+    }
+
+    #[test]
+    fn monitor_job_roundtrips_with_wake_states_and_reasons() {
+        let text = r#"{"job_id":"j3","from_offset":12,"regex_pattern":"ERROR-7",
+                      "wake_states":["suspected_stall","input_required"],"timeout_ms":1500}"#;
+        let params: MonitorJobParams = serde_json::from_str(text).unwrap();
+        assert_eq!(params.from_offset, Some(12));
+        assert_eq!(
+            params.wake_states.as_deref(),
+            Some(&[JobState::SuspectedStall, JobState::InputRequired][..])
+        );
+        assert_eq!(params.timeout_ms, 1500);
+        let back: MonitorJobParams =
+            serde_json::from_str(&serde_json::to_string(&params).unwrap()).unwrap();
+        assert_eq!(back, params);
+
+        for (reason, name) in [
+            (MonitorWakeReason::RegexMatch, "regex_match"),
+            (MonitorWakeReason::StateChange, "state_change"),
+            (MonitorWakeReason::Timeout, "timeout"),
+        ] {
+            assert_eq!(serde_json::to_string(&reason).unwrap(), format!("\"{name}\""));
+        }
+
+        let result = MonitorJobResult {
+            matched: true,
+            reason: MonitorWakeReason::RegexMatch,
+            matched_line: Some("ERROR-7 boom".to_string()),
+            next_offset: 42,
+            state: JobState::Working,
+            fencing_token: 3,
+        };
+        let text = serde_json::to_string(&result).unwrap();
+        assert!(text.contains("\"matched_line\":\"ERROR-7 boom\""), "{text}");
+        assert!(text.contains("\"next_offset\":42"), "{text}");
+        let timeout_result = MonitorJobResult {
+            matched: false,
+            reason: MonitorWakeReason::Timeout,
+            matched_line: None,
+            next_offset: 42,
+            state: JobState::Working,
+            fencing_token: 3,
+        };
+        assert!(!serde_json::to_string(&timeout_result)
+            .unwrap()
+            .contains("matched_line"));
+    }
+
+    #[test]
+    fn stale_fencing_token_error_carries_the_current_token_and_state() {
+        let data = StaleFencingTokenData {
+            current_fencing_token: 9,
+            state: JobState::SuspectedStall,
+        };
+        let error = crate::JsonRpcError::new(
+            crate::ErrorCode::StaleFencingToken,
+            Some(serde_json::to_value(&data).unwrap()),
+        );
+        assert_eq!(error.code, -32009);
+        assert_eq!(error.message, "ERR_STALE_FENCING_TOKEN");
+        let value = serde_json::to_value(&error).unwrap();
+        assert_eq!(value["data"]["current_fencing_token"], 9);
+        assert_eq!(value["data"]["state"], "suspected_stall");
+        let back: StaleFencingTokenData =
+            serde_json::from_value(value["data"].clone()).unwrap();
+        assert_eq!(back, data);
+    }
+
+    #[test]
+    fn event_payloads_match_the_contract_shapes() {
+        let input = InputRequiredEvent {
+            job_id: "j4".to_string(),
+            fencing_token: 2,
+            prompt_excerpt: "Password:".to_string(),
+            reason: "console echo disabled while idle".to_string(),
+        };
+        let value = serde_json::to_value(&input).unwrap();
+        assert_eq!(EVENT_INPUT_REQUIRED, "input_required");
+        assert_eq!(value["prompt_excerpt"], "Password:");
+
+        let escalation = WatchdogEscalationEvent {
+            job_id: "j4".to_string(),
+            fencing_token: 2,
+            reason: "silent_windows >= 2 and lease expired".to_string(),
+            health: serde_json::json!({"silent_windows": 2, "cpu_delta_ms": 0}),
+            tail_excerpt: "waiting".to_string(),
+        };
+        let value = serde_json::to_value(&escalation).unwrap();
+        assert_eq!(EVENT_WATCHDOG_ESCALATION, "watchdog_escalation");
+        assert_eq!(value["health"]["silent_windows"], 2);
+
+        let nudge = ForegroundNudgeEvent {
+            job_id: "j4".to_string(),
+            fencing_token: 3,
+            reason: "reviewer asked".to_string(),
+        };
+        assert_eq!(EVENT_FOREGROUND_NUDGE, "foreground_nudge");
+        assert_eq!(serde_json::to_value(&nudge).unwrap()["reason"], "reviewer asked");
     }
 }

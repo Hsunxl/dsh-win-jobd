@@ -7,6 +7,8 @@
 //! - [`token`] / [`winrng`]: 32 CSPRNG bytes for the handshake token (contract §2);
 //! - [`pipe_server`] / [`dispatch`]: `FILE_FLAG_OVERLAPPED` byte-mode listener and JSON-RPC 2.0;
 //! - [`lifecycle`] / [`stop`]: `start_job` bookkeeping and the signal -> IOCP -> Sweep-and-Gate stop;
+//! - [`probe_loop`] / [`watchdog`]: the per-window health probe with lease auto-renew, and the
+//!   verdict/monitor/stdin surface built on it (contract §2.2-§2.4, §3);
 //! - [`backend`]: the only seam that touches `win-broker` and `win-probes`.
 //!
 //! Redline summary (audited by `docs/REVIEW_CHECKLIST.md`, spelled out in `README.md`):
@@ -27,16 +29,18 @@ pub mod lifecycle;
 pub mod lockfile;
 pub mod paths;
 pub mod pipe_server;
+pub mod probe_loop;
 pub mod registry;
 pub mod session;
 pub mod stop;
 pub mod token;
 pub mod uuid;
+pub mod watchdog;
 pub mod winrng;
 
 pub use args::{CliCommand, CliError, ExitCode};
 pub use registry::{JobRow, Registry, RegistryError};
-pub use session::{Session, SessionConfig};
+pub use session::{Session, SessionConfig, TimingConfig};
 
 /// Wire protocol version this binary speaks, re-exported from the frozen proto crate.
 pub const PROTO_VERSION: u32 = sidecar_proto::PROTO_VERSION;

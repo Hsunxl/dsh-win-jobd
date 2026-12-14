@@ -20,7 +20,7 @@ use crate::backend::{LogSignal, SpawnSpec};
 use crate::dispatch::{registry_to_rpc, rpc_error};
 use crate::paths::normalize_cwd;
 use crate::registry::{NewJob, Transition};
-use crate::session::{JobRuntime, Session, DEFAULT_LEASE_MS};
+use crate::session::{JobRuntime, Session};
 use crate::stop::{run_stop, StopRequest};
 use crate::{unix_ms_now, uuid};
 
@@ -68,7 +68,7 @@ pub fn start_job(
     })?;
     let now = unix_ms_now();
     let cap = params.output_bytes_cap.unwrap_or(sidecar_proto::DEFAULT_OUTPUT_BYTES_CAP).max(1);
-    let lease_ms = params.lease_ms.unwrap_or(DEFAULT_LEASE_MS).max(1);
+    let lease_ms = params.lease_ms.unwrap_or(session.timing().lease_ms).max(1);
     let lease_expires_at_ms = now.saturating_add(lease_ms as i64);
     let env: Vec<(String, String)> = params
         .env
@@ -237,15 +237,43 @@ pub fn query_health(
         },
     };
     health.state = row.state;
-    let json = serde_json::to_string(&health)
+    // `health_json` belongs to the probe loop (contract §3): merge the fresh sample into the stored
+    // record instead of overwriting it, so the probe-only keys (`silent_windows`, the deltas, the
+    // livelock flag) survive a manual `query_health`.
+    let mut record = row
+        .health_json
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .and_then(|value| match value {
+            serde_json::Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .unwrap_or_default();
+    if let serde_json::Value::Object(sampled) = serde_json::to_value(&health)
+        .map_err(|error| rpc_error(ErrorCode::DbError, format!("serialize health: {error}")))?
+    {
+        for (key, value) in sampled {
+            // A manual sample cannot produce every optional signal (`drain3_novelty` is the probe's
+            // own score), so a null never erases what the probe already recorded.
+            if value.is_null() && record.contains_key(&key) {
+                continue;
+            }
+            record.insert(key, value);
+        }
+    }
+    let merged = serde_json::Value::Object(record);
+    let json = serde_json::to_string(&merged)
         .map_err(|error| rpc_error(ErrorCode::DbError, format!("serialize health: {error}")))?;
     session
         .registry()
         .record_health(&params.job_id, &json, now)
         .map_err(registry_to_rpc)?;
+    // Answer with the merged record: the probe verdicts (`drain3_livelock`, `silent_windows`)
+    // belong to the contract health record, and a caller must not need the state dir to read
+    // them (contract §3).
     Ok(QueryHealthResult {
         job_id: params.job_id,
-        health,
+        health: merged,
     })
 }
 
@@ -382,12 +410,16 @@ fn monitor_loop(session: Weak<Session>, runtime: Arc<JobRuntime>, signals: Recei
         let now = unix_ms_now();
         match signal {
             LogSignal::Bytes(total) => {
+                // Contract §2.3: every chunk is a wake for `monitor_job`. Signal before the
+                // throttled registry flush so a waiter never waits for the 200 ms sample.
+                session.wake().signal();
                 if last_flush.elapsed() >= Duration::from_millis(200) {
                     let _ = session.registry().record_output(&job_id, total, false, now);
                     last_flush = Instant::now();
                 }
             }
             LogSignal::Quota { cap, written } => {
+                session.wake().signal();
                 let observed = std::fs::metadata(&runtime.log_path)
                     .map(|metadata| metadata.len())
                     .unwrap_or(0)
@@ -414,6 +446,7 @@ fn monitor_loop(session: Weak<Session>, runtime: Arc<JobRuntime>, signals: Recei
                 return;
             }
             LogSignal::Ended { exit_code } => {
+                session.wake().signal();
                 if let Ok(metadata) = std::fs::metadata(&runtime.log_path) {
                     let _ = session
                         .registry()
@@ -490,14 +523,39 @@ pub fn mode_name(mode: JobMode) -> &'static str {
     }
 }
 
+
+#[cfg(test)]
+/// Process-wide guard for tests that own a real process tree.
+///
+/// `GenerateConsoleCtrlEvent` is delivered through the *console*, not only to the target process
+/// group, so two tests that signal a real tree at the same time can interrupt each other's threads
+/// (or the other test's child). Serialising those tests keeps the default parallel harness green
+/// without weakening any assertion.
+static REAL_TREE_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+fn real_tree_guard() -> std::sync::MutexGuard<'static, ()> {
+    match REAL_TREE_GUARD.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::backend_win::WindowsBackend;
     use crate::registry::tests_support::temp_dir;
-    use crate::session::SessionConfig;
+    use crate::session::{SessionConfig, TimingConfig};
     use sidecar_proto::JobState;
     use std::time::{Duration, Instant};
+
+    /// Probe cadence pinned far above the test duration: these tests exercise the lease watchdog
+    /// and the stop ladder, so the probe loop must not renew leases behind their back.
+    const SLOW_PROBE: TimingConfig = TimingConfig {
+        probe_interval_ms: 600_000,
+        lease_ms: 15_000,
+    };
 
     fn real_session(tag: &str) -> (PathBuf, Arc<Session>) {
         let dir = temp_dir(tag);
@@ -509,7 +567,7 @@ mod tests {
             user_hash: "deadbeef".to_string(),
             stop_budget_ms: 8_000,
         };
-        let session = Session::new(cfg, Arc::new(WindowsBackend)).expect("session");
+        let session = Session::start(cfg, Arc::new(WindowsBackend), SLOW_PROBE).expect("session");
         (dir, session)
     }
 
@@ -548,8 +606,61 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn monitor_job_wakes_on_a_line_a_real_child_prints_later() {
+        let _tree = real_tree_guard();
+        let (dir, session) = real_session("monitor-real");
+        let log = dir.join("monitor.log");
+        let started = start_job(
+            &session,
+            params(
+                &dir,
+                &log,
+                "cmd /c ping -n 2 127.0.0.1 >nul & echo READY-777",
+            ),
+        )
+        .expect("start_job");
+
+        let call = Instant::now();
+        let result = crate::watchdog::handle_monitor_job(
+            &session,
+            sidecar_proto::MonitorJobParams {
+                job_id: started.job_id.clone(),
+                from_offset: None,
+                regex_pattern: Some("READY-777".to_string()),
+                wake_states: None,
+                timeout_ms: 15_000,
+            },
+        )
+        .expect("monitor_job");
+        let elapsed = call.elapsed();
+        println!("real child printed the monitored line after {elapsed:?}");
+        assert!(result.matched, "{result:?}");
+        assert_eq!(result.matched_line.as_deref(), Some("READY-777"));
+        assert!(
+            elapsed >= Duration::from_millis(400),
+            "the line cannot exist before the child printed it: {elapsed:?}"
+        );
+
+        let _ = run_stop(
+            &session,
+            StopRequest {
+                job_id: started.job_id,
+                forced: true,
+                expected_fencing_token: None,
+                reason: Some("test_cleanup".to_string()),
+                failure_class: Some("stop:test_cleanup".to_string()),
+                pre_event: None,
+            },
+        );
+        session.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn start_job_records_the_pre_spawn_row_and_moves_to_working() {
+        let _tree = real_tree_guard();
         let (dir, session) = real_session("lc-start");
         let log = dir.join("job.log");
         let result = start_job(
@@ -650,6 +761,7 @@ mod tests {
 
     #[test]
     fn stop_job_signals_the_group_and_proves_active_processes_zero() {
+        let _tree = real_tree_guard();
         let (dir, session) = real_session("lc-stop");
         let log = dir.join("ping.log");
         let started = start_job(
@@ -695,6 +807,7 @@ mod tests {
 
     #[test]
     fn quota_flood_settles_the_job_with_failure_class_quota() {
+        let _tree = real_tree_guard();
         let (dir, session) = real_session("lc-quota");
         let log = dir.join("flood.log");
         let mut request = params(
@@ -730,6 +843,7 @@ mod tests {
     /// lands afterwards pulls the row back to `working` under the unchanged CAS semantics.
     #[test]
     fn lease_expiry_marks_suspected_stall_and_a_renewal_restores_working() {
+        let _tree = real_tree_guard();
         let (dir, session) = real_session("lc-lease");
         let log = dir.join("lease.log");
         let mut request = params(&dir, &log, "cmd /c ping -n 20 127.0.0.1 >nul");
@@ -803,7 +917,7 @@ mod reconcile_tests {
     use super::*;
     use crate::backend_win::WindowsBackend;
     use crate::registry::tests_support::temp_dir;
-    use crate::session::SessionConfig;
+    use crate::session::{SessionConfig, TimingConfig};
     use sidecar_proto::JobMode;
 
     fn real_session(tag: &str) -> (PathBuf, Arc<Session>) {
@@ -816,7 +930,11 @@ mod reconcile_tests {
             user_hash: "deadbeef".to_string(),
             stop_budget_ms: 8_000,
         };
-        let session = Session::new(cfg, Arc::new(WindowsBackend)).expect("session");
+        let timing = TimingConfig {
+            probe_interval_ms: 600_000,
+            lease_ms: 15_000,
+        };
+        let session = Session::start(cfg, Arc::new(WindowsBackend), timing).expect("session");
         (dir, session)
     }
 
@@ -851,6 +969,7 @@ mod reconcile_tests {
     }
     #[test]
     fn reconcile_settles_a_gone_pid_and_keeps_a_live_identity() {
+        let _tree = real_tree_guard();
         let (dir, session) = real_session("reconcile");
         let log = dir.join("live.log");
         let started = start_job(

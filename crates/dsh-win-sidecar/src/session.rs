@@ -1,14 +1,15 @@
-//! Long-lived server state: configuration, the job runtime map and the notification hub.
+//! Long-lived server state: configuration, timing, the job runtime map, the notification hub and
+//! the probe loop.
 //!
 //! One `Session` per `--serve` process. It is shared (`Arc`) by the accept loop, every connection
-//! thread and the per-job log monitors, so all mutable state sits behind `Mutex`/atomics and every
-//! registry mutation still funnels through the one writer thread.
+//! thread, the per-job log monitors and the probe thread, so all mutable state sits behind
+//! `Mutex`/atomics and every registry mutation still funnels through the one writer thread.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -18,12 +19,22 @@ use win_ffi::process::ProcessIdentity;
 use win_ffi::sys::OwnedHandle;
 
 use crate::backend::{Backend, LogGuard, LogSignal};
-use crate::hub::NotificationHub;
+use crate::hub::{NotificationHub, WakeHub};
+use crate::probe_loop::ProbeLoop;
 use crate::paths::paths_overlap;
 use crate::registry::{JobRow, Registry, RegistryError, Transition};
 
-/// Default lease when `start_job.lease_ms` is omitted: five minutes.
-pub const DEFAULT_LEASE_MS: u64 = 300_000;
+/// Default probe cadence when `--probe-interval-ms` is omitted (contract §4).
+pub const DEFAULT_PROBE_INTERVAL_MS: u64 = 3_000;
+
+/// Smallest accepted probe cadence (contract §4).
+pub const MIN_PROBE_INTERVAL_MS: u64 = 50;
+
+/// Default lease when neither `--lease-ms` nor `start_job.lease_ms` says otherwise (contract §4).
+pub const DEFAULT_LEASE_MS: u64 = 15_000;
+
+/// Smallest accepted lease (contract §4).
+pub const MIN_LEASE_MS: u64 = 100;
 
 /// Idle cadence of the lease watchdog, in milliseconds.
 ///
@@ -61,6 +72,37 @@ impl SessionConfig {
     /// Path of `sidecar.lock.json` inside the state directory.
     pub fn lock_path(&self) -> PathBuf {
         self.state_dir.join(crate::LOCK_FILE)
+    }
+}
+
+/// Lease and probe timing decided by the command line (contract §4).
+///
+/// Both values are clamped to their documented minimum, so a harness that passes a value below it
+/// still gets a working sidecar instead of a startup failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimingConfig {
+    /// Probe window in milliseconds.
+    pub probe_interval_ms: u64,
+    /// Lease handed to `start_job` when the request omits `lease_ms`, and extended by verdicts.
+    pub lease_ms: u64,
+}
+
+impl Default for TimingConfig {
+    fn default() -> Self {
+        Self {
+            probe_interval_ms: DEFAULT_PROBE_INTERVAL_MS,
+            lease_ms: DEFAULT_LEASE_MS,
+        }
+    }
+}
+
+impl TimingConfig {
+    /// Clamp both values to their contract minimums.
+    pub fn clamped(probe_interval_ms: u64, lease_ms: u64) -> Self {
+        Self {
+            probe_interval_ms: probe_interval_ms.max(MIN_PROBE_INTERVAL_MS),
+            lease_ms: lease_ms.max(MIN_LEASE_MS),
+        }
     }
 }
 
@@ -232,6 +274,7 @@ impl From<RegistryError> for SessionError {
 /// The shared server state.
 pub struct Session {
     cfg: SessionConfig,
+    timing: TimingConfig,
     registry: Arc<Registry>,
     backend: Arc<dyn Backend>,
     hub: Arc<NotificationHub>,
@@ -240,17 +283,28 @@ pub struct Session {
     shutting_down: AtomicBool,
     lease_watchdog_stop: Arc<AtomicBool>,
     lease_watchdog: Mutex<Option<JoinHandle<()>>>,
+    probe: OnceLock<Arc<ProbeLoop>>,
 }
 
 impl Session {
-    /// Open the registry, start the hub and return the shared session.
+    /// Open the registry and the hub with the contract-default timing.
     pub fn new(cfg: SessionConfig, backend: Arc<dyn Backend>) -> Result<Arc<Self>, SessionError> {
+        Self::start(cfg, backend, TimingConfig::default())
+    }
+
+    /// Open the registry, start the hub, the lease watchdog and the probe loop.
+    pub fn start(
+        cfg: SessionConfig,
+        backend: Arc<dyn Backend>,
+        timing: TimingConfig,
+    ) -> Result<Arc<Self>, SessionError> {
         std::fs::create_dir_all(&cfg.state_dir)
             .map_err(|error| SessionError::Io(format!("create state dir: {error}")))?;
         let registry = Registry::open(&cfg.registry_path())?;
         let hub = NotificationHub::start().map_err(SessionError::Runtime)?;
         let session = Arc::new(Self {
             cfg,
+            timing,
             registry: Arc::new(registry),
             backend,
             hub: Arc::new(hub),
@@ -259,14 +313,31 @@ impl Session {
             shutting_down: AtomicBool::new(false),
             lease_watchdog_stop: Arc::new(AtomicBool::new(false)),
             lease_watchdog: Mutex::new(None),
+            probe: OnceLock::new(),
         });
         session.start_lease_watchdog();
+        session.start_probe_loop();
         Ok(session)
     }
 
     /// Startup configuration.
     pub fn config(&self) -> &SessionConfig {
         &self.cfg
+    }
+
+    /// Lease and probe timing this session runs with (contract §4).
+    pub fn timing(&self) -> TimingConfig {
+        self.timing
+    }
+
+    /// The probe loop, once it started.
+    pub fn probe(&self) -> Option<Arc<ProbeLoop>> {
+        self.probe.get().cloned()
+    }
+
+    /// The in-process wake broadcast `monitor_job` blocks on.
+    pub fn wake(&self) -> Arc<WakeHub> {
+        self.registry.wake()
     }
 
     /// Registry handle.
@@ -339,9 +410,13 @@ impl Session {
         self.shutting_down.load(Ordering::SeqCst)
     }
 
-    /// Stop the lease watchdog, the hub thread and the registry writer, in that order.
+    /// Stop the probe loop, the lease watchdog, the hub thread and the registry writer, in that
+    /// order: both timers write to the registry, so they must be joined before it closes.
     pub fn shutdown(&self) {
         self.begin_shutdown();
+        if let Some(probe) = self.probe.get() {
+            probe.stop();
+        }
         self.stop_lease_watchdog();
         self.hub.shutdown();
         self.registry.shutdown();
@@ -366,6 +441,14 @@ impl Session {
             Err(error) => {
                 eprintln!("dsh-win-sidecar: lease watchdog did not start: {error}");
             }
+        }
+    }
+
+    /// Start the probe loop (contract §3).
+    fn start_probe_loop(self: &Arc<Self>) {
+        let probe = ProbeLoop::start(self);
+        if self.probe.set(probe).is_err() {
+            eprintln!("dsh-win-sidecar: probe loop was already started");
         }
     }
 

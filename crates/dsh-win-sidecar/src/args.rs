@@ -5,6 +5,8 @@
 
 use std::path::PathBuf;
 
+use crate::session::TimingConfig;
+
 /// Process exit code per `docs/SIDECAR_CLI.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitCode {
@@ -41,6 +43,17 @@ pub struct ServeArgs {
     pub token_file: Option<PathBuf>,
     /// Optional log level for stderr diagnostics.
     pub log_level: Option<String>,
+    /// `--probe-interval-ms`, default 3000, minimum 50 (contract §4).
+    pub probe_interval_ms: u64,
+    /// `--lease-ms`, default 15000, minimum 100 (contract §4).
+    pub lease_ms: u64,
+}
+
+impl ServeArgs {
+    /// Timing for the session, with both values clamped to their contract minimums.
+    pub fn timing(&self) -> TimingConfig {
+        TimingConfig::clamped(self.probe_interval_ms, self.lease_ms)
+    }
 }
 
 /// `--broker-worker` arguments (internal helper child, not a public surface).
@@ -87,8 +100,9 @@ impl std::error::Error for CliError {}
 /// Usage text (`--help` and bad arguments).
 pub fn usage() -> &'static str {
     "usage:\n  dsh-win-sidecar --serve --state-dir <dir> [--pipe <name>] \
-     [--token-file <path>] [--log-level <lvl>]\n  dsh-win-sidecar --broker-worker \
-     [--control <pipe-or-handle-arg>]\n  dsh-win-sidecar --version"
+     [--token-file <path>] [--log-level <lvl>] [--probe-interval-ms <ms>] [--lease-ms <ms>]\n  \
+     dsh-win-sidecar --broker-worker [--control <pipe-or-handle-arg>]\n  \
+     dsh-win-sidecar --version"
 }
 
 /// Parse the argument vector (without the program name).
@@ -113,6 +127,8 @@ where
     let mut token_file: Option<PathBuf> = None;
     let mut log_level: Option<String> = None;
     let mut control: Option<String> = None;
+    let mut probe_interval_ms: Option<u64> = None;
+    let mut lease_ms: Option<u64> = None;
 
     let mut index = 0;
     while index < items.len() {
@@ -142,6 +158,14 @@ where
             "--control" => {
                 let value = take_value(&items, &mut index, inline_value, "--control")?;
                 control = Some(value);
+            }
+            "--probe-interval-ms" => {
+                let value = take_value(&items, &mut index, inline_value, "--probe-interval-ms")?;
+                probe_interval_ms = Some(parse_millis(&value, "--probe-interval-ms")?);
+            }
+            "--lease-ms" => {
+                let value = take_value(&items, &mut index, inline_value, "--lease-ms")?;
+                lease_ms = Some(parse_millis(&value, "--lease-ms")?);
             }
             other => {
                 return Err(CliError::new(format!(
@@ -179,12 +203,27 @@ where
             usage()
         )));
     };
+    let timing = crate::session::TimingConfig::default();
+    let timing = TimingConfig::clamped(
+        probe_interval_ms.unwrap_or(timing.probe_interval_ms),
+        lease_ms.unwrap_or(timing.lease_ms),
+    );
     Ok(CliCommand::Serve(ServeArgs {
         state_dir,
         pipe,
         token_file,
         log_level,
+        probe_interval_ms: timing.probe_interval_ms,
+        lease_ms: timing.lease_ms,
     }))
+}
+
+/// Parse one millisecond flag; a non-numeric value is a bad argument, and a value below the
+/// contract minimum is raised to it (contract §4) rather than failing startup.
+fn parse_millis(value: &str, flag: &str) -> Result<u64, CliError> {
+    value
+        .parse::<u64>()
+        .map_err(|_| CliError::new(format!("{flag} needs a non-negative integer, got {value}")))
 }
 
 /// Split `--flag=value` into its two halves; `--flag` keeps a `None` value.
@@ -235,6 +274,9 @@ mod tests {
             "--token-file=C:/tmp/token.txt",
             "--log-level",
             "debug",
+            "--probe-interval-ms",
+            "150",
+            "--lease-ms=400",
         ])
         .unwrap();
         let CliCommand::Serve(serve) = parsed else {
@@ -244,9 +286,59 @@ mod tests {
         assert_eq!(serve.pipe.as_deref(), Some("dsh-test-pipe"));
         assert_eq!(serve.token_file, Some(PathBuf::from("C:/tmp/token.txt")));
         assert_eq!(serve.log_level.as_deref(), Some("debug"));
+        assert_eq!(serve.probe_interval_ms, 150);
+        assert_eq!(serve.lease_ms, 400);
+        assert_eq!(
+            serve.timing(),
+            crate::session::TimingConfig {
+                probe_interval_ms: 150,
+                lease_ms: 400,
+            }
+        );
 
         assert!(parse(["--serve"]).is_err());
         assert!(parse(["--serve", "--state-dir"]).is_err());
+    }
+
+    #[test]
+    fn probe_and_lease_flags_default_to_the_contract_values() {
+        let parsed = parse(["--serve", "--state-dir", "C:/tmp/state"]).unwrap();
+        let CliCommand::Serve(serve) = parsed else {
+            panic!("expected serve mode");
+        };
+        assert_eq!(serve.probe_interval_ms, 3000);
+        assert_eq!(serve.lease_ms, 15000);
+    }
+
+    #[test]
+    fn values_below_the_contract_minimum_are_raised_not_rejected() {
+        let parsed = parse([
+            "--serve",
+            "--state-dir",
+            "C:/tmp/state",
+            "--probe-interval-ms",
+            "1",
+            "--lease-ms",
+            "2",
+        ])
+        .unwrap();
+        let CliCommand::Serve(serve) = parsed else {
+            panic!("expected serve mode");
+        };
+        assert_eq!(serve.probe_interval_ms, crate::session::MIN_PROBE_INTERVAL_MS);
+        assert_eq!(serve.lease_ms, crate::session::MIN_LEASE_MS);
+    }
+
+    #[test]
+    fn a_non_numeric_millisecond_flag_is_a_bad_argument() {
+        assert!(parse([
+            "--serve",
+            "--state-dir",
+            "C:/tmp/state",
+            "--lease-ms",
+            "soon",
+        ])
+        .is_err());
     }
 
     #[test]
