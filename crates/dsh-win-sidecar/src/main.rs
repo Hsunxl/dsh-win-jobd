@@ -66,9 +66,13 @@ fn serve_sidecar(serve: ServeArgs) -> ExitCode {
             return startup_failure(ExitCode::BadArguments, "bad_token_file", &error.to_string());
         }
     };
-    if debug_logging(serve.log_level.as_deref()) {
-        eprintln!("dsh-win-sidecar: state_dir={} pipe={pipe_name}", serve.state_dir.display());
-    }
+    // Boot fingerprint: the `winsqlite3` import is static, so the loader has already chosen a DLL
+    // by the time `main` runs and this is the only place that can report which one answered.
+    eprintln!(
+        "dsh-win-sidecar: sqlite={} state_dir={} pipe={pipe_name}",
+        win_ffi::sqlite::Db::libversion(),
+        serve.state_dir.display()
+    );
 
     let config = SessionConfig {
         state_dir: serve.state_dir.clone(),
