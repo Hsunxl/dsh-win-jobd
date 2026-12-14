@@ -27,8 +27,11 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { SidecarClient } from './client.mjs'
 import { SidecarRpcError, toJobFailure } from './errors.mjs'
+import { launchSidecar } from './launch.mjs'
 import { OutputRing } from './ring.mjs'
 import { jobSeam } from './seam.mjs'
+import { PipeTransport } from './transport.mjs'
+import { assertWatchdogVerdict, isWatchdogEventKind, parseEventPayload } from './watchdog.mjs'
 
 const { JobRegistry, JobError } = jobSeam
 
@@ -117,6 +120,12 @@ export const DEFAULT_CONFIG = Object.freeze({
   reconnect: undefined,
   /** Per-call RPC timeout passed to the transport. */
   requestTimeoutMs: undefined,
+  /** Launch configuration for {@link SidecarJobRegistry.ensureSidecar}; `null` keeps the transport injected. */
+  sidecar: null,
+  /** Launcher used by `ensureSidecar`; tests inject a stand-in. */
+  launchSidecar: null,
+  /** Transport factory used for a launched sidecar; tests inject a stand-in. */
+  transportForSidecar: null,
 })
 
 /** One locally minted registry record. */
@@ -183,6 +192,8 @@ class JobRecord {
     this.waiters = new Set()
     /** @type {string|undefined} sidecar `log_path` recorded for diagnostics. */
     this.logPath = init.logPath
+    /** @type {string|undefined} failure class reported by a watchdog verdict. */
+    this.failureClass = undefined
   }
 }
 
@@ -215,6 +226,20 @@ export class SidecarJobRegistry extends JobRegistry {
   _eventSeq = 0
   /** @type {number} consecutive drain failures, used to space out retries. */
   _drainFailures = 0
+  /** @type {any} handle from `ensureSidecar`, when this registry launched the sidecar. */
+  _sidecar = null
+  /**
+   * Pluggable reviewer called on a watchdog escalation.
+   *
+   * It receives `{ jobId, health, tail }` and returns `undefined` (no opinion) or
+   * one of the four verdicts. The registry applies a returned verdict through
+   * `apply_watchdog_verdict` with the fencing token it holds at that moment, so
+   * a reviewer never talks to the sidecar itself and can never act on a job
+   * whose lease moved on: that refusal is the sidecar's compare-and-swap, not
+   * the hook's discipline.
+   * @type {null | ((context: { jobId: string, health: any, tail: string }) => Promise<string|undefined>)}
+   */
+  watchdogReviewer = null
   _config
   _log
 
@@ -544,6 +569,198 @@ export class SidecarJobRegistry extends JobRegistry {
     return await this._requireClient('reconcile').reconcile()
   }
 
+  /**
+   * Launch the sidecar and adopt a pipe client, when no transport was injected.
+   *
+   * This is the package's only native process action, and it exists so a host
+   * can treat the sidecar as an implementation detail. The launcher hides the
+   * console window and never detaches: a detached sidecar would outlive the
+   * host that owns its jobs and its registry lock, and the next host start would
+   * find a live pipe it cannot account for.
+   * @param {Record<string, unknown>} [options] - overrides merged over `config.sidecar`.
+   * @returns {Promise<any>} the launch handle, or `null` when a transport already exists.
+   */
+  async ensureSidecar(options = {}) {
+    if (this._client !== null) return this._sidecar
+    const launcher = this._config.launchSidecar ?? launchSidecar
+    const configuration = { ...(this._config.sidecar ?? null), ...options }
+    if (typeof configuration.exe !== 'string' || configuration.exe.length === 0) {
+      throw new JobError('sidecar jobs: ensureSidecar needs a sidecar exe (config.sidecar.exe or an injected launcher)', 'JOB_CONTROLLER_UNAVAILABLE')
+    }
+    const handle = await launcher(configuration)
+    const transportFactory = this._config.transportForSidecar ?? (launched => new PipeTransport({
+      pipePath: launched.pipe,
+      token: launched.token,
+      clientName: this._config.clientName,
+      ...(this._config.reconnect === undefined ? {} : { reconnect: this._config.reconnect }),
+      ...(this._config.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: this._config.requestTimeoutMs }),
+    }))
+    this._sidecar = handle
+    this._client = new SidecarClient(transportFactory(handle), {
+      healthPollMs: this._config.pollMs,
+      ...(typeof this._config.sleep === 'function' ? { sleep: this._config.sleep } : {}),
+      ...(typeof this._config.now === 'function' ? { now: this._config.now } : {}),
+    })
+    return handle
+  }
+
+  /**
+   * `monitor_job`: wait for one log line, one state, or the bound.
+   *
+   * The wait happens inside the sidecar, which wakes it from the log sink and
+   * from every registry transition; the adapter adds one round trip and nothing
+   * else. A match advances nothing locally: `nextOffset` is the wire offset the
+   * mirror should resume from, so a caller can hand it to `readAt` without
+   * losing bytes.
+   * @param {string} jobId - registry-issued job id.
+   * @param {{ fromOffset?: number, regexPattern?: string, wakeStates?: string[], timeoutMs: number }} options - wake conditions and bound.
+   * @returns {Promise<{ matched: boolean, reason: string, matchedLine?: string, nextOffset: number,
+   *   state: string, fencingToken: number }>} the monitor verdict.
+   */
+  async monitor(jobId, options = {}) {
+    const record = this._expectSpawned(jobId, 'monitor_job')
+    const params = { job_id: record.sidecarId, timeout_ms: options.timeoutMs }
+    if (options.fromOffset !== undefined) params.from_offset = options.fromOffset
+    if (options.regexPattern !== undefined) params.regex_pattern = options.regexPattern
+    if (options.wakeStates !== undefined) params.wake_states = options.wakeStates
+    const result = await this._requireClient('monitor_job').monitorJob(params)
+    if (Number.isSafeInteger(result?.fencing_token)) record.fencingToken = result.fencing_token
+    this._applyWireState(record, result?.state)
+    const out = {
+      matched: result?.matched === true,
+      reason: result?.reason,
+      nextOffset: result?.next_offset,
+      state: result?.state,
+      fencingToken: result?.fencing_token,
+    }
+    if (typeof result?.matched_line === 'string') out.matchedLine = result.matched_line
+    return out
+  }
+
+  /**
+   * `write_stdin`: answer a prompt, or feed a job that reads standard input.
+   * @param {string} jobId - registry-issued job id.
+   * @param {string|Uint8Array} data - text or raw bytes; encoded as base64 on the wire.
+   * @param {{ expectedFencingToken?: number }} [options] - CAS token, when the caller holds one.
+   * @returns {Promise<{ bytesWritten: number, state: string, fencingToken: number }>} the write outcome.
+   */
+  async writeStdin(jobId, data, options = {}) {
+    const record = this._expectSpawned(jobId, 'write_stdin')
+    const bytes = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data ?? [])
+    if (bytes.length === 0) throw new Error('write_stdin: data must be a non-empty string or byte array')
+    const params = { job_id: record.sidecarId, data_b64: bytes.toString('base64') }
+    if (options.expectedFencingToken !== undefined) params.expected_fencing_token = options.expectedFencingToken
+    const result = await this._requireClient('write_stdin').writeStdin(params)
+    if (Number.isSafeInteger(result?.fencing_token)) record.fencingToken = result.fencing_token
+    this._applyWireState(record, result?.state)
+    return { bytesWritten: result?.bytes_written, state: result?.state, fencingToken: result?.fencing_token }
+  }
+
+  /**
+   * `apply_watchdog_verdict`: act on one verdict under fencing CAS.
+   *
+   * A verdict carries the token the caller believes it owns; the sidecar refuses
+   * the call with `ERR_STALE_FENCING_TOKEN` when that belief is wrong, and the
+   * refusal surfaces to the caller unchanged so it can re-read the state and
+   * decide again. Nothing is retried here: a retried verdict would be a second
+   * decision, not the same one.
+   * @param {string} jobId - registry-issued job id.
+   * @param {{ expectedFencingToken?: number, verdict: string, extendMs?: number,
+   *   promptExcerpt?: string, reason?: string }} options - verdict and its parameters.
+   * @returns {Promise<{ verdict: string, state: string, fencingToken: number, leaseExpiresAtMs?: number,
+   *   stopped: boolean, failureClass?: string }>} the applied outcome.
+   */
+  async applyWatchdogVerdict(jobId, options = {}) {
+    const record = this._expectSpawned(jobId, 'apply_watchdog_verdict')
+    assertWatchdogVerdict(options.verdict)
+    const params = {
+      job_id: record.sidecarId,
+      expected_fencing_token: options.expectedFencingToken ?? record.fencingToken,
+      verdict: options.verdict,
+      reason: options.reason ?? `adapter verdict ${options.verdict}`,
+    }
+    if (options.extendMs !== undefined) params.extend_ms = options.extendMs
+    if (options.promptExcerpt !== undefined) params.prompt_excerpt = options.promptExcerpt
+    return await this._applyVerdict(record, params)
+  }
+
+  /**
+   * Run the reviewer for one job on demand, and apply what it returns.
+   *
+   * The same path the escalation event uses, exposed so a host can review on its
+   * own cadence without waiting for the sidecar to escalate first.
+   * @param {string} jobId - registry-issued job id.
+   * @returns {Promise<{ verdict: string|undefined, applied: boolean }>} what the reviewer said.
+   */
+  async reviewWatchdog(jobId) {
+    const record = this._expect(jobId)
+    const verdict = await this._reviewerVerdict(record, {})
+    if (verdict === undefined) return { verdict: undefined, applied: false }
+    if (record.sidecarId === null) return { verdict, applied: false }
+    await this._applyVerdict(record, {
+      job_id: record.sidecarId,
+      expected_fencing_token: record.fencingToken,
+      verdict,
+      reason: 'watchdog reviewer',
+    })
+    return { verdict, applied: true }
+  }
+
+  /**
+   * Ask the reviewer about one record.
+   * @param {JobRecord} record - job under review.
+   * @param {Record<string, any>} payload - decoded watchdog event payload.
+   * @returns {Promise<string|undefined>} the verdict, or undefined for no opinion.
+   */
+  async _reviewerVerdict(record, payload) {
+    const reviewer = this.watchdogReviewer
+    if (typeof reviewer !== 'function') return undefined
+    const context = {
+      jobId: record.id,
+      // The escalation carries the sample that triggered it; that is the one the
+      // reviewer has to reason about, not a later probe of a job that may have moved.
+      health: payload?.health ?? record.health ?? null,
+      tail: typeof payload?.tail_excerpt === 'string' ? payload.tail_excerpt : this._tail(record),
+    }
+    const verdict = await reviewer(context)
+    if (verdict === undefined || verdict === null) return undefined
+    return assertWatchdogVerdict(verdict)
+  }
+
+  /**
+   * Send one verdict and adopt the sidecar's answer.
+   * @param {JobRecord} record - target job.
+   * @param {Record<string, any>} params - complete `apply_watchdog_verdict` request.
+   * @returns {Promise<Record<string, any>>} the applied outcome.
+   */
+  async _applyVerdict(record, params) {
+    const result = await this._requireClient('apply_watchdog_verdict').applyWatchdogVerdict(params)
+    if (Number.isSafeInteger(result?.fencing_token)) record.fencingToken = result.fencing_token
+    if (Number.isSafeInteger(result?.lease_expires_at_ms)) record.leaseExpiresAtMs = result.lease_expires_at_ms
+    if (typeof result?.failure_class === 'string') record.failureClass = result.failure_class
+    this._applyWireState(record, result?.state)
+    const out = {
+      verdict: result?.verdict,
+      state: result?.state,
+      fencingToken: result?.fencing_token,
+      stopped: result?.stopped === true,
+    }
+    if (Number.isSafeInteger(result?.lease_expires_at_ms)) out.leaseExpiresAtMs = result.lease_expires_at_ms
+    if (typeof result?.failure_class === 'string') out.failureClass = result.failure_class
+    return out
+  }
+
+  /**
+   * The last bytes of one job's log, for a reviewer that needs to see the reason.
+   * @param {JobRecord} record - job to excerpt.
+   * @param {number} [limitBytes] - excerpt budget in UTF-8 bytes.
+   * @returns {string} the tail text.
+   */
+  _tail(record, limitBytes = 2048) {
+    const from = Math.max(record.ring.earliest, record.ring.total - limitBytes)
+    return record.ring.readFrom(from).chunks.map(chunk => chunk.text).join('')
+  }
+
   /** Enqueue one mutation on the ordered outbox. */
   _enqueue(task) {
     const run = this._outbox.then(task).catch((failure) => {
@@ -617,6 +834,27 @@ export class SidecarJobRegistry extends JobRegistry {
     if (record === undefined) throw new JobError(`unknown job ${id}`, 'JOB_NOT_FOUND')
     if (record.owner !== undefined && record.owner !== caller) {
       throw new JobError(`job ${record.id} belongs to another session`, 'JOB_FOREIGN_SESSION')
+    }
+    return record
+  }
+
+  /**
+   * Resolve one record that already reached the sidecar.
+   *
+   * A job registers locally before `start_job` answers, so the wire id can still
+   * be missing; a wire call then has no target and reports the controller as
+   * unavailable rather than inventing an id.
+   * @param {string} id - registry-issued job id.
+   * @param {string} method - wire method the caller wants to use, for the message.
+   * @returns {JobRecord} the record.
+   */
+  _expectSpawned(id, method) {
+    const record = this._expect(id)
+    if (record.sidecarId === null) {
+      throw new JobError(
+        `sidecar jobs: ${method} needs a job the sidecar has accepted; ${record.id} is still registering`,
+        'JOB_CONTROLLER_UNAVAILABLE',
+      )
     }
     return record
   }
@@ -705,7 +943,7 @@ export class SidecarJobRegistry extends JobRegistry {
     }
     const detail = state === SIDECAR_JOB_STATE.UNCERTAIN
       ? 'the sidecar teardown budget expired; a detached disposer owns the remaining tree'
-      : record.killReason ?? (record.exitCode === undefined ? undefined : `exit code: ${record.exitCode}`)
+      : record.failureClass ?? record.killReason ?? (record.exitCode === undefined ? undefined : `exit code: ${record.exitCode}`)
     this._settle(record, status, detail, record.settleCause ?? 'producer')
   }
 
@@ -753,6 +991,14 @@ export class SidecarJobRegistry extends JobRegistry {
           this._drainFailures += 1
           this._log(`sidecar jobs: drain of ${record.id} failed (#${this._drainFailures}): ${this._describe(failure)}`)
         }
+      }
+      // Escalations and nudges are registry events, not responses, so the pump is
+      // also the relay: one replay per tick keeps a live job's push surface as
+      // fresh as its output mirror.
+      try {
+        await this._replayEvents()
+      } catch (failure) {
+        this._log(`sidecar jobs: event replay failed: ${this._describe(failure)}`)
       }
       // A transport outage must not freeze the mirror: back off, then keep draining.
       const interval = this._config.pollMs * (this._drainFailures === 0 ? 1 : 2 ** Math.min(this._drainFailures, 5))
@@ -829,13 +1075,97 @@ export class SidecarJobRegistry extends JobRegistry {
     if (this._client === null) return
     const client = this._requireClient('attach_events')
     const replay = await client.attachEvents(this._eventSeq)
-    for (const event of replay.events ?? []) {
-      if (Number.isSafeInteger(event.seq) && event.seq > this._eventSeq) this._eventSeq = event.seq
-      const record = [...this._store.values()].find(candidate => candidate.sidecarId === event.job_id)
-      if (record === undefined) continue
-      if (event.kind === 'settled') {
-        this._settle(record, record.status === 'stopping' ? 'killed' : 'completed', record.detail, 'producer')
-      }
+    for (const event of replay.events ?? []) this._applyEvent(event)
+  }
+
+  /**
+   * Apply one replayed registry event to the mirror and to the seam's subscribers.
+   *
+   * The three watchdog-facing kinds are the only push surface protocol v1 has, so
+   * they are relayed verbatim plus a job projection; `settled` keeps mapping onto
+   * the settle path it always used. An event whose job left the mirror is dropped
+   * rather than re-registered: the mirror is the seam's truth, not the wire's.
+   * @param {{ seq?: number, job_id?: string, kind?: string, payload_json?: string }} event - one replayed event.
+   * @returns {void}
+   */
+  _applyEvent(event) {
+    // The wire promises "after since_seq", but a replay that repeats is only
+    // cheap if it is also skipped here: relaying one escalation twice would call
+    // the reviewer twice for one stall.
+    if (Number.isSafeInteger(event?.seq)) {
+      if (event.seq <= this._eventSeq) return
+      this._eventSeq = event.seq
+    }
+    const record = [...this._store.values()].find(candidate => candidate.sidecarId === event?.job_id)
+    if (record === undefined) return
+    const payload = parseEventPayload(event.payload_json)
+    if (Number.isSafeInteger(payload.fencing_token)) record.fencingToken = payload.fencing_token
+    if (event.kind === 'settled') {
+      this._settle(record, record.status === 'stopping' ? 'killed' : 'completed', record.detail, 'producer')
+      return
+    }
+    if (!isWatchdogEventKind(event.kind) || isTerminalStatus(record.status)) return
+    if (event.kind === 'input_required') {
+      this._applyWireState(record, SIDECAR_JOB_STATE.INPUT_REQUIRED)
+      this._emit({
+        type: 'input_required',
+        job: this._view(record),
+        fencingToken: record.fencingToken,
+        promptExcerpt: payload.prompt_excerpt,
+        reason: payload.reason,
+      }, record.owner)
+      return
+    }
+    if (event.kind === 'foreground_nudge') {
+      this._emit({
+        type: 'foreground_nudge',
+        job: this._view(record),
+        fencingToken: record.fencingToken,
+        reason: payload.reason,
+      }, record.owner)
+      return
+    }
+    this._emit({
+      type: 'watchdog_escalation',
+      job: this._view(record),
+      fencingToken: record.fencingToken,
+      reason: payload.reason,
+      health: payload.health ?? record.health,
+      tailExcerpt: typeof payload.tail_excerpt === 'string' ? payload.tail_excerpt : this._tail(record),
+    }, record.owner)
+    this._enqueue(async () => this._reviewEscalation(record, payload))
+  }
+
+  /**
+   * Hand one escalation to the reviewer and apply the verdict it returns.
+   *
+   * The hook runs inside the ordered outbox, so a verdict cannot interleave with
+   * a stop the caller issued at the same moment: whichever reaches the sidecar
+   * first wins the fencing CAS and the other is refused. A throwing reviewer is
+   * contained here; a watchdog that dies of its own exception would leave the
+   * job running with nobody watching it.
+   * @param {JobRecord} record - escalated job.
+   * @param {Record<string, any>} payload - decoded escalation payload.
+   * @returns {Promise<void>} resolves after the verdict was applied or skipped.
+   */
+  async _reviewEscalation(record, payload) {
+    let verdict
+    try {
+      verdict = await this._reviewerVerdict(record, payload)
+    } catch (failure) {
+      this._log(`sidecar jobs: watchdog reviewer for ${record.id} failed: ${this._describe(failure)}`)
+      return
+    }
+    if (verdict === undefined || record.sidecarId === null || isTerminalStatus(record.status)) return
+    try {
+      await this._applyVerdict(record, {
+        job_id: record.sidecarId,
+        expected_fencing_token: record.fencingToken,
+        verdict,
+        reason: 'watchdog reviewer',
+      })
+    } catch (failure) {
+      this._log(`sidecar jobs: verdict ${verdict} for ${record.id} was refused: ${this._describe(failure)}`)
     }
   }
 
@@ -878,6 +1208,14 @@ export class SidecarJobRegistry extends JobRegistry {
       })
     }
     await this._outbox
+    if (this._sidecar !== null && typeof this._sidecar.stop === 'function') {
+      try {
+        await this._sidecar.stop()
+      } catch (failure) {
+        this._log(`sidecar jobs: sidecar shutdown failed: ${this._describe(failure)}`)
+      }
+      this._sidecar = null
+    }
     this._store.clear()
     this._subscribers = []
     this._controllers.clear()

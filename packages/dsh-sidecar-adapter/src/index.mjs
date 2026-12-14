@@ -9,7 +9,7 @@
  * @module dsh-sidecar-adapter
  */
 
-export { SidecarClient, READ_OUTPUT_MAX_BYTES, isTerminalState } from './client.mjs'
+export { SidecarClient, READ_OUTPUT_MAX_BYTES, WRITE_STDIN_MAX_BYTES, isTerminalState } from './client.mjs'
 export {
   PIPE_FAILED,
   SIDECAR_ERRORS,
@@ -47,6 +47,15 @@ export {
 } from './pipe.mjs'
 export { OutputRing } from './ring.mjs'
 export {
+  DEFAULT_STARTUP_TIMEOUT_MS,
+  DEFAULT_STOP_TIMEOUT_MS,
+  SIDECAR_SPAWN_OPTIONS,
+  launchSidecar,
+  readStartupBanner,
+  spawnSidecar,
+  stopSidecar,
+} from './launch.mjs'
+export {
   DEFAULT_CONFIG,
   DEFAULT_DRAIN_BYTES,
   SIDECAR_JOB_MODE,
@@ -70,5 +79,14 @@ export {
 } from './rpc.mjs'
 export { SEAM_SPECIFIER, SEAM_URL_ENV, jobSeam, loadJobSeam } from './seam.mjs'
 export { DEFAULT_HELLO_TIMEOUT_MS, DEFAULT_RECONNECT, DEFAULT_REQUEST_TIMEOUT_MS, PipeTransport, TRANSPORT_STATE } from './transport.mjs'
+export {
+  WATCHDOG_VERDICT,
+  WATCHDOG_VERDICTS,
+  assertWatchdogVerdict,
+  isStaleFencingToken,
+  isWatchdogEventKind,
+  isWatchdogVerdict,
+  parseEventPayload,
+} from './watchdog.mjs'
 
 export { SidecarJobRegistry as default } from './registry.mjs'

@@ -1,6 +1,6 @@
 /**
  * Test fixtures: where the installed DeepSeek Harness packages live, and a
- * scripted sidecar that answers the eleven RPCs without a pipe.
+ * scripted sidecar that answers the v1 RPCs without a pipe.
  *
  * The install root is resolved from `DSH_INSTALL_ROOT` so a different machine
  * only needs one environment variable; the default is the documented package

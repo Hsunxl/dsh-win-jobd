@@ -7,10 +7,13 @@
 
 import { METHODS, PROTO_VERSION } from './rpc.mjs'
 import { SidecarRpcError, PIPE_FAILED } from './errors.mjs'
+import { assertWatchdogVerdict } from './watchdog.mjs'
 
 /** Maximum bytes one `read_output` may ask for; the sidecar clamps above this. */
 export const READ_OUTPUT_MAX_BYTES = 1024 * 1024
 
+/** Largest stdin payload one `write_stdin` may carry, before base64 expansion. */
+export const WRITE_STDIN_MAX_BYTES = 1024 * 1024
 /** Default poll cadence for {@link SidecarClient.waitForTerminal}. */
 export const DEFAULT_HEALTH_POLL_MS = 150
 
@@ -214,6 +217,80 @@ export class SidecarClient {
    */
   async diagnoseLock(path) {
     return await this.#transport.call(METHODS.DIAGNOSE_LOCK, { path: requireString({ path }, 'path') })
+  }
+
+  /**
+   * `write_stdin`: push bytes into a job's stdin pipe.
+   *
+   * A job that was waiting in `input_required` returns to `working` and the
+   * sidecar bumps its fencing token once the write succeeds, because a human
+   * answering a prompt is exactly the event that invalidates a pending
+   * verdict.
+   * @param {{ job_id: string, data_b64: string, expected_fencing_token?: number }} params - request body.
+   * @returns {Promise<any>} the byte count, the post-write state, and the token.
+   */
+  async writeStdin(params) {
+    requireString(params, 'job_id')
+    const data = params.data_b64
+    if (typeof data !== 'string' || data.length === 0) {
+      throw new TypeError('write_stdin: data_b64 must be a non-empty base64 string')
+    }
+    if (params.expected_fencing_token !== undefined) requireInteger(params, 'expected_fencing_token')
+    return await this.#transport.call(METHODS.WRITE_STDIN, params)
+  }
+
+  /**
+   * `apply_watchdog_verdict`: ask the sidecar to act on one verdict under fencing CAS.
+   * @param {{ job_id: string, expected_fencing_token: number, verdict: string, extend_ms?: number,
+   *   prompt_excerpt?: string, reason: string }} params - request body.
+   * @returns {Promise<any>} the new state, token, and any settle outcome.
+   */
+  async applyWatchdogVerdict(params) {
+    requireString(params, 'job_id')
+    requireInteger(params, 'expected_fencing_token')
+    assertWatchdogVerdict(params.verdict)
+    if (typeof params.reason !== 'string' || params.reason.length === 0) {
+      throw new TypeError('apply_watchdog_verdict: reason must be a non-empty string')
+    }
+    if (params.extend_ms !== undefined) requireInteger(params, 'extend_ms')
+    if (params.prompt_excerpt !== undefined && typeof params.prompt_excerpt !== 'string') {
+      throw new TypeError('apply_watchdog_verdict: prompt_excerpt must be a string')
+    }
+    return await this.#transport.call(METHODS.APPLY_WATCHDOG_VERDICT, params)
+  }
+
+  /**
+   * `monitor_job`: wait inside the sidecar for one log line, one state, or the bound.
+   *
+   * The sidecar wakes its monitor on the log sink and on every registry
+   * transition, so the call settles at the event plus one round trip instead of
+   * at the next poll tick. The transport budget is widened past the requested
+   * wait: a monitor that times out on the server must answer the client, not
+   * race the client's own timeout.
+   * @param {{ job_id: string, from_offset?: number, regex_pattern?: string, wake_states?: string[],
+   *   timeout_ms: number }} params - request body.
+   * @returns {Promise<any>} `matched`, `reason`, the matched line, the next offset, state, and token.
+   */
+  async monitorJob(params) {
+    requireString(params, 'job_id')
+    const timeoutMs = requireInteger(params, 'timeout_ms')
+    if (timeoutMs <= 0) throw new TypeError('monitor_job: timeout_ms must be positive')
+    if (params.from_offset !== undefined) requireInteger(params, 'from_offset')
+    const pattern = params.regex_pattern
+    const states = params.wake_states
+    const hasPattern = typeof pattern === 'string' && pattern.length > 0
+    const hasStates = Array.isArray(states) && states.length > 0
+    if (!hasPattern && !hasStates) {
+      throw new TypeError('monitor_job: pass a regex_pattern or a non-empty wake_states')
+    }
+    if (hasPattern) {
+      try {
+        new RegExp(pattern)
+      } catch (failure) {
+        throw new TypeError(`monitor_job: regex_pattern is not a valid regular expression: ${failure.message}`)
+      }
+    }
+    return await this.#transport.call(METHODS.MONITOR_JOB, params, { timeoutMs: timeoutMs + 5_000 })
   }
 
   /**

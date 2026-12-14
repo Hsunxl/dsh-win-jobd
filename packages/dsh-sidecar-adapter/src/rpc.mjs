@@ -27,9 +27,12 @@ export const METHODS = Object.freeze({
   RECONCILE: 'reconcile',
   ATTACH_EVENTS: 'attach_events',
   DIAGNOSE_LOCK: 'diagnose_lock',
+  WRITE_STDIN: 'write_stdin',
+  APPLY_WATCHDOG_VERDICT: 'apply_watchdog_verdict',
+  MONITOR_JOB: 'monitor_job',
 })
 
-/** The eleven v1 methods as a list, handy for coverage assertions in tests. */
+/** Every v1 method as a list, handy for coverage assertions in tests. */
 export const METHOD_NAMES = Object.freeze(Object.values(METHODS))
 
 /** Token length of the `hello` secret in bytes (32 bytes rendered as 64 lowercase hex digits). */

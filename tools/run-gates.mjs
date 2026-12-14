@@ -9,14 +9,23 @@
  * Exit codes: 0 when no gate FAILed, 1 when at least one gate FAILed, 2 on bad arguments.
  * stdout carries the JSON summary only; progress goes to stderr.
  *
- * G4 needs real Windows process semantics, so it is auto-skipped when --exe points at the
- * in-memory mock (tools/mock-sidecar.mjs); --force-real overrides that.
+ * G1, G4, G5, G6, G7 and G8 need real Windows process, broker, console, or watchdog semantics,
+ * so they are auto-skipped when --exe points at the in-memory mock (tools/mock-sidecar.mjs);
+ * --force-real overrides that. G2 and G3 still run against the mock because their scenarios are
+ * wire-and-orchestration only, and every mock result carries the note that says so.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { runGate, GATES, GATE_BUDGET_MS, parseArgs, describeError } from './gate-client.mjs';
 
-const REAL_ONLY = new Set(['G4_TREE_IMMEDIATE_RMDIR']);
+const REAL_ONLY = new Set([
+  'G1_50_CONCURRENT_EOF_BROKER',
+  'G4_TREE_IMMEDIATE_RMDIR',
+  'G5_CONPTY_LIVE_RPC',
+  'G6_QUIET_CPU_AUTO_RENEW',
+  'G7_STALL_WATCHDOG_FENCING_CAS',
+  'G8_LIVELOCK_AND_PUSH_MONITOR',
+]);
 const MOCK_NOTE = 'in-memory mock: this run proves the wire protocol + orchestration path only, not kernel process semantics';
 
 function splitList(value) {

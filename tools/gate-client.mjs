@@ -16,6 +16,7 @@
  *   client.close()
  *   rpc({ pipe, token }, method, params)    -> one-shot connect/call/close helper
  *   launchSidecar({ exe, stateDir, ... })     -> sidecar process handle
+ *   handleCount(pid) / childProcesses(pid)    -> real handle and process facts for the broker gate
  *   runGate(name, { exe, keep })              -> { gate, status, duration_ms, detail, samples }
  *
  * CLI:
@@ -37,16 +38,37 @@ export const TERMINAL_STATES = new Set(['completed', 'failed', 'cancelled']);
 /** A job is still alive: working, or flipped to suspected_stall by a watchdog window. */
 export const ALIVE_STATES = new Set(['working', 'suspected_stall', 'input_required']);
 export const GATES = [
-  'G1_50_CONCURRENT_EOF',
+  'G1_50_CONCURRENT_EOF_BROKER',
   'G2_CRASH_RECONCILE_STOP',
   'G3_OUTPUT_QUOTA_BOMB',
   'G4_TREE_IMMEDIATE_RMDIR',
+  'G5_CONPTY_LIVE_RPC',
+  'G6_QUIET_CPU_AUTO_RENEW',
+  'G7_STALL_WATCHDOG_FENCING_CAS',
+  'G8_LIVELOCK_AND_PUSH_MONITOR',
 ];
+/**
+ * Per-gate start-up flags, exactly as docs/WAVE2_CONTRACT.md section 4 spells them.
+ *
+ * A gate that needs a short lease must not shorten it by calling `renew_lease`
+ * itself: the claim under test is that the *sidecar's* renewal loop keeps a quiet
+ * job alive, so the lease has to be the server's configuration.
+ */
+export const GATE_LAUNCH_ARGS = {
+  G6_QUIET_CPU_AUTO_RENEW: ['--lease-ms', '400', '--probe-interval-ms', '150'],
+  G7_STALL_WATCHDOG_FENCING_CAS: ['--lease-ms', '400', '--probe-interval-ms', '150'],
+  G8_LIVELOCK_AND_PUSH_MONITOR: ['--probe-interval-ms', '150'],
+};
+
 export const GATE_BUDGET_MS = {
-  G1_50_CONCURRENT_EOF: 120000,
+  G1_50_CONCURRENT_EOF_BROKER: 120000,
   G2_CRASH_RECONCILE_STOP: 120000,
   G3_OUTPUT_QUOTA_BOMB: 90000,
   G4_TREE_IMMEDIATE_RMDIR: 120000,
+  G5_CONPTY_LIVE_RPC: 90000,
+  G6_QUIET_CPU_AUTO_RENEW: 90000,
+  G7_STALL_WATCHDOG_FENCING_CAS: 120000,
+  G8_LIVELOCK_AND_PUSH_MONITOR: 150000,
 };
 
 // ---------------------------------------------------------------- errors ---
@@ -266,6 +288,36 @@ export class GateClient {
     return this.rpc('renew_lease', { job_id: jobId, expected_fencing_token: expectedFencingToken, lease_ms: leaseMs }, opts);
   }
 
+  writeStdin(jobId, data, opts = {}) {
+    const params = { job_id: jobId, data_b64: Buffer.from(data, 'utf8').toString('base64') };
+    if (opts.expectedFencingToken !== undefined) params.expected_fencing_token = opts.expectedFencingToken;
+    return this.rpc('write_stdin', params, opts);
+  }
+
+  applyWatchdogVerdict(jobId, opts = {}) {
+    const params = {
+      job_id: jobId,
+      expected_fencing_token: opts.expectedFencingToken,
+      verdict: opts.verdict,
+      reason: opts.reason === undefined ? 'gate verdict' : opts.reason,
+    };
+    if (opts.extendMs !== undefined) params.extend_ms = opts.extendMs;
+    if (opts.promptExcerpt !== undefined) params.prompt_excerpt = opts.promptExcerpt;
+    return this.rpc('apply_watchdog_verdict', params, opts);
+  }
+
+  monitorJob(jobId, opts = {}) {
+    const params = { job_id: jobId, timeout_ms: opts.timeoutMs };
+    if (opts.fromOffset !== undefined) params.from_offset = opts.fromOffset;
+    if (opts.regexPattern !== undefined) params.regex_pattern = opts.regexPattern;
+    if (opts.wakeStates !== undefined) params.wake_states = opts.wakeStates;
+    // Keep the caller's own budget above the server-side wait, so a monitor that
+    // times out on the sidecar still answers instead of racing the client timer.
+    const callOpts = Object.assign({}, opts);
+    callOpts.timeoutMs = (opts.timeoutMs === undefined ? DEFAULT_CALL_TIMEOUT_MS : opts.timeoutMs) + 5000;
+    return this.rpc('monitor_job', params, callOpts);
+  }
+
   listJobs(sessionId, opts = {}) {
     return this.rpc('list_jobs', sessionId ? { session_id: sessionId } : {}, opts);
   }
@@ -370,6 +422,67 @@ export function killTree(pid) {
 
 export function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
+/**
+ * Read one process's handle count from the operating system.
+ *
+ * Handle counts are the cheapest honest evidence that a teardown actually
+ * released kernel objects: a reader that never closed its pipe, or a Job handle
+ * kept per job, shows up as growth that no amount of "state is terminal" claims
+ * can hide. The PowerShell shim is used because Node exposes no handle table.
+ * @param {number} pid - process id to sample.
+ * @returns {{ count: number|null, error: string|null }} the handle count or why it could not be read.
+ */
+export function handleCount(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return { count: null, error: 'invalid_pid' };
+  try {
+    const out = execFileSync('powershell', [
+      '-NoProfile', '-NonInteractive', '-Command',
+      '(Get-Process -Id ' + pid + ' -ErrorAction SilentlyContinue).HandleCount',
+    ], { encoding: 'utf8', timeout: 20000, windowsHide: true }).trim();
+    if (out.length === 0) return { count: null, error: 'process_gone' };
+    const count = Number.parseInt(out, 10);
+    return Number.isInteger(count) ? { count, error: null } : { count: null, error: 'unparsable: ' + out.slice(0, 80) };
+  } catch (err) {
+    return { count: null, error: describeError(err) };
+  }
+}
+
+/**
+ * List one process's direct children with their command lines.
+ *
+ * The Helper Broker is a child of the server with its own process id, so the
+ * only way to measure it is to find it: a gate that assumed a fixed pid would
+ * silently measure the server twice.
+ * @param {number} pid - parent process id.
+ * @returns {Array<{ ProcessId: number, CommandLine: string }>} direct children, or an empty list.
+ */
+export function childProcesses(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return [];
+  try {
+    const out = execFileSync('powershell', [
+      '-NoProfile', '-NonInteractive', '-Command',
+      'Get-CimInstance Win32_Process -Filter "ParentProcessId=' + pid + '" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress',
+    ], { encoding: 'utf8', timeout: 25000, windowsHide: true }).trim();
+    if (out.length === 0) return [];
+    const parsed = JSON.parse(out);
+    const rows = Array.isArray(parsed) ? parsed : [parsed];
+    return rows.map(row => ({ ProcessId: row.ProcessId, CommandLine: String(row.CommandLine || '') }));
+  } catch (err) {
+    return [];
+  }
+}
+
+/**
+ * Find the Helper Broker under one server process, by its internal mode flag.
+ * @param {number} pid - server process id.
+ * @returns {number|null} the broker pid, or null when the server did not spawn one.
+ */
+export function findBroker(pid) {
+  const child = childProcesses(pid).find(row => row.CommandLine.includes('--broker-worker'));
+  return child === undefined ? null : child.ProcessId;
+}
+
+
 export function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
@@ -386,6 +499,12 @@ export async function launchSidecar(opts = {}) {
   if (opts.pipe) argv.push('--pipe', String(opts.pipe));
   if (opts.tokenFile) argv.push('--token-file', String(opts.tokenFile));
   if (opts.logLevel) argv.push('--log-level', String(opts.logLevel));
+  // Gate 6 and 7 need the lease/probe knobs on the command line exactly as
+  // docs/WAVE2_CONTRACT.md section 4 spells them; a sidecar that does not know
+  // them fails at startup, which is the honest outcome for an unlanded flag.
+  if (Array.isArray(opts.extraArgs)) {
+    for (const argument of opts.extraArgs) argv.push(String(argument));
+  }
 
   let proc;
   try {
@@ -615,9 +734,34 @@ async function drainJob(ctx, jobId, deadlineMs) {
 
 // ---------------------------------------------------------------- gate 1 ---
 
-/** G1: 50 concurrent short `git status` jobs + 2 long-lived jobs; 50/50 exit 0, no read hang. */
+/**
+ * Sample the handle facts a broker gate needs: one process handle count per
+ * participant, plus the broker pid the server actually spawned.
+ * @param {number} serverPid - sidecar server pid.
+ * @returns {{ at_ms: number, server_pid: number, broker_pid: number|null, server: any, broker: any }} the facts.
+ */
+function sampleHandleFacts(serverPid) {
+  const brokerPid = findBroker(serverPid);
+  return {
+    at_ms: Date.now(),
+    server_pid: serverPid,
+    broker_pid: brokerPid,
+    server: handleCount(serverPid),
+    broker: brokerPid === null ? { count: null, error: 'no_broker_child' } : handleCount(brokerPid),
+  };
+}
+
+/**
+ * G1: 50 concurrent short `git status` jobs plus 2 background jobs through one
+ * `--serve` instance with its Helper Broker; 50/50 exit 0, no read hang, and the
+ * burst leaves no handle growth behind in either the server or the broker.
+ */
 async function gateG1(ctx) {
   const checks = [];
+  // Taken before the burst so the delta is attributable to the burst alone:
+  // one connection, two long jobs and fifty short ones all opened and closed
+  // through the same server and the same broker.
+  const preBurst = sampleHandleFacts(ctx.handle.pid);
   const startedAt = Date.now();
   const samples = [];
   const repo = path.join(ctx.tmpRoot, 'repo');
@@ -675,6 +819,17 @@ async function gateG1(ctx) {
     ? '52/52 accepted in ' + startMs + 'ms'
     : failedStarts.slice(0, 5).map((s) => s.error));
   samples.push({ step: 'start_burst', accepted: started.length - failedStarts.length, elapsed_ms: startMs });
+
+  // The broker is spawned on demand, so the baseline that includes it has to wait
+  // for it: a delta against a pid that did not exist yet proves nothing.
+  let brokerBaseline = null;
+  const brokerDeadline = Date.now() + 10000;
+  while (Date.now() < brokerDeadline && brokerBaseline === null) {
+    const sample = sampleHandleFacts(ctx.handle.pid);
+    if (sample.broker_pid !== null && sample.broker.count !== null) brokerBaseline = sample;
+    else await sleep(100);
+  }
+  const baseline = brokerBaseline ?? sampleHandleFacts(ctx.handle.pid);
   if (failedStarts.length === started.length) {
     return resultOf(checks, 'every start_job failed; nothing to observe', samples);
   }
@@ -724,10 +879,37 @@ async function gateG1(ctx) {
   }
   pushCheck(checks, 'long_jobs_stoppable', longs.length === 2 && stopSamples.every((s) => s.state === 'cancelled'), stopSamples);
 
+  // Teardown is asynchronous by design: give the server one settle window before
+  // the final handle sample, then compare against the pre-burst baseline.
+  await sleep(500);
+  const final = sampleHandleFacts(ctx.handle.pid);
+  const serverDelta = final.server.count !== null && preBurst.server.count !== null
+    ? final.server.count - preBurst.server.count
+    : null;
+  const brokerDelta = final.broker.count !== null && baseline.broker.count !== null
+    ? final.broker.count - baseline.broker.count
+    : null;
+  const brokerPid = baseline.broker_pid !== null ? baseline.broker_pid : final.broker_pid;
+  pushCheck(checks, 'helper_broker_live', brokerPid !== null && baseline.broker_pid !== null, {
+    baseline_broker_pid: baseline.broker_pid,
+    final_broker_pid: final.broker_pid,
+    children: childProcesses(ctx.handle.pid).map(row => row.CommandLine.slice(0, 120)),
+  });
+  pushCheck(checks, 'handle_delta_within_8', serverDelta !== null && serverDelta <= 8
+    && (brokerDelta === null || brokerDelta <= 8), {
+    server_baseline: preBurst.server.count,
+    server_final: final.server.count,
+    server_delta: serverDelta,
+    broker_baseline: baseline.broker.count,
+    broker_final: final.broker.count,
+    broker_delta: brokerDelta,
+  });
+  samples.push({ step: 'handle_delta', pre_burst: preBurst, baseline, final, server_delta: serverDelta, broker_delta: brokerDelta });
+
   const elapsed = Date.now() - startedAt;
   pushCheck(checks, 'within_120s_budget', elapsed <= 120000, elapsed + 'ms');
   samples.push(...readSummary, { step: 'long_health', health: healthSamples }, { step: 'long_stop', stop: stopSamples });
-  return resultOf(checks, 'elapsed=' + elapsed + 'ms', samples);
+  return resultOf(checks, 'elapsed=' + elapsed + 'ms broker=' + String(brokerPid) + ' server_delta=' + String(serverDelta), samples);
 }
 
 // ---------------------------------------------------------------- gate 2 ---
@@ -1009,11 +1191,401 @@ async function gateG4(ctx) {
   return resultOf(checks, 'job=' + jobId + ' stop_ms=' + stopMs + ' rm_ms=' + rmMs, samples);
 }
 
+// ---------------------------------------------------------------- gate 5 ---
+
+/**
+ * Replay registry events until one matches, or the deadline passes.
+ *
+ * `attach_events` is a replay, not a subscription, so a gate that wants to prove
+ * a push event was really emitted has to keep replaying from the retained head
+ * and stop at the first match.
+ * @param {any} ctx - gate context.
+ * @param {string} jobId - job whose events matter.
+ * @param {(event: { kind: string, payload: any }) => boolean} predicate - match test.
+ * @param {number} deadlineMs - absolute deadline.
+ * @returns {Promise<{ kind: string, payload: any }|null>} the first matching event.
+ */
+async function waitForEvent(ctx, jobId, predicate, deadlineMs) {
+  while (Date.now() < deadlineMs) {
+    try {
+      const replay = await ctx.client.attachEvents(-1, { limit: 1000, timeoutMs: 10000 });
+      for (const event of replay.events || []) {
+        if (event.job_id !== jobId) continue;
+        let payload = {};
+        try { payload = JSON.parse(event.payload_json || '{}'); } catch (err) { payload = {}; }
+        const candidate = { kind: String(event.kind || ''), payload };
+        if (predicate(candidate)) return candidate;
+      }
+    } catch (err) {
+      /* a replay during a transition can race the registry; retry until the deadline */
+    }
+    await sleep(100);
+  }
+  return null;
+}
+
+/**
+ * Read one job row from `list_jobs`, with the live fencing token and state.
+ * @param {any} ctx - gate context.
+ * @param {string} jobId - job to find.
+ * @returns {Promise<Record<string, any>|null>} the row, or null.
+ */
+async function jobRow(ctx, jobId) {
+  try {
+    const list = await ctx.client.listJobs(ctx.sessionId, { timeoutMs: 10000 });
+    return (list.jobs || []).find((row) => row.job_id === jobId) || null;
+  } catch (err) {
+    return null;
+  }
+}
+
+/** G5: a ConPTY job produces console output over JSON-RPC and stops on the 0x03 path. */
+async function gateG5(ctx) {
+  const checks = [];
+  const samples = [];
+  const startedAt = Date.now();
+  const cwd = path.join(ctx.tmpRoot, 'g5-cwd');
+  fs.mkdirSync(cwd, { recursive: true });
+  const marker = 'CONPTY_LIVE_READY';
+  let job;
+  try {
+    job = await ctx.client.startJob(jobParams(ctx, {
+      mode: 'conpty',
+      command: 'cmd /c echo ' + marker + ' & ping -n 60 127.0.0.1 >nul',
+      cwd,
+      done_condition: 'manual',
+      log_path: path.join(ctx.logsDir, 'g5-conpty.log'),
+      lease_ms: 120000,
+      output_bytes_cap: 1048576,
+    }), { timeoutMs: 25000 });
+  } catch (err) {
+    pushCheck(checks, 'conpty_job_started', false, describeError(err));
+    return resultOf(checks, 'cannot start the ConPTY job', samples);
+  }
+  const jobId = job.job_id;
+  pushCheck(checks, 'conpty_job_started', true, { job_id: jobId, mode: 'conpty', state: job.state });
+
+  // Console bytes travel the same read_output path as a pipe job's log; a mode
+  // that silently falls back to pipes would still pass "state working", so the
+  // marker in the byte stream is the actual evidence.
+  let offset = 0;
+  let text = '';
+  let observedAt = null;
+  const deadline = Date.now() + 25000;
+  while (Date.now() < deadline) {
+    let read;
+    try {
+      read = await ctx.client.readOutput(jobId, offset, 65536, { timeoutMs: 5000 });
+    } catch (err) {
+      samples.push({ step: 'read_error', error: describeError(err) });
+      break;
+    }
+    if (typeof read.data_b64 === 'string' && read.data_b64.length > 0) {
+      text += Buffer.from(read.data_b64, 'base64').toString('utf8');
+    }
+    if (typeof read.next_offset === 'number') offset = read.next_offset;
+    if (text.includes(marker)) { observedAt = Date.now(); break; }
+    if (TERMINAL_STATES.has(read.state)) break;
+    await sleep(25);
+  }
+  samples.push({ step: 'console_output', bytes: text.length, sample: text.slice(0, 240), at_ms: observedAt === null ? null : observedAt - startedAt });
+  pushCheck(checks, 'console_output_observed', observedAt !== null, observedAt !== null
+    ? marker + ' at ' + (observedAt - startedAt) + 'ms, ' + text.length + ' bytes'
+    : { bytes: text.length, sample: text.slice(0, 200) });
+
+  let stop = null;
+  let stopError = null;
+  const stopT0 = Date.now();
+  try {
+    stop = await ctx.client.stopJob(jobId, { force: true, reason: 'gate G5 ConPTY 0x03', timeoutMs: 45000 });
+  } catch (err) {
+    stopError = describeError(err);
+  }
+  const stopMs = Date.now() - stopT0;
+  samples.push({ step: 'stop', stop_ms: stopMs, stop: stop === null ? null : { state: stop.state, active_processes_after: stop.active_processes_after, stages: stop.stages }, stopError });
+  pushCheck(checks, 'stop_returns_cancelled', stop !== null && stop.state === 'cancelled', stop === null ? stopError : stop.state);
+  pushCheck(checks, 'active_processes_after_zero', stop !== null && stop.active_processes_after === 0, stop === null ? stopError : stop.active_processes_after);
+  return resultOf(checks, 'job=' + jobId + ' stop_ms=' + stopMs, samples);
+}
+
+// ---------------------------------------------------------------- gate 6 ---
+
+/** G6: a silent CPU/disk worker is auto-renewed past its lease and completes (R8). */
+async function gateG6(ctx) {
+  const checks = [];
+  const samples = [];
+  const startedAt = Date.now();
+  const cwd = path.join(ctx.tmpRoot, 'g6-cwd');
+  fs.mkdirSync(cwd, { recursive: true });
+  // Silent for its whole life: no output, no CPU spin, no disk. A watchdog that
+  // keys on silence would kill it; the lease renewal loop must keep it alive.
+  const command = 'node -e "setTimeout(function () {}, 1500)"';
+  let job;
+  try {
+    job = await ctx.client.startJob(jobParams(ctx, {
+      command,
+      cwd,
+      done_condition: 'process.exit==0',
+      log_path: path.join(ctx.logsDir, 'g6-quiet.log'),
+      lease_ms: 400,
+      output_bytes_cap: 1048576,
+    }), { timeoutMs: 25000 });
+  } catch (err) {
+    pushCheck(checks, 'quiet_job_started', false, describeError(err));
+    return resultOf(checks, 'cannot start the quiet job', samples);
+  }
+  const jobId = job.job_id;
+  pushCheck(checks, 'quiet_job_started', true, { job_id: jobId, lease_ms: 400 });
+
+  const tokens = [startingToken(job)];
+  const states = [];
+  let terminal = null;
+  const deadline = Date.now() + 25000;
+  while (Date.now() < deadline) {
+    const row = await jobRow(ctx, jobId);
+    if (row !== null) {
+      if (typeof row.state === 'string' && row.state !== states[states.length - 1]) states.push(row.state);
+      if (Number.isSafeInteger(row.fencing_token)) tokens.push(row.fencing_token);
+      if (TERMINAL_STATES.has(row.state)) { terminal = row; break; }
+    }
+    await sleep(100);
+  }
+  const maxToken = Math.max(...tokens.filter(Number.isSafeInteger));
+  const distinct = [...new Set(tokens.filter(Number.isSafeInteger))].length;
+  samples.push({ step: 'lease_history', tokens, distinct_tokens: distinct, states, terminal_state: terminal === null ? null : terminal.state, at_ms: Date.now() - startedAt });
+  pushCheck(checks, 'job_terminated_by_itself', terminal !== null, terminal === null ? 'still ' + String(states[states.length - 1]) + ' after 25s' : terminal.state);
+  pushCheck(checks, 'ended_completed', terminal !== null && terminal.state === 'completed', terminal === null ? null : { state: terminal.state, exit_code: terminal.exit_code });
+  pushCheck(checks, 'lease_renewed_at_least_4_times', maxToken >= 4, { max_token: maxToken, distinct_tokens: distinct, tokens });
+  // R8 says a quiet job is never killed for being quiet. A transient
+  // `suspected_stall` is the watchdog doing its job before the renewal verdict
+  // lands, so it is recorded rather than forbidden; being killed is not.
+  pushCheck(checks, 'quiet_job_never_killed', !states.includes('cancelled')
+    && (terminal === null || terminal.failure_class !== 'watchdog_terminated'),
+    { states, failure_class: terminal === null ? null : terminal.failure_class });
+  return resultOf(checks, 'job=' + jobId + ' max_token=' + maxToken + ' states=' + states.join('>'), samples);
+}
+
+/** The fencing token a `start_job` result carried, for the first sample. */
+function startingToken(job) {
+  return Number.isSafeInteger(job && job.fencing_token) ? job.fencing_token : 0;
+}
+
+// ---------------------------------------------------------------- gate 7 ---
+
+/** G7: a 0-CPU/0-IO sleeper stalls, escalates, refuses a stale verdict, and stops on a fresh one. */
+async function gateG7(ctx) {
+  const checks = [];
+  const samples = [];
+  const startedAt = Date.now();
+  const cwd = path.join(ctx.tmpRoot, 'g7-cwd');
+  fs.mkdirSync(cwd, { recursive: true });
+  // A sleeper consumes no CPU and touches no disk, which is what a stall probe
+  // can actually see; a busy-wait would look like work.
+  const command = 'node -e "setTimeout(function () {}, 60000)"';
+  let job;
+  try {
+    job = await ctx.client.startJob(jobParams(ctx, {
+      command,
+      cwd,
+      done_condition: 'manual',
+      log_path: path.join(ctx.logsDir, 'g7-sleeper.log'),
+      lease_ms: 400,
+      output_bytes_cap: 1048576,
+    }), { timeoutMs: 25000 });
+  } catch (err) {
+    pushCheck(checks, 'sleeper_started', false, describeError(err));
+    return resultOf(checks, 'cannot start the sleeper', samples);
+  }
+  const jobId = job.job_id;
+  pushCheck(checks, 'sleeper_started', true, { job_id: jobId, lease_ms: 400 });
+
+  const stallDeadline = Date.now() + 30000;
+  let stallRow = null;
+  let stallStates = [];
+  while (Date.now() < stallDeadline) {
+    const row = await jobRow(ctx, jobId);
+    if (row !== null) {
+      if (row.state !== stallStates[stallStates.length - 1]) stallStates.push(row.state);
+      if (row.state === 'suspected_stall') { stallRow = row; break; }
+      if (TERMINAL_STATES.has(row.state)) break;
+    }
+    await sleep(100);
+  }
+  pushCheck(checks, 'state_becomes_suspected_stall', stallRow !== null, { states: stallStates, at_ms: Date.now() - startedAt });
+
+  const escalation = stallRow === null ? null : await waitForEvent(ctx, jobId,
+    event => event.kind === 'watchdog_escalation', Date.now() + 15000);
+  pushCheck(checks, 'watchdog_escalation_event', escalation !== null, escalation === null ? 'no watchdog_escalation event for ' + jobId : escalation.payload);
+  samples.push({ step: 'escalation', event: escalation, states: stallStates });
+  if (stallRow === null) return resultOf(checks, 'job never reached suspected_stall', samples);
+
+  // A verdict minted against the previous token must be refused: that refusal is
+  // the whole reason the verdict carries a token.
+  const current = Number.isSafeInteger(stallRow.fencing_token) ? stallRow.fencing_token : 1;
+  const staleToken = Math.max(0, current - 1);
+  let staleError = null;
+  try {
+    await ctx.client.applyWatchdogVerdict(jobId, { expectedFencingToken: staleToken, verdict: 'RENEW_LEASE', reason: 'gate stale CAS', timeoutMs: 20000 });
+  } catch (err) {
+    staleError = err;
+  }
+  samples.push({ step: 'stale_verdict', expected: staleToken, current, error: staleError === null ? null : describeError(staleError), data: staleError && staleError.data });
+  pushCheck(checks, 'stale_verdict_refused_with_32009', staleError !== null && staleError.rpcCode === -32009,
+    staleError === null ? 'the stale verdict was accepted' : { rpc_code: staleError.rpcCode, data: staleError.data });
+  pushCheck(checks, 'stale_error_carries_current_token', staleError !== null && staleError.data !== undefined
+    && Number.isSafeInteger(staleError.data.current_fencing_token), staleError === null ? null : staleError.data);
+
+  // The fresh verdict is the only one allowed to stop a job; a token race means
+  // re-reading and retrying with the live token, which is what the CAS demands.
+  let stop = null;
+  let stopError = null;
+  for (let attempt = 0; attempt < 3 && stop === null; attempt += 1) {
+    const row = await jobRow(ctx, jobId);
+    const token = row !== null && Number.isSafeInteger(row.fencing_token) ? row.fencing_token : current;
+    try {
+      stop = await ctx.client.applyWatchdogVerdict(jobId, {
+        expectedFencingToken: token,
+        verdict: 'TERMINATE_AND_POSTMORTEM',
+        reason: 'gate G7 watchdog terminated',
+        timeoutMs: 60000,
+      });
+    } catch (err) {
+      stopError = describeError(err);
+      if (err.rpcCode !== -32009) break;
+    }
+  }
+  samples.push({ step: 'terminate_verdict', stop, stopError });
+  pushCheck(checks, 'verdict_stops_the_job', stop !== null && stop.stopped === true, stop === null ? stopError : { state: stop.state, stopped: stop.stopped });
+  pushCheck(checks, 'failure_class_is_watchdog_terminated', stop !== null && stop.failure_class === 'watchdog_terminated', stop === null ? stopError : stop.failure_class);
+  pushCheck(checks, 'terminal_state_cancelled', stop !== null && stop.state === 'cancelled', stop === null ? stopError : stop.state);
+
+  let health = null;
+  try { health = await ctx.client.queryHealth(jobId, { timeoutMs: 15000 }); } catch (err) { health = { error: describeError(err) }; }
+  samples.push({ step: 'health_after_stop', health });
+  pushCheck(checks, 'active_processes_after_zero', health !== null && health.health !== undefined
+    && health.health.active_processes === 0, health === null ? null : health.health);
+  return resultOf(checks, 'job=' + jobId + ' token=' + current, samples);
+}
+
+// ---------------------------------------------------------------- gate 8 ---
+
+/** G8: repetitive error spam escalates as a livelock, and a log monitor wakes in under 150 ms. */
+async function gateG8(ctx) {
+  const checks = [];
+  const samples = [];
+  const startedAt = Date.now();
+  const cwd = path.join(ctx.tmpRoot, 'g8-cwd');
+  fs.mkdirSync(cwd, { recursive: true });
+
+  // Part 1: the same line forever. Template novelty collapses, which is what a
+  // livelock looks like from the outside; the job must be escalated, not killed.
+  let spam;
+  try {
+    spam = await ctx.client.startJob(jobParams(ctx, {
+      command: 'cmd /c for /L %i in (1,1,20000000) do @echo ERROR identical failure line',
+      cwd,
+      done_condition: 'log cap reached',
+      log_path: path.join(ctx.logsDir, 'g8-spam.log'),
+      lease_ms: 120000,
+      output_bytes_cap: 8388608,
+    }), { timeoutMs: 25000 });
+  } catch (err) {
+    pushCheck(checks, 'spam_job_started', false, describeError(err));
+    return resultOf(checks, 'cannot start the spam job', samples);
+  }
+  const spamId = spam.job_id;
+  pushCheck(checks, 'spam_job_started', true, { job_id: spamId });
+
+  let livelockSeen = null;
+  const livelockDeadline = Date.now() + 40000;
+  while (Date.now() < livelockDeadline) {
+    let health = null;
+    try { health = await ctx.client.queryHealth(spamId, { timeoutMs: 8000 }); } catch (err) { /* retry */ }
+    const sample = health === null ? null : health.health;
+    if (sample !== null && sample !== undefined && sample.drain3_livelock === true) {
+      livelockSeen = sample;
+      break;
+    }
+    const row = await jobRow(ctx, spamId);
+    if (row !== null && TERMINAL_STATES.has(row.state)) break;
+    await sleep(100);
+  }
+  const livelockEvent = livelockSeen === null ? await waitForEvent(ctx, spamId,
+    event => event.kind === 'watchdog_escalation', Date.now() + 5000) : null;
+  samples.push({ step: 'livelock', health: livelockSeen, event: livelockEvent });
+  pushCheck(checks, 'drain3_livelock_detected', livelockSeen !== null || livelockEvent !== null,
+    livelockSeen !== null ? livelockSeen : (livelockEvent === null ? 'no livelock signal within 40s' : livelockEvent.payload));
+  try { await ctx.client.stopJob(spamId, { force: true, reason: 'gate G8 livelock', timeoutMs: 45000 }); } catch (err) { samples.push({ step: 'spam_stop_error', error: describeError(err) }); }
+
+  // Part 2: a monitor must be woken by the log sink, not by its own timer.
+  const marker = 'WAKE_MARK_OK';
+  let markerJob;
+  try {
+    markerJob = await ctx.client.startJob(jobParams(ctx, {
+      command: 'cmd /c ping -n 3 127.0.0.1 >nul & echo ' + marker,
+      cwd,
+      done_condition: 'process.exit==0',
+      log_path: path.join(ctx.logsDir, 'g8-marker.log'),
+      lease_ms: 120000,
+      output_bytes_cap: 1048576,
+    }), { timeoutMs: 25000 });
+  } catch (err) {
+    pushCheck(checks, 'marker_job_started', false, describeError(err));
+    return resultOf(checks, 'cannot start the marker job', samples);
+  }
+  const markerId = markerJob.job_id;
+  pushCheck(checks, 'marker_job_started', true, { job_id: markerId });
+
+  // A competing reader timestamps when the marker bytes became visible; the
+  // monitor must beat it by less than 150 ms, which is the contract's bound.
+  let markerSeenAt = null;
+  let readerOffset = 0;
+  let readerText = '';
+  const reader = (async () => {
+    const readerDeadline = Date.now() + 20000;
+    while (Date.now() < readerDeadline && markerSeenAt === null) {
+      try {
+        const read = await ctx.client.readOutput(markerId, readerOffset, 65536, { timeoutMs: 5000 });
+        if (typeof read.data_b64 === 'string' && read.data_b64.length > 0) {
+          readerText += Buffer.from(read.data_b64, 'base64').toString('utf8');
+        }
+        if (typeof read.next_offset === 'number') readerOffset = read.next_offset;
+        if (readerText.includes(marker)) markerSeenAt = Date.now();
+      } catch (err) {
+        /* retry until the reader deadline */
+      }
+      await sleep(5);
+    }
+  })();
+
+  const monitorT0 = Date.now();
+  let monitor = null;
+  let monitorError = null;
+  try {
+    monitor = await ctx.client.monitorJob(markerId, { regexPattern: marker, fromOffset: 0, timeoutMs: 15000 });
+  } catch (err) {
+    monitorError = describeError(err);
+  }
+  const monitorMs = Date.now() - monitorT0;
+  await reader;
+  const wakeLatencyMs = markerSeenAt === null ? null : monitorMs - (markerSeenAt - monitorT0);
+  samples.push({ step: 'monitor', monitor, monitorError, monitor_ms: monitorMs, marker_seen_ms: markerSeenAt === null ? null : markerSeenAt - monitorT0, wake_latency_ms: wakeLatencyMs });
+  pushCheck(checks, 'monitor_matched_the_log_line', monitor !== null && monitor.matched === true && monitor.reason === 'regex_match',
+    monitor === null ? monitorError : { matched: monitor.matched, reason: monitor.reason, line: monitor.matched_line });
+  pushCheck(checks, 'monitor_woke_under_150ms', wakeLatencyMs !== null && wakeLatencyMs < 150,
+    { wake_latency_ms: wakeLatencyMs, monitor_ms: monitorMs });
+  return resultOf(checks, 'spam=' + spamId + ' monitor=' + String(wakeLatencyMs) + 'ms', samples);
+}
+
 const IMPLS = {
-  G1_50_CONCURRENT_EOF: gateG1,
+  G1_50_CONCURRENT_EOF_BROKER: gateG1,
   G2_CRASH_RECONCILE_STOP: gateG2,
   G3_OUTPUT_QUOTA_BOMB: gateG3,
   G4_TREE_IMMEDIATE_RMDIR: gateG4,
+  G5_CONPTY_LIVE_RPC: gateG5,
+  G6_QUIET_CPU_AUTO_RENEW: gateG6,
+  G7_STALL_WATCHDOG_FENCING_CAS: gateG7,
+  G8_LIVELOCK_AND_PUSH_MONITOR: gateG8,
 };
 
 /** Keep the temp root out of the report so the harness output carries no user path. */
@@ -1070,6 +1642,7 @@ export async function runGate(name, opts = {}) {
       stateDir: path.join(tmpRoot, 'state'),
       startupTimeoutMs: opts.startupTimeoutMs,
       logLevel: opts.logLevel,
+      extraArgs: GATE_LAUNCH_ARGS[name],
       clientName: 'dsh-gates/' + name,
     });
     handle = opened.handle;
