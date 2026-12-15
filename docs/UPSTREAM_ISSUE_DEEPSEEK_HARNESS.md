@@ -13,6 +13,8 @@
 > `0.3.0-rc.1`), so each number can be checked against an installed copy. Claims
 > that rest on an experiment rather than on a source read carry the build they
 > were measured on.
+>
+> **0.3.0-rc.2 check (2026-12-15, installed packages):** the experimental persistent-terminal bundle (`@deepseek-ai/dsh-experimental-terminal-bundle`: `dsh-terminal`, `dsh-terminal-bash`, `dsh-tool-terminal`) keeps interactive shell state across tool calls but declares *"Sessions are process-local: they do not survive a harness restart."* (`dsh-terminal/README.md:12`), and `dsh-timeline` is task-progress reporting. Background jobs remain in-process (`dsh-jobs-local/README.md:142`), the ordinary Windows subprocess layer still names an external supervisor for `SIGKILL`/fatal OOM/native crashes (`dsh-subprocess-local/README.md:153`), and Jobs are still created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK` (`dsh-win32-process/src/process.ts:345`). Nothing below is closed by those additions.
 
 ## Summary
 

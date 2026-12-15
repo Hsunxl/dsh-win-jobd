@@ -4,6 +4,20 @@
 
 `dsh-win-jobd` is a per-user Windows daemon plus a thin Cordis `ctx.jobs` adapter. It takes process-tree ownership out of the agent host so that a hung or abandoned tool call can be reaped and **proven empty** even after the host and its runner are gone.
 
+## Positioning: process custody, not a persistent shell
+
+DSH 0.3.0-rc.2 ships two experimental features that sit next to this project but solve different problems: the persistent-terminal bundle (`@deepseek-ai/dsh-experimental-terminal-bundle` = `dsh-terminal` + `dsh-terminal-bash` + `dsh-tool-terminal`) and `dsh-timeline`. They compose with this daemon; they do not replace it.
+
+| Concern | Shipped by DSH 0.3.0-rc.2 | `dsh-win-jobd` |
+| --- | --- | --- |
+| Interactive shell/REPL state across tool calls (`terminal_open/send/read/signal/close/list`) | Yes — persistent, owner-scoped terminal sessions | No — this project is not a terminal server |
+| Task tree / progress reporting | `dsh-timeline` | Only supervision timers and check-ins (`job_watch`, `set_checkin`) |
+| Background work surviving the harness process | No — `dsh-jobs-local` is in-process: *"Jobs are process-local — live execution and output rings die with the harness process"* (`dsh-jobs-local/README.md:142`) | Yes — out-of-process SQLite registry + Helper Broker; a restarted host or client can `reconcile` and `stop` a job |
+| Host crash, `SIGKILL`, fatal OOM, native crash, power loss | Not covered — `dsh-subprocess-local` states those exits *"need an external supervisor"* (`README.md:66`, `:153`); Windows Jobs are still created with `JOB_OBJECT_LIMIT_BREAKAWAY_OK` (`dsh-win32-process/src/process.ts:345`) | Yes — Job custody lives in the daemon; `ActiveProcesses == 0` proof with retained process handles |
+| Kernel-level stall attribution and fencing | No | Yes — probes, rotating WCT walk, lease/fencing-token CAS |
+
+The official terminal bundle is explicit that its sessions are process-local: *"Sessions are process-local: they do not survive a harness restart."* (`dsh-terminal/README.md:12`, `:32`, `:134`). It covers the user-facing *"keep a command alive across tool calls and read/signal it"* scenario; it does not provide out-of-process custody, post-crash reaping, kernel attribution, or a proven-empty proof. The two layers fit together: the terminal tools' background sends are ordinary `ctx.jobs` jobs (`dsh-tool-terminal/lib/index.js:407-413`), so a deployment can keep the official terminal for interaction and run this daemon as the `ctx.jobs` backend for supervision and custody.
+
 The ecosystem already has plugins that *declare a hang over* (`@argszero/cordis-plugin-tool-deadline-guard`), keep a process/port vault (`dsh-agent-processes`), or run a boot gate (`dsh-recovery`). `dsh-win-jobd` occupies the remaining seam explicitly named in [Discussion #9515](https://github.com/deepseek-ai/deepseek-harness/discussions/9515):
 
 > *"Ending the hang does not make the child go away… still needs reaping."*
@@ -124,7 +138,7 @@ See `packages/dsh-win-jobd/README.md` for the adapter contract and error project
 
 ## Upstream positioning
 
-See `docs/UPSTREAM_DISCUSSION_9515_RFC.md` for a reply-ready RFC grounded in Discussions #9515/#1204 and the upstream self-contradiction between the "proven empty" guarantee and `JOB_OBJECT_LIMIT_BREAKAWAY_OK` on `win32-process` (0.3.0-rc.1/rc.2). Verified upstream gaps are tracked by `scripts/check-upstream-redlines.mjs`.
+See `docs/UPSTREAM_DISCUSSION_9515_RFC.md` for a reply-ready RFC grounded in Discussions #9515/#1204 and the upstream self-contradiction between the "proven empty" guarantee and `JOB_OBJECT_LIMIT_BREAKAWAY_OK` on `win32-process` (0.3.0-rc.1/rc.2). Its §1a records why the 0.3.0-rc.2 persistent-terminal bundle and timeline do not close that gap. Verified upstream gaps are tracked by `scripts/check-upstream-redlines.mjs`.
 
 ## Known limitations
 

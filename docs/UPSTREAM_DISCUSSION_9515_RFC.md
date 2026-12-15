@@ -2,6 +2,7 @@
 
 > Anchored on **Discussion #9515** (*Windows tool call hangs forever*) and **Discussion #1204** (*background jobs are in-memory*).
 > Verified against `deepseek-ai/deepseek-harness` `master` at `0.3.0-rc.2` (`5cbf6b8`, 2026-12-14).
+> Re-checked 2026-12-15 against the installed `0.3.0-rc.2` packages: the redlines in §2 still hold, and the new experimental terminal bundle/timeline do not close them (§1a).
 > Companion project: `dsh-win-jobd` — *out-of-process Windows Job custody, kernel stall attribution, and provable quiescence*.
 
 ## 1. The gap that is still open
@@ -24,6 +25,17 @@ Discussion **#9515** (2026-10-12) records the exact Windows symptom: the runner 
 Discussion **#1204** (2026-08-14) reports that background-job records live only in process memory, which is still true:
 
 - `packages/jobs/jobs-local/src/index.ts:172` — `private store = new Map<JobId, TrackedJob>()`.
+
+## 1a. What 0.3.0-rc.2 ships that is adjacent — and why it does not close the gap
+
+Two 0.3.0-rc.2 additions are easy to mistake for this proposal's scope:
+
+- **Persistent terminal** (`@deepseek-ai/dsh-experimental-terminal-bundle`: `dsh-terminal` + `dsh-terminal-bash` + `dsh-tool-terminal`) gives owner-scoped interactive shell/REPL sessions across tool calls (`terminal_open`, `terminal_send`, `terminal_read`, `terminal_signal`, `terminal_close`, `terminal_list`) and lets `terminal_send` hand long input to a background job. It is explicit that sessions are process-local: *"Sessions are process-local: they do not survive a harness restart."* (`dsh-terminal/README.md:12`, also `:32`, `:134`). Teardown waits for quiescence only while the host disposes normally (`dsh-terminal/README.md:88`); the ordinary Windows subprocess layer still says `SIGKILL`, fatal OOM, native crashes and power loss *"need an external supervisor"* (`dsh-subprocess-local/README.md:66`, `:153`).
+- **Timeline** (`@deepseek-ai/dsh-timeline`): task-tree progress display and scheduled reports. Unrelated to process custody.
+
+Background jobs stay in process: `dsh-jobs-local` says *"Jobs are process-local — live execution and output rings die with the harness process"* (`:142`, also `:32`), and `dsh-jobs` states the contract is in-process and a durable or cross-process backend *"must reshape identity, restart, ownership, and observation semantics"* (`:126`, `:57`). The Windows Job flags are unchanged in rc.2 (`dsh-win32-process/src/process.ts:345`).
+
+Net: the terminal bundle covers the *user-facing* "keep a command alive across tool calls and read/signal it" workflow; it does not provide out-of-process custody, survival past host death, kernel attribution, or a proven-empty proof. `dsh-win-jobd` stays deliberately narrow and composes with it: the terminal's background sends are ordinary `ctx.jobs` jobs (`dsh-tool-terminal/lib/index.js:407-413`), so this daemon can be the `ctx.jobs` backend under the official terminal, while remaining the only layer that can reap and prove a tree empty after the host is gone.
 
 ## 2. Upstream self-contradiction: "proven empty" vs `BREAKAWAY_OK`
 
