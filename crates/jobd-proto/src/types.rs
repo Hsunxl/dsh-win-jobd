@@ -417,7 +417,7 @@ pub struct StopJobParams {
 /// One teardown stage result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StopStage {
-    /// Stage label: `signal`, `iocp_wait`, `sweep_and_gate`, `detached_disposer`.
+    /// Stage label: `signal`, `active_process_zero`, `sweep_and_gate`, `detached_disposer`.
     pub stage: String,
     /// Stage outcome.
     pub ok: bool,

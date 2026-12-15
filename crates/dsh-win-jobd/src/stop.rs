@@ -1,7 +1,9 @@
-//! Three-stage shutdown: signal -> IOCP `ACTIVE_PROCESS_ZERO` -> two-pass Sweep-and-Gate.
+//! Three-stage shutdown: signal -> `ActiveProcesses == 0` -> two-pass Sweep-and-Gate.
 //!
-//! Contract R2: the job handle is never waited on. The hub wakes this path when the kernel reports
-//! `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO (4)` for the job completion key.
+//! Contract R2: the job handle is never waited on. Stage 2 *polls* the accounting counter instead of
+//! waiting for `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO (4)` on the completion port: the packet is a wake
+//! hint the hub consumes, while the counter is the same truth and lets the stop give up early once
+//! the tree stops moving (see `wait_for_empty`).
 //!
 //! Contract R4: a signal is `CTRL_BREAK_EVENT` to a non-zero process group in pipe mode, and a
 //! single `0x03` byte on the ConPTY input pipe. The Ctrl-C form is never generated here: that
@@ -199,13 +201,14 @@ pub fn run_stop(
         elapsed_ms: signal_started.elapsed().as_millis() as u64,
     });
 
-    // Stage 2: wait for the kernel to prove the tree is empty, through the completion port.
+    // Stage 2: wait until `ActiveProcesses` reaches zero, or until the tree stops moving. The
+    // counter is polled; the completion-port packet is only a wake hint the hub consumes.
     let wait_started = Instant::now();
     let remaining = budget.saturating_sub(started.elapsed());
-    let iocp_ok = runtime.active_processes() == 0 || wait_for_empty(&runtime, remaining);
+    let empty_ok = runtime.active_processes() == 0 || wait_for_empty(&runtime, remaining);
     stages.push(StopStage {
-        stage: "iocp_wait".to_string(),
-        ok: iocp_ok,
+        stage: "active_process_zero".to_string(),
+        ok: empty_ok,
         elapsed_ms: wait_started.elapsed().as_millis() as u64,
     });
 

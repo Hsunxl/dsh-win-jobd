@@ -306,7 +306,7 @@ function hStopJob(params) {
       forced: params.force_user_stop === true,
     });
     stages.push({ stage: 'signal', ok: true, elapsed_ms: 1 });
-    stages.push({ stage: 'iocp_wait', ok: true, elapsed_ms: 2 });
+    stages.push({ stage: 'active_process_zero', ok: true, elapsed_ms: 2 });
     stages.push({ stage: 'sweep_and_gate', ok: true, elapsed_ms: 1 });
   }
   return ok({ state: job.state, active_processes_after: 0, stages });

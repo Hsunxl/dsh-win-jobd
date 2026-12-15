@@ -43,7 +43,9 @@ budget is exhausted. `uncertain` quarantines `cwd_norm` until the detached dispo
 
 1. `signal`: `CTRL_BREAK_EVENT` to the non-zero process group (pipe mode) or a single `0x03`
    byte on the ConPTY input pipe;
-2. `iocp_wait`: wait for `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO (4)` from the completion port;
+2. `active_process_zero`: `JobObjectBasicAccountingInformation.ActiveProcesses` is polled until it
+   reaches zero or the tree stops moving. The completion-port `ACTIVE_PROCESS_ZERO` packet is a hub
+   wake hint, not what this stage waits on (contract R2 forbids waiting on the job handle);
 3. `sweep_and_gate` (two rounds): `SetInformationJobObject(ActiveProcessLimit = 0)` then
    `TerminateJobObject`, then re-check `ActiveProcesses`;
 4. over budget: state `uncertain`, quarantine, and a detached disposer thread keeps re-gating
