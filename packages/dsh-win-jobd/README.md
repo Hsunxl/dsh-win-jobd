@@ -251,6 +251,13 @@ original code stays reachable as `error.cause`:
 3. **`read`/`readAt`/`list`/`get` are served from the mirror.** The pump keeps
    a bounded ring of decoded log bytes plus the current projections; the
    sidecar stays authoritative and `refresh()` rebuilds from `list_jobs`.
+4. **`uncertain` is not terminal.** Contract §6 quarantines the row while a
+   detached disposer keeps gating the remaining tree, so the mirror projects it
+   as `stopping` with `job.quarantined === true` and keeps draining; the record
+   settles only when the sidecar reports `completed`/`failed`/`cancelled`. A
+   `wait()` therefore keeps waiting (or times out) instead of announcing a
+   `failed` the sidecar has not reached, and the later real settlement is not
+   dropped as a rewrite.
 
 ## Configuration
 

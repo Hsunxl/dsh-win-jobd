@@ -387,5 +387,29 @@ test('registry: the seam state projection covers every wire state', () => {
   assert.equal(seamStatusFor(SIDECAR_JOB_STATE.COMPLETED), 'completed')
   assert.equal(seamStatusFor(SIDECAR_JOB_STATE.CANCELLED), 'killed')
   assert.equal(seamStatusFor(SIDECAR_JOB_STATE.FAILED), 'failed')
-  assert.equal(seamStatusFor(SIDECAR_JOB_STATE.UNCERTAIN), 'failed')
+  assert.equal(seamStatusFor(SIDECAR_JOB_STATE.UNCERTAIN), 'stopping', 'quarantined, not terminal')
+})
+
+test('registry: an uncertain row stays live and quarantined until the sidecar settles it (M5)', async () => {
+  const current = { state: SIDECAR_JOB_STATE.WORKING }
+  const { sidecar, registry, stop } = await compose(idleHandlers({
+    read_output: () => readOutputResult({ text: '', state: current.state }),
+    query_health: () => queryHealthResult({ state: current.state }),
+  }))
+  const id = await startedJob(registry, sidecar)
+  await until(() => registry.get(id).status === 'running', { label: 'working adopted' })
+
+  current.state = SIDECAR_JOB_STATE.UNCERTAIN
+  await until(() => registry.get(id).status === 'stopping', { label: 'uncertain projected as stopping' })
+  const quarantined = registry.get(id)
+  assert.equal(quarantined.quarantined, true, 'the mirror flags the quarantine')
+  assert.equal(quarantined.finishedAt, undefined, 'an uncertain row is not settled')
+  assert.equal(quarantined.detail, undefined, 'no terminal detail is invented')
+  assert.ok(registry.list().some(job => job.id === id && job.quarantined === true), 'the listing carries the flag')
+
+  current.state = SIDECAR_JOB_STATE.CANCELLED
+  await until(() => registry.get(id).status === 'killed', { label: 'the real settlement lands' })
+  assert.equal(registry.get(id).quarantined, undefined, 'a settled record carries no quarantine flag')
+  assert.notEqual(registry.get(id).finishedAt, undefined)
+  await stop()
 })

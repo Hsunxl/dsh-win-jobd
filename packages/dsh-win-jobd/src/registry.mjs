@@ -100,14 +100,18 @@ const CHECKIN_ATTEMPTS = 3
 /**
  * Project one wire state onto the seam's three-way lifecycle.
  *
- * `uncertain` is the detached-disposer state: the process tree may still be
- * dying, so the seam sees a terminal `failed` whose detail names the reason.
+ * `uncertain` is the detached-disposer state and is **not** terminal (contract
+ * §6): the process tree may still be dying while the row is quarantined, so the
+ * seam sees `stopping` and the record carries `quarantined: true`. Settling it
+ * `failed` here would announce an outcome the sidecar has not reached yet, and
+ * the later `reconciled`/`cancelled` settlement would be dropped as a rewrite.
  * @param {string} state - one {@link SIDECAR_JOB_STATE} value.
  * @returns {'running'|'stopping'|'completed'|'killed'|'failed'} the seam status.
  */
 export function seamStatusFor(state) {
   switch (state) {
     case SIDECAR_JOB_STATE.STOPPING:
+    case SIDECAR_JOB_STATE.UNCERTAIN:
       return 'stopping'
     case SIDECAR_JOB_STATE.COMPLETED:
       return 'completed'
@@ -264,6 +268,8 @@ class JobRecord {
     this.gapPending = false
     /** @type {any} last `query_health` sample. */
     this.health = null
+    /** @type {boolean} true while the sidecar reports `uncertain` (contract §6 quarantine). */
+    this.quarantined = false
     /** @type {Set<() => void>} waiters released at settlement. */
     this.waiters = new Set()
     /** @type {string|undefined} sidecar `log_path` recorded for diagnostics. */
@@ -1263,6 +1269,7 @@ export class WinJobdRegistry extends JobRegistry {
     if (record.detail !== undefined) view.detail = record.detail
     if (record.exitCode !== undefined) view.exitCode = record.exitCode
     if (record.finishedAt !== undefined) view.finishedAt = record.finishedAt
+    if (record.quarantined) view.quarantined = true
     if (record.logPath !== undefined) view.logPath = record.logPath
     view.checkEveryMs = record.checkEveryMs
     view.expectedMaxMs = record.expectedMaxMs
@@ -1326,19 +1333,21 @@ export class WinJobdRegistry extends JobRegistry {
     }
   }
 
-  /** Adopt a wire state, settling the record when it is terminal. */
+  /** Adopt a wire state, settling the record only when the wire state is terminal. */
   _applyWireState(record, state, exitCode) {
     if (typeof state !== 'string') return
     record.wireState = state
     if (typeof exitCode === 'number') record.exitCode = exitCode
+    // `uncertain` is non-terminal (contract §6): the row is quarantined while the detached
+    // disposer keeps gating the tree, and the sidecar settles it later. The mirror keeps
+    // draining and any `wait()` keeps waiting, so the real outcome still lands.
+    record.quarantined = state === SIDECAR_JOB_STATE.UNCERTAIN
     const status = seamStatusFor(state)
     if (!isTerminalStatus(status)) {
       if (!isTerminalStatus(record.status)) record.status = status
       return
     }
-    const detail = state === SIDECAR_JOB_STATE.UNCERTAIN
-      ? 'the sidecar teardown budget expired; a detached disposer owns the remaining tree'
-      : record.failureClass ?? record.killReason ?? (record.exitCode === undefined ? undefined : `exit code: ${record.exitCode}`)
+    const detail = record.failureClass ?? record.killReason ?? (record.exitCode === undefined ? undefined : `exit code: ${record.exitCode}`)
     this._settle(record, status, detail, record.settleCause ?? 'producer')
   }
 
@@ -1354,6 +1363,7 @@ export class WinJobdRegistry extends JobRegistry {
       record.detail = detail
     }
     record.progress = undefined
+    record.quarantined = false
     this._pendingNotices.delete(record.id)
     record.checkEveryMs = null
     record.expectedMaxMs = null
