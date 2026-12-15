@@ -194,7 +194,7 @@ fn dispatch(
             let limit = params.limit.unwrap_or(100).min(crate::MAX_EVENT_PAGE).max(1);
             let page = session
                 .registry()
-                .attach_events(params.since_seq, limit)
+                .attach_events_for(params.since_seq, limit, params.session_id.as_deref())
                 .map_err(|error| (registry_to_rpc(error), false))?;
             to_value(AttachEventsResult {
                 events: page.events,

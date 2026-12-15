@@ -193,3 +193,9 @@ Additive to protocol version 1: one optional response field, no renamed method, 
   that names the mode and says interactive input needs a ConPTY job. The error code and the method
   name are unchanged; only the detail text and this documented scope are new. Because pipe is the
   default mode, a host that needs prompts must start the job with `mode: "conpty"`.
+- Session scoping is now uniform, and it is additive: `session_id` stays optional everywhere.
+  `list_jobs` filters by it (as before), `read_output` refuses a row owned by another session when
+  `session_id` is given (`ERR_JOB_NOT_FOUND`, as before), and `attach_events` gains an optional
+  `session_id` that scopes the page and its `earliest_seq`/`latest_seq` to that session's jobs. An
+  omitted `session_id` keeps the unscoped operator view, so existing callers are unaffected; the
+  adapter passes it whenever it knows the owner.

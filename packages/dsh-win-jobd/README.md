@@ -245,6 +245,12 @@ force-stopped it), and `read_output` keeps serving the capped log.
 the call answers `ERR_INVALID_STATE` and the detail names the mode. Start a job with
 `mode: "conpty"` when it has to answer a prompt.
 
+Session scoping follows one rule across `list_jobs`, `read_output` and `attach_events`: a
+`session_id` scopes the call to that session's jobs (foreign rows read as `ERR_JOB_NOT_FOUND`, a
+foreign event log as an empty page) and omitting it keeps the unscoped operator view. The adapter
+replays `attach_events` unscoped and filters by its own mirror, because one mirror can serve
+several sessions.
+
 ## Deviations from the seam, and why
 
 1. **`spec.run` is not called.** The producer is the sidecar; calling `run`

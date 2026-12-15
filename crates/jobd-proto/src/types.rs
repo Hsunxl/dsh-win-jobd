@@ -213,6 +213,9 @@ pub struct ReadOutputParams {
     /// Upper bound on returned bytes; servers clamp to 1 MiB.
     pub max_bytes: u32,
     /// Reading session, checked against the owner.
+    ///
+    /// When set, a row owned by another session is reported as `ERR_JOB_NOT_FOUND`; omitted keeps
+    /// the unscoped operator view (same rule as `list_jobs` and `attach_events`).
     #[serde(default)]
     pub session_id: Option<String>,
 }
@@ -557,6 +560,12 @@ pub struct AttachEventsParams {
     /// Upper bound on returned events; servers clamp to 1000.
     #[serde(default)]
     pub limit: Option<u32>,
+    /// When set, only events of jobs owned by that session (additive to v1).
+    ///
+    /// Omitted means the unscoped operator view, which is what the pre-review callers get; a caller
+    /// that names a session only ever sees its own rows, `earliest_seq`/`latest_seq` included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 /// One registry event.

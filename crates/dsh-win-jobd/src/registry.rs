@@ -639,7 +639,21 @@ impl Registry {
 
     /// Replay events after `since_seq`, plus the log's retention bounds and truncation flag.
     pub fn attach_events(&self, since_seq: i64, limit: u32) -> Result<EventPage, RegistryError> {
-        self.call(move |conn| conn.attach_events(since_seq, limit))
+        self.attach_events_for(since_seq, limit, None)
+    }
+
+    /// `attach_events` scoped to one session (additive review behaviour).
+    ///
+    /// `session` scopes the page *and* the bounds to that session's jobs; `None` keeps the unscoped
+    /// operator view. The two-argument [`Registry::attach_events`] is the `None` case.
+    pub fn attach_events_for(
+        &self,
+        since_seq: i64,
+        limit: u32,
+        session: Option<&str>,
+    ) -> Result<EventPage, RegistryError> {
+        let session = session.map(str::to_string);
+        self.call(move |conn| conn.attach_events(since_seq, limit, session.as_deref()))
     }
 
     /// Normalized cwds currently quarantined by an `uncertain` job.
@@ -1415,9 +1429,10 @@ impl RegistryConn {
         &mut self,
         since_seq: i64,
         limit: u32,
+        session: Option<&str>,
     ) -> Result<EventPage, RegistryError> {
-        let events = self.events_since(since_seq, limit)?;
-        let (earliest_seq, latest_seq) = event_seq_bounds(&self.db)?;
+        let events = self.events_since_for(since_seq, limit, session)?;
+        let (earliest_seq, latest_seq) = event_seq_bounds_for(&self.db, session)?;
         let truncated =
             earliest_seq.is_some_and(|earliest| since_seq.saturating_add(1) < earliest);
         Ok(EventPage {
@@ -1426,6 +1441,70 @@ impl RegistryConn {
             latest_seq,
             truncated,
         })
+    }
+
+    /// `events_since` restricted to one session's jobs when `session` is set.
+    pub fn events_since_for(
+        &mut self,
+        since_seq: i64,
+        limit: u32,
+        session: Option<&str>,
+    ) -> Result<Vec<RegistryEvent>, RegistryError> {
+        let bounded = limit.clamp(1, crate::MAX_EVENT_PAGE) as i64;
+        let mut events = Vec::new();
+        match session {
+            None => {
+                let mut stmt = self
+                    .db
+                    .prepare(
+                        "SELECT seq, job_id, ts_ms, fencing_token, kind, payload_json FROM job_events \
+                         WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+                    )
+                    .map_err(RegistryError::from)?;
+                stmt.bind_int64(1, since_seq).map_err(RegistryError::from)?;
+                stmt.bind_int64(2, bounded).map_err(RegistryError::from)?;
+                loop {
+                    match stmt.step().map_err(RegistryError::from)? {
+                        Step::Row => events.push(RegistryEvent {
+                            seq: stmt.column_int64(0),
+                            job_id: column_text(&stmt, 1),
+                            ts_ms: stmt.column_int64(2),
+                            fencing_token: stmt.column_int64(3) as u64,
+                            kind: column_text(&stmt, 4),
+                            payload_json: column_text(&stmt, 5),
+                        }),
+                        Step::Done => break,
+                    }
+                }
+            }
+            Some(session_id) => {
+                let mut stmt = self
+                    .db
+                    .prepare(
+                        "SELECT e.seq, e.job_id, e.ts_ms, e.fencing_token, e.kind, e.payload_json \
+                         FROM job_events e JOIN jobs j ON j.job_id = e.job_id \
+                         WHERE e.seq > ? AND j.session_id = ? ORDER BY e.seq ASC LIMIT ?",
+                    )
+                    .map_err(RegistryError::from)?;
+                stmt.bind_int64(1, since_seq).map_err(RegistryError::from)?;
+                stmt.bind_text(2, session_id).map_err(RegistryError::from)?;
+                stmt.bind_int64(3, bounded).map_err(RegistryError::from)?;
+                loop {
+                    match stmt.step().map_err(RegistryError::from)? {
+                        Step::Row => events.push(RegistryEvent {
+                            seq: stmt.column_int64(0),
+                            job_id: column_text(&stmt, 1),
+                            ts_ms: stmt.column_int64(2),
+                            fencing_token: stmt.column_int64(3) as u64,
+                            kind: column_text(&stmt, 4),
+                            payload_json: column_text(&stmt, 5),
+                        }),
+                        Step::Done => break,
+                    }
+                }
+            }
+        }
+        Ok(events)
     }
 
     /// `cwd_norm` of every job currently in `uncertain` (contract §6 quarantine).
@@ -1753,6 +1832,27 @@ fn event_seq_bounds(db: &Db) -> Result<(Option<i64>, Option<i64>), RegistryError
     let mut stmt = db
         .prepare("SELECT MIN(seq), MAX(seq) FROM job_events")
         .map_err(RegistryError::from)?;
+    match stmt.step().map_err(RegistryError::from)? {
+        Step::Row => Ok((column_opt_int(&stmt, 0), column_opt_int(&stmt, 1))),
+        Step::Done => Ok((None, None)),
+    }
+}
+
+/// `(MIN(seq), MAX(seq))` over one session's events, or over the whole log when `session` is None.
+fn event_seq_bounds_for(
+    db: &Db,
+    session: Option<&str>,
+) -> Result<(Option<i64>, Option<i64>), RegistryError> {
+    let Some(session_id) = session else {
+        return event_seq_bounds(db);
+    };
+    let mut stmt = db
+        .prepare(
+            "SELECT MIN(e.seq), MAX(e.seq) FROM job_events e \
+             JOIN jobs j ON j.job_id = e.job_id WHERE j.session_id = ?",
+        )
+        .map_err(RegistryError::from)?;
+    stmt.bind_text(1, session_id).map_err(RegistryError::from)?;
     match stmt.step().map_err(RegistryError::from)? {
         Step::Row => Ok((column_opt_int(&stmt, 0), column_opt_int(&stmt, 1))),
         Step::Done => Ok((None, None)),
@@ -2432,6 +2532,55 @@ mod verdict_tests {
         assert_eq!(applied.fencing_token, inserted.fencing_token + 1);
         let events = registry.events_since(0, 10).expect("events");
         assert_eq!(events.last().unwrap().fencing_token, applied.fencing_token);
+        registry.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attach_events_scopes_to_one_session() {
+        // The session rule is shared by list_jobs, read_output and attach_events: a named session
+        // only sees rows it owns, and omitting the session keeps the unscoped operator view.
+        let dir = temp_dir("attach-session-scope");
+        let registry = Registry::open_in(&dir).expect("registry");
+        let now = crate::unix_ms_now();
+        insert(&registry, "job-a", now);
+        registry
+            .apply(Transition {
+                job_id: "job-a".to_string(),
+                expected_fencing_token: None,
+                bump_fencing_token: true,
+                state: JobState::Working,
+                exit_code: None,
+                failure_class: None,
+                incident_receipt_path: None,
+                settle: false,
+                event_kind: "working".to_string(),
+                event_payload_json: "{}".to_string(),
+                now_ms: now + 1,
+                allow_terminal: false,
+            })
+            .expect("transition");
+
+        let own = registry
+            .attach_events_for(0, 100, Some("s1"))
+            .expect("own page");
+        assert!(!own.events.is_empty());
+        assert!(own.events.iter().all(|event| event.job_id == "job-a"));
+        assert_eq!(own.latest_seq, own.events.last().map(|event| event.seq));
+
+        let foreign = registry
+            .attach_events_for(0, 100, Some("s2"))
+            .expect("foreign page");
+        assert!(foreign.events.is_empty(), "a foreign session sees no events");
+        assert_eq!(foreign.earliest_seq, None);
+        assert_eq!(foreign.latest_seq, None);
+
+        let unscoped = registry.attach_events(0, 100).expect("operator page");
+        assert_eq!(
+            unscoped.events.len(),
+            own.events.len(),
+            "the two-argument form stays unscoped"
+        );
         registry.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
