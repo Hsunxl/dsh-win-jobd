@@ -3,6 +3,7 @@
 > Anchored on **Discussion #9515** (*Windows tool call hangs forever*) and **Discussion #1204** (*background jobs are in-memory*).
 > Verified against `deepseek-ai/deepseek-harness` `master` at `0.3.0-rc.2` (`5cbf6b8`, 2026-12-14).
 > Re-checked 2026-12-15 against the installed `0.3.0-rc.2` packages: the redlines in §2 still hold, and the new experimental terminal bundle/timeline do not close them (§1a).
+> Totals refreshed 2026-12-16 after the wave-5 integration: 338 Rust / 164 Node / 12 gates.
 > Companion project: `dsh-win-jobd` — *out-of-process Windows Job custody, kernel stall attribution, and provable quiescence*.
 
 ## 1. The gap that is still open
@@ -90,9 +91,9 @@ Other upstream `win32-process` gaps verified on `master` (`5cbf6b8`):
    - Graceful stage: `CTRL_BREAK_EVENT` for pipe children (child shares the daemon's console via `windowsHide`, never detached); `0x03` ConPTY input for ConPTY children (HPCON passed by value, null std handles, no `CREATE_NEW_PROCESS_GROUP`).
    - Sweep-and-Gate: enumerate and retain member `PROCESS_SYNCHRONIZE` handles via `JobObjectBasicProcessIdList` before `ActiveProcessLimit = 0` + `TerminateJobObject`; wait for `ActiveProcesses == 0` **and** all retained process handles to signal. IOCP `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` is a wakeup hint only (not guaranteed delivery, and observed to fire before member EPROCESS rundown).
    - Output hard quota (`output_bytes_cap`) and `FILE_SHARE_READ | WRITE | DELETE` log sink so a trapped writer cannot pin the working directory.
-5. **Verified Windows 11 behavior (`10.0.26300.10251`, `--release`, 1.2 MB binary):**
-   - Rust unit/integration tests: 250 passed; adapter Node tests: 104 passed.
-   - Nine live gates (`tools/run-gates.mjs`) all PASS, including 50 concurrent `git status` + 2 long jobs with 0 EOF hangs (broker handle delta 0), crash -> reattach -> reconcile -> stop (`ActiveProcesses == 0`), 16 MiB output quota self-stop, 3-level tree stop -> immediate `remove_dir_all` (2-3 ms), live ConPTY RPC + `0x03` stop, silent CPU worker auto-renew across 5 renewals, stale watchdog verdict `-32009`, and push `monitor_job` wakeup under 5 ms.
+5. **Verified Windows 11 behavior (`10.0.26300.10251`, `--release`, 1,369,088 B binary):**
+   - Rust unit/integration tests: 338 passed / 0 failed (43 test targets); adapter Node tests: 164 passed / 0 failed.
+   - Twelve live gates (`tools/run-gates.mjs`, G1–G12) all PASS, including 50 concurrent `git status` + 2 long jobs with 0 EOF hangs (server handle delta 1), crash -> reattach -> reconcile -> stop (`ActiveProcesses == 0`), 16 MiB output quota self-stop, 3-level tree stop -> immediate `remove_dir_all` (2 ms), live ConPTY RPC + `0x03` stop, silent CPU worker auto-renew across 5 renewals, stale watchdog verdict `-32009`, push `monitor_job` wakeup (0 ms measured), 120/120 immediate exits reporting exit 0 (G9), exact-once event paging/replay (G10), check-in timers/grace/probes (G11), and WCT rotation with a later-batch deadlock escalated exactly once (G12).
 
 ### Suggested minimal upstream changes (optional, complementary)
 
