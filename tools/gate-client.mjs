@@ -47,6 +47,7 @@ export const GATES = [
   'G7_STALL_WATCHDOG_FENCING_CAS',
   'G8_LIVELOCK_AND_PUSH_MONITOR',
   'G9_EXIT_CODE_CUSTODY',
+  'G10_EVENT_STREAM_INTEGRITY',
 ];
 /**
  * Per-gate start-up flags, exactly as docs/WAVE2_CONTRACT.md section 4 spells them.
@@ -59,6 +60,7 @@ export const GATE_LAUNCH_ARGS = {
   G6_QUIET_CPU_AUTO_RENEW: ['--lease-ms', '400', '--probe-interval-ms', '150'],
   G7_STALL_WATCHDOG_FENCING_CAS: ['--lease-ms', '400', '--probe-interval-ms', '150'],
   G8_LIVELOCK_AND_PUSH_MONITOR: ['--probe-interval-ms', '150'],
+  G10_EVENT_STREAM_INTEGRITY: ['--lease-ms', '400', '--probe-interval-ms', '150'],
 };
 
 /**
@@ -82,6 +84,7 @@ export const GATE_BUDGET_MS = {
   G7_STALL_WATCHDOG_FENCING_CAS: 120000,
   G8_LIVELOCK_AND_PUSH_MONITOR: 150000,
   G9_EXIT_CODE_CUSTODY: 120000,
+  G10_EVENT_STREAM_INTEGRITY: 120000,
 };
 
 // ---------------------------------------------------------------- errors ---
@@ -1678,6 +1681,462 @@ async function gateG9(ctx) {
   return resultOf(checks, exit0Total + '/' + total + ' immediate exits reported exit 0', samples);
 }
 
+// --------------------------------------------------------------- gate 10 ---
+
+/**
+ * A paging reader for `attach_events` that enforces the replay contract on every page.
+ *
+ * `seq` is an append-only 1-based integer: each page must continue at exactly `cursor + 1`,
+ * carry at most the requested limit, and expose well-formed event rows. A hole, a duplicate,
+ * an out-of-order event or a malformed payload fails the gate instead of being smoothed over.
+ * @param {number} sinceSeq - first cursor to resume from (-1 or 0 both mean "from the start").
+ */
+function newEventReader(sinceSeq) {
+  return {
+    cursor: sinceSeq,
+    events: [],
+    pages: 0,
+    /**
+     * Fetch one page and validate it.
+     * @param {any} client - connected GateClient.
+     * @param {number} limit - requested page bound; the server clamps 0 up to one event.
+     * @returns {Promise<number>} events on this page.
+     */
+    async pump(client, limit) {
+      const reply = await client.attachEvents(this.cursor, { limit, timeoutMs: 10000 });
+      const events = reply && Array.isArray(reply.events) ? reply.events : null;
+      if (events === null) throw new GateError('event_stream_violation', 'attach_events reply carries no events[]: ' + safeJson(reply, 300));
+      if (events.length > Math.max(1, limit)) {
+        throw new GateError('event_stream_violation', 'attach_events returned ' + events.length + ' events for limit ' + limit);
+      }
+      if (events.length > 0) this.pages += 1;
+      for (const event of events) {
+        const expected = this.cursor < 0 ? 1 : this.cursor + 1;
+        if (!event || event.seq !== expected) {
+          throw new GateError('event_stream_violation', 'attach_events(since_seq=' + this.cursor + ') returned seq ' + String(event && event.seq) + ', expected ' + expected);
+        }
+        if (!Number.isSafeInteger(event.ts_ms) || event.ts_ms <= 0) {
+          throw new GateError('event_stream_violation', 'event seq=' + event.seq + ' has no usable ts_ms: ' + safeJson(event.ts_ms, 60));
+        }
+        if (!Number.isSafeInteger(event.fencing_token) || event.fencing_token < 1) {
+          throw new GateError('event_stream_violation', 'event seq=' + event.seq + ' has no fencing_token: ' + safeJson(event.fencing_token, 60));
+        }
+        if (typeof event.job_id !== 'string' || event.job_id.length === 0) {
+          throw new GateError('event_stream_violation', 'event seq=' + event.seq + ' has no job_id');
+        }
+        if (typeof event.kind !== 'string' || event.kind.length === 0) {
+          throw new GateError('event_stream_violation', 'event seq=' + event.seq + ' has no kind');
+        }
+        if (typeof event.payload_json !== 'string') {
+          throw new GateError('event_stream_violation', 'event seq=' + event.seq + ' has no payload_json string');
+        }
+        try {
+          JSON.parse(event.payload_json);
+        } catch (err) {
+          throw new GateError('event_stream_violation', 'event seq=' + event.seq + ' payload_json is not JSON: ' + describeError(err));
+        }
+        this.cursor = event.seq;
+        this.events.push(event);
+      }
+      return events.length;
+    },
+    /** Page until the daemon returns an empty page. */
+    async drain(client, limit) {
+      for (;;) {
+        const count = await this.pump(client, limit);
+        if (count === 0) return;
+      }
+    },
+    /** Page until `predicate(events)` holds or the deadline passes; returns the final predicate value. */
+    async waitFor(client, limit, deadlineMs, predicate) {
+      for (;;) {
+        if (predicate(this.events)) return true;
+        const count = await this.pump(client, limit);
+        if (count > 0) continue;
+        if (Date.now() >= deadlineMs) return predicate(this.events);
+        await sleep(20);
+      }
+    },
+  };
+}
+
+/** Compare two event rows on the fields the wire contract fixes; returns a mismatch description or null. */
+function eventMismatch(left, right) {
+  if (!left || !right) return 'missing event row';
+  for (const field of ['seq', 'job_id', 'ts_ms', 'fencing_token', 'kind', 'payload_json']) {
+    if (left[field] !== right[field]) {
+      return 'seq=' + String(left.seq) + ' field ' + field + ': ' + safeJson(left[field], 160) + ' != ' + safeJson(right[field], 160);
+    }
+  }
+  return null;
+}
+
+/** Compare two complete histories field by field; returns the first mismatch or null when identical. */
+function historyMismatch(left, right) {
+  if (left.length !== right.length) return 'length ' + left.length + ' != ' + right.length;
+  for (let index = 0; index < left.length; index += 1) {
+    const mismatch = eventMismatch(left[index], right[index]);
+    if (mismatch !== null) return 'index ' + index + ': ' + mismatch;
+  }
+  return null;
+}
+
+/** Parsed payload of an event row, or {} when the stored JSON cannot be parsed. */
+function eventPayload(event) {
+  try {
+    return JSON.parse(event.payload_json || '{}');
+  } catch (err) {
+    return {};
+  }
+}
+
+/** Events of one kind, optionally restricted to one job. */
+function eventsOfKind(events, kind, jobId) {
+  return events.filter((event) => event.kind === kind && (jobId === undefined || event.job_id === jobId));
+}
+
+/** Count events by kind. */
+function eventKindCounts(events) {
+  const counts = {};
+  for (const event of events) counts[event.kind] = (counts[event.kind] || 0) + 1;
+  return counts;
+}
+
+/** Compact event rows for samples so the JSON report stays readable. */
+function sampleEventRows(events) {
+  return events.slice(0, 200).map((event) => ({
+    seq: event.seq,
+    job: String(event.job_id).slice(0, 8),
+    kind: event.kind,
+    ts_ms: event.ts_ms,
+    token: event.fencing_token,
+  }));
+}
+
+/**
+ * Run one fencing-token CAS call against a job, re-reading the row and retrying on -32009.
+ *
+ * The probe loop bumps the token whenever it renews a quiet job, so a token read before a
+ * client call can already be stale by the time the call lands; -32009 carries the current
+ * token and the gate retries with it, exactly like a real client would.
+ * @param {any} ctx - gate context.
+ * @param {string} jobId - job the call applies to.
+ * @param {(token: number) => Promise<any>} invoke - sends the RPC with a fresh token.
+ * @param {number} attempts - maximum attempts.
+ */
+async function casWithFreshToken(ctx, jobId, invoke, attempts = 5) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    const row = await jobRow(ctx, jobId);
+    const token = row !== null && Number.isSafeInteger(row.fencing_token) ? row.fencing_token : null;
+    if (token === null) return { ok: false, attempts: attempt, token: null, error: 'job row ' + jobId + ' missing from list_jobs' };
+    try {
+      const result = await invoke(token);
+      return { ok: true, attempts: attempt, token, state: row.state, result };
+    } catch (err) {
+      lastError = err;
+      if (err.rpcCode !== -32009) return { ok: false, attempts: attempt, token, state: row.state, error: describeError(err) };
+    }
+  }
+  return { ok: false, attempts, token: null, error: lastError === null ? 'no attempt made' : describeError(lastError) };
+}
+
+/**
+ * G10: the registry event stream is an exact, ordered, replayable log.
+ *
+ * The daemon runs with a short lease and fast probe (`--lease-ms 400 --probe-interval-ms 150`)
+ * so the real probe and watchdog write their own event kinds within seconds; the gate never
+ * renews the sleeper it wants to expire. Three phases with a paging reader (limit 2) cover the
+ * contract:
+ *
+ * A. a prompt job that the probe flags `input_required`, a quick `cmd /c exit 0` job, one client
+ *    `renew_lease` (`lease_renewed`), one `NUDGE_FOREGROUND` verdict (`foreground_nudge`) and one
+ *    `remove_job` (`removed`);
+ * B. a quiet sleeper is started, then the only connection is closed. While no client is connected
+ *    the lease expires and the watchdog escalates; the next connection resumes from the recorded
+ *    cursor and must see `lease_expired` and `watchdog_escalation` first and in order;
+ * C. three fresh connections start nine `cmd /c exit 0` jobs concurrently while the reader keeps
+ *    paging, then both quiet jobs are force-stopped (`stopping` + `settled`).
+ *
+ * Every page must continue at cursor + 1 without holes, duplicates, out-of-order rows or
+ * malformed payloads, and a full replay from `since_seq = -1` / `0` must equal the merged paged
+ * history field for field.
+ */
+async function gateG10(ctx) {
+  const checks = [];
+  const samples = [];
+  const startedAt = Date.now();
+  const cwd = path.join(ctx.tmpRoot, 'g10-cwd');
+  fs.mkdirSync(cwd, { recursive: true });
+  const pageLimit = 2;
+  const replayLimit = 5;
+  const promptScript = "console.log('Password:'); setTimeout(function () {}, 30000)";
+  const quickParams = (label) => jobParams(ctx, {
+    command: 'cmd /c exit 0',
+    cwd,
+    done_condition: 'process.exit==0',
+    log_path: path.join(ctx.logsDir, 'g10-' + label + '.log'),
+    lease_ms: 60000,
+    output_bytes_cap: 65536,
+  });
+  const quietParams = (label, command, leaseMs) => jobParams(ctx, {
+    command,
+    cwd,
+    done_condition: 'manual',
+    log_path: path.join(ctx.logsDir, 'g10-' + label + '.log'),
+    lease_ms: leaseMs,
+    output_bytes_cap: 1048576,
+  });
+
+  let violation = null;
+  let extraClients = [];
+  let eventCount = 0;
+  let pageCount = 0;
+  let offlineCount = null;
+  const reader = newEventReader(0);
+  try {
+    // ---- Phase A: real event kinds, client CAS calls and paged replay ----------------------
+    const prompt = await ctx.client.startJob(quietParams('prompt', 'node -e "' + promptScript + '"', 400), { timeoutMs: 25000 });
+    const quick = await ctx.client.startJob(quickParams('quick'), { timeoutMs: 25000 });
+    await reader.waitFor(ctx.client, pageLimit, Date.now() + 15000, (events) =>
+      eventsOfKind(events, 'settled', quick.job_id).length > 0
+      && eventsOfKind(events, 'input_required', prompt.job_id).length > 0);
+
+    // Both client CAS calls are read-modify-write against the live row: the token is re-read on
+    // -32009 so a probe renewal that lands first is a retry, not a failure.
+    const renewed = await casWithFreshToken(ctx, prompt.job_id,
+      (token) => ctx.client.renewLease(prompt.job_id, token, 60000, { timeoutMs: 10000 }));
+    pushCheck(checks, 'renew_lease_committed', renewed.ok === true && renewed.result.fencing_token === renewed.token + 1,
+      renewed.ok ? { token_before: renewed.token, fencing_token: renewed.result.fencing_token, lease_expires_at_ms: renewed.result.lease_expires_at_ms } : renewed.error);
+    const nudged = await casWithFreshToken(ctx, prompt.job_id,
+      (token) => ctx.client.applyWatchdogVerdict(prompt.job_id, {
+        expectedFencingToken: token,
+        verdict: 'NUDGE_FOREGROUND',
+        reason: 'gate G10 foreground nudge',
+        timeoutMs: 15000,
+      }));
+    // NUDGE_FOREGROUND bumps the token but leaves the row state untouched; the reply is from the
+    // same CAS attempt, so its state must equal the row state that attempt read.
+    pushCheck(checks, 'nudge_verdict_committed', nudged.ok === true && nudged.result.state === nudged.state,
+      nudged.ok ? { state: nudged.result.state, row_state: nudged.state, fencing_token: nudged.result.fencing_token } : nudged.error);
+    let removed = null;
+    try {
+      removed = await ctx.client.removeJob(quick.job_id, { timeoutMs: 10000 });
+    } catch (err) {
+      removed = { error: describeError(err) };
+    }
+    pushCheck(checks, 'quick_job_removed', removed !== null && removed.error === undefined,
+      removed !== null && removed.error === undefined ? { job_id: quick.job_id, removed: removed.removed } : removed);
+
+    const phaseAKinds = ['registered', 'working', 'settled', 'input_required', 'lease_renewed', 'foreground_nudge', 'removed'];
+    await reader.waitFor(ctx.client, pageLimit, Date.now() + 20000,
+      (events) => phaseAKinds.every((kind) => eventsOfKind(events, kind).length > 0));
+    await reader.drain(ctx.client, pageLimit);
+    const phaseA = reader.events.slice();
+    const phaseAMissing = phaseAKinds.filter((kind) => eventsOfKind(phaseA, kind).length === 0);
+    pushCheck(checks, 'phase_a_event_kinds_observed', phaseAMissing.length === 0,
+      phaseAMissing.length === 0 ? eventKindCounts(phaseA) : { missing: phaseAMissing, observed: eventKindCounts(phaseA) });
+    const quickSettled = eventsOfKind(phaseA, 'settled', quick.job_id);
+    pushCheck(checks, 'quick_settled_reports_exit_zero', quickSettled.length === 1 && eventPayload(quickSettled[0]).exit_code === 0,
+      quickSettled.map((event) => eventPayload(event)));
+    const pagesPhaseA = reader.pages;
+    samples.push({ step: 'phase_a', events: phaseA.length, pages: pagesPhaseA, kinds: eventKindCounts(phaseA) });
+
+    // ---- Phase B: no client connected, events keep landing, resume from the cursor ----------
+    const sleeper = await ctx.client.startJob(quietParams('sleeper', 'node -e "setTimeout(function () {}, 30000)"', 400), { timeoutMs: 25000 });
+    await reader.drain(ctx.client, pageLimit);
+    const disconnectCursor = reader.cursor;
+    const disconnectedAtMs = Date.now();
+    await ctx.client.close();
+    // The quiet job spends its bounded heartbeat budget (auto_renewed + lease_expired pairs) and
+    // then one watchdog_escalation; that whole sequence must land with no client connected.
+    await sleep(6500);
+    const reconnected = await ctx.reconnect();
+    const reconnectedAtMs = Date.now();
+
+    const resumeReader = newEventReader(disconnectCursor);
+    await resumeReader.waitFor(reconnected, pageLimit, Date.now() + 10000, (events) =>
+      eventsOfKind(events, 'lease_expired', sleeper.job_id).length > 0
+      && eventsOfKind(events, 'watchdog_escalation', sleeper.job_id).length > 0);
+    await resumeReader.drain(reconnected, pageLimit);
+    const resumed = resumeReader.events.slice();
+    offlineCount = resumed.length;
+    const pagesPhaseB = resumeReader.pages;
+    const firstResumedSeq = resumed.length === 0 ? null : resumed[0].seq;
+    pushCheck(checks, 'resume_starts_at_cursor_plus_one', firstResumedSeq === disconnectCursor + 1,
+      { disconnect_cursor: disconnectCursor, first_resumed_seq: firstResumedSeq });
+    // The bounded heartbeat budget makes the lease expire more than once before the stall is
+    // escalated, so `lease_expired` may repeat; the escalation evidence event is exactly-once.
+    // At least one expiry must be stamped inside the no-client window; the escalation is one
+    // event in the resumed stream whether it landed before or just after the reconnect.
+    const inGap = (event) => event.ts_ms >= disconnectedAtMs - 50 && event.ts_ms <= reconnectedAtMs + 50;
+    const offlineExpired = eventsOfKind(resumed, 'lease_expired', sleeper.job_id);
+    const offlineEscalated = eventsOfKind(resumed, 'watchdog_escalation', sleeper.job_id);
+    const expiredInGap = offlineExpired.filter(inGap);
+    pushCheck(checks, 'offline_lease_expired_replayed_from_cursor', expiredInGap.length >= 1,
+      { disconnected_at_ms: disconnectedAtMs, reconnected_at_ms: reconnectedAtMs, in_gap: expiredInGap.map((event) => ({ seq: event.seq, ts_ms: event.ts_ms })) });
+    pushCheck(checks, 'offline_watchdog_escalation_replayed_exactly_once', offlineEscalated.length === 1,
+      { watchdog_escalation: offlineEscalated.map((event) => ({ seq: event.seq, ts_ms: event.ts_ms })), in_gap: offlineEscalated.filter(inGap).length });
+    samples.push({
+      step: 'offline_window',
+      disconnected_at_ms: disconnectedAtMs,
+      reconnected_at_ms: reconnectedAtMs,
+      window_ms: reconnectedAtMs - disconnectedAtMs,
+      disconnect_cursor: disconnectCursor,
+      first_resumed_seq: firstResumedSeq,
+      resumed_events: resumed.length,
+      resumed_kinds: eventKindCounts(resumed),
+      lease_expired_in_gap: expiredInGap.length,
+      escalation_in_gap: offlineEscalated.filter(inGap).length === 1,
+    });
+
+    // ---- Phase C: concurrent appends from several connections while the reader pages --------
+    const writers = 3;
+    const perWriter = 3;
+    const writerClients = [];
+    extraClients = writerClients;
+    for (let index = 0; index < writers; index += 1) {
+      writerClients.push(await connect({
+        pipe: ctx.handle.pipe,
+        token: ctx.handle.token,
+        clientName: 'dsh-gates/' + ctx.name + '-writer-' + index,
+        timeoutMs: 20000,
+      }));
+    }
+    const startedIds = [];
+    let writerError = null;
+    let writersFinished = false;
+    const resumedBeforeConcurrent = resumeReader.events.length;
+    const pagesBeforeConcurrent = resumeReader.pages;
+    const writeJobs = Promise.all(writerClients.map(async (client, writer) => {
+      for (let index = 0; index < perWriter; index += 1) {
+        try {
+          const job = await client.startJob(quickParams('c-' + writer + '-' + index), { timeoutMs: 25000 });
+          startedIds.push(job.job_id);
+        } catch (err) {
+          writerError = describeError(err);
+        }
+      }
+    })).then(() => { writersFinished = true; }, (err) => { writerError = describeError(err); writersFinished = true; });
+
+    const concurrentDeadline = Date.now() + 30000;
+    while (Date.now() < concurrentDeadline) {
+      await resumeReader.drain(reconnected, pageLimit);
+      const allStarted = startedIds.length === writers * perWriter;
+      const allSettled = allStarted && startedIds.every((jobId) => eventsOfKind(resumeReader.events, 'settled', jobId).length > 0);
+      if (writersFinished && (writerError !== null || allSettled)) break;
+      await sleep(10);
+    }
+    await writeJobs;
+    await resumeReader.drain(reconnected, pageLimit);
+    const concurrentPages = resumeReader.pages - pagesBeforeConcurrent;
+    const concurrentEvents = resumeReader.events.length - resumedBeforeConcurrent;
+    pushCheck(checks, 'concurrent_appends_all_accepted', startedIds.length === writers * perWriter && writerError === null,
+      writerError === null ? startedIds.length + '/' + (writers * perWriter) + ' accepted' : writerError);
+
+    // Force-stop both quiet jobs so `stopping` and their terminal `settled` events join the stream.
+    const pagesBeforeCleanup = resumeReader.pages;
+    const stopPrompt = await ctx.client.stopJob(prompt.job_id, { force: true, reason: 'gate G10 cleanup', timeoutMs: 30000 });
+    const stopSleeper = await ctx.client.stopJob(sleeper.job_id, { force: true, reason: 'gate G10 cleanup', timeoutMs: 30000 });
+    pushCheck(checks, 'live_jobs_stop_cancelled', stopPrompt.state === 'cancelled' && stopSleeper.state === 'cancelled',
+      { prompt: { state: stopPrompt.state, active_processes_after: stopPrompt.active_processes_after }, sleeper: { state: stopSleeper.state, active_processes_after: stopSleeper.active_processes_after } });
+    await resumeReader.waitFor(reconnected, pageLimit, Date.now() + 15000, (events) =>
+      eventsOfKind(events, 'stopping', prompt.job_id).length > 0
+      && eventsOfKind(events, 'settled', prompt.job_id).length > 0
+      && eventsOfKind(events, 'settled', sleeper.job_id).length > 0);
+    await resumeReader.drain(reconnected, pageLimit);
+    const cleanupPages = resumeReader.pages - pagesBeforeCleanup;
+
+    // ---- Whole-stream checks: pagination equals full replay, contiguous 1..=N, causal rows ---
+    const merged = reader.events.concat(resumeReader.events);
+    const replay = newEventReader(-1);
+    await replay.drain(reconnected, replayLimit);
+    eventCount = replay.events.length;
+    pageCount = reader.pages + resumeReader.pages;
+    const mismatch = historyMismatch(merged, replay.events);
+    pushCheck(checks, 'paged_history_equals_full_replay', mismatch === null,
+      mismatch === null ? merged.length + ' events identical' : mismatch);
+    let hole = null;
+    for (let index = 0; index < replay.events.length; index += 1) {
+      if (replay.events[index].seq !== index + 1) {
+        hole = 'index ' + index + ' has seq ' + replay.events[index].seq;
+        break;
+      }
+    }
+    pushCheck(checks, 'seq_is_contiguous_from_one_exactly_once', hole === null, hole === null ? '1..=' + replay.events.length : hole);
+    const replayZero = newEventReader(0);
+    await replayZero.drain(reconnected, replayLimit);
+    const zeroMismatch = historyMismatch(replay.events, replayZero.events);
+    pushCheck(checks, 'since_seq_minus_one_equals_zero', zeroMismatch === null, zeroMismatch === null ? 'identical' : zeroMismatch);
+
+    const lastSeq = replay.events.length === 0 ? 0 : replay.events[replay.events.length - 1].seq;
+    const tail = await reconnected.attachEvents(lastSeq, { limit: 10, timeoutMs: 10000 });
+    pushCheck(checks, 'tail_cursor_returns_empty_page', Array.isArray(tail.events) && tail.events.length === 0,
+      { since_seq: lastSeq, count: tail.events ? tail.events.length : null });
+    const clamped = await reconnected.attachEvents(-1, { limit: 0, timeoutMs: 10000 });
+    pushCheck(checks, 'limit_zero_is_clamped_to_one_event', Array.isArray(clamped.events) && clamped.events.length === 1,
+      { requested_limit: 0, returned: clamped.events ? clamped.events.length : null });
+
+    const requiredKinds = ['registered', 'working', 'settled', 'auto_renewed', 'input_required', 'lease_renewed', 'foreground_nudge', 'removed', 'lease_expired', 'watchdog_escalation', 'stopping'];
+    const missingKinds = requiredKinds.filter((kind) => eventsOfKind(replay.events, kind).length === 0);
+    pushCheck(checks, 'all_event_kinds_observed', missingKinds.length === 0,
+      missingKinds.length === 0 ? eventKindCounts(replay.events) : { missing: missingKinds, observed: eventKindCounts(replay.events) });
+
+    const lifecycleRows = startedIds.map((jobId) => {
+      const registered = eventsOfKind(replay.events, 'registered', jobId);
+      const working = eventsOfKind(replay.events, 'working', jobId);
+      const settled = eventsOfKind(replay.events, 'settled', jobId);
+      const payload = settled.length === 1 ? eventPayload(settled[0]) : {};
+      const ordered = registered.length === 1 && working.length === 1 && settled.length === 1
+        && registered[0].seq < working[0].seq && working[0].seq < settled[0].seq
+        && payload.state === 'completed' && payload.exit_code === 0;
+      return { job_id: jobId, registered: registered.length, working: working.length, settled: settled.length, state: payload.state, exit_code: payload.exit_code, ordered };
+    });
+    const badRows = lifecycleRows.filter((row) => !row.ordered);
+    pushCheck(checks, 'concurrent_jobs_have_one_ordered_lifecycle', startedIds.length === writers * perWriter && badRows.length === 0,
+      badRows.length === 0 ? startedIds.length + ' jobs registered < working < settled(completed, 0)' : badRows.slice(0, 5));
+
+    samples.push({
+      step: 'concurrent',
+      writers,
+      jobs_per_writer: perWriter,
+      jobs: startedIds.length,
+      events_added: concurrentEvents,
+      pages: concurrentPages,
+    });
+    samples.push({
+      step: 'paging',
+      page_limit: pageLimit,
+      replay_limit: replayLimit,
+      phase_a_pages: pagesPhaseA,
+      phase_b_pages: pagesPhaseB,
+      concurrent_pages: concurrentPages,
+      cleanup_pages: cleanupPages,
+      total_pages: pageCount,
+      events: eventCount,
+    });
+    samples.push({
+      step: 'history',
+      count: replay.events.length,
+      last_seq: lastSeq,
+      kinds: eventKindCounts(replay.events),
+      events: sampleEventRows(replay.events),
+    });
+  } catch (err) {
+    violation = describeError(err);
+    samples.push({ step: 'violation', error: violation });
+  } finally {
+    for (const client of extraClients) {
+      try { await client.close(); } catch (err) { /* already gone */ }
+    }
+  }
+
+  pushCheck(checks, 'paged_reads_contiguous_exact_once', violation === null,
+    violation === null ? { pages: pageCount, events: eventCount } : violation);
+  const elapsed = Date.now() - startedAt;
+  pushCheck(checks, 'within_120s_budget', elapsed <= 120000, elapsed + 'ms');
+  return resultOf(checks, 'events=' + eventCount + ' offline=' + String(offlineCount) + ' elapsed=' + elapsed + 'ms', samples);
+}
 const IMPLS = {
   G1_50_CONCURRENT_EOF_BROKER: gateG1,
   G2_CRASH_RECONCILE_STOP: gateG2,
@@ -1688,6 +2147,7 @@ const IMPLS = {
   G7_STALL_WATCHDOG_FENCING_CAS: gateG7,
   G8_LIVELOCK_AND_PUSH_MONITOR: gateG8,
   G9_EXIT_CODE_CUSTODY: gateG9,
+  G10_EVENT_STREAM_INTEGRITY: gateG10,
 };
 
 /** Keep the temp root out of the report so the harness output carries no user path. */

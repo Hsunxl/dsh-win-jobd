@@ -90,46 +90,64 @@ the Job. Inheritance stays off, and the pseudo console is not combined with `PAR
 | Monitor | `monitor_job` wakes on a condvar push: measured 0.90-1.04 ms, G8 watches it beat a competing reader |
 | Adapter | `monitor()`, `writeStdin()`, `applyWatchdogVerdict()`, `watchdogReviewer`; spawns with `windowsHide`, never `detached` |
 
-## Nine gates on the release binary
+## Ten gates on the release binary
 
 `node tools/run-gates.mjs --exe target/release/dsh-win-jobd.exe` on Windows `10.0.26300.10251`:
 
 | Gate | Result | Observed |
 | --- | --- | --- |
-| G1_50_CONCURRENT_EOF_BROKER | PASS 15.6 s | 52 accepted, 50/50 exit 0, broker pid 660, handle delta 8 (limit 8) |
-| G2_CRASH_RECONCILE_STOP | PASS 2.5 s | reattach, `process_seq_matched=true`, `active_after=0` |
-| G3_OUTPUT_QUOTA_BOMB | PASS 40.3 s | peak == final == `16777216` |
-| G4_TREE_IMMEDIATE_RMDIR | PASS 0.5 s | `stop_ms=68`, `rm_ms=3` |
+| G1_50_CONCURRENT_EOF_BROKER | PASS 22.1 s | 52 accepted, 50/50 exit 0, server handle delta 1, broker pid live |
+| G2_CRASH_RECONCILE_STOP | PASS 2.7 s | reattach, `process_seq_matched=true`, `active_after=0` |
+| G3_OUTPUT_QUOTA_BOMB | PASS 38.3 s | peak == final == `16777216` |
+| G4_TREE_IMMEDIATE_RMDIR | PASS 0.5 s | `stop_ms=71`, `rm_ms=1` |
 | G5_CONPTY_LIVE_RPC | PASS 1.5 s | JSON-RPC conpty output, `0x03` stop, `stop_ms=1275` |
-| G6_QUIET_CPU_AUTO_RENEW | PASS 1.9 s | `max_token=6`, `working>suspected_stall>completed` |
-| G7_STALL_WATCHDOG_FENCING_CAS | PASS 1.7 s | stale verdict `-32009`, valid terminate sets `watchdog_terminated` |
-| G8_LIVELOCK_AND_PUSH_MONITOR | PASS 2.5 s | Drain3 livelock escalated, monitor won by 1 ms |
-| G9_EXIT_CODE_CUSTODY | PASS 2.6 s | 2x60 immediate exits, 120/120 exit 0 from the handed handle (fails 0/120 with the handoff disabled) |
+| G6_QUIET_CPU_AUTO_RENEW | PASS 1.9 s | `max_token=4`, `working>suspected_stall>working>suspected_stall>completed` |
+| G7_STALL_WATCHDOG_FENCING_CAS | PASS 3.1 s | stale verdict `-32009`, valid terminate sets `watchdog_terminated` |
+| G8_LIVELOCK_AND_PUSH_MONITOR | PASS 2.7 s | Drain3 livelock escalated, monitor wake 0 ms |
+| G9_EXIT_CODE_CUSTODY | PASS 12.7 s | 2x60 immediate exits, 120/120 exit 0 from the handed handle |
+| G10_EVENT_STREAM_INTEGRITY | PASS 8.7 s | 54 events paged (limit 2), replay identical, offline window replayed once |
 
-Test totals on this tree: 250 Rust (`RUST_TEST_THREADS=2`, see `.cargo/config.toml`), 104 Node.
+Test totals on this tree: 279 Rust (`RUST_TEST_THREADS=2`, see `.cargo/config.toml`), 109 Node.
 
-Wave 3 (in progress). The first item was a real defect found while adding a broker RPC timeout: a
-child that exits before the daemon can open its pid lost its exit code, and the job settled `failed`
-with `exit_code: null` although the child exited 0. The spawn reply now carries a process handle the
-helper duplicated into the caller, which closes the race; `docs/FINDING_EXIT_CODE_OBSERVABILITY.md`
-has the failure mode, the fix and the evidence. Gate G9 (`G9_EXIT_CODE_CUSTODY`) guards it: it sets
-`DSH_JOBD_TEST_OPEN_DELAY_MS=120` so the daemon's pid fallback always runs after a fast child exits —
-120/120 pass with the handoff, 0/120 without it. Next: the broker RPC timeout itself, and the rest of
-the known-limitation list below.
+Wave 3 (complete). Serial first: the exit-code race (`docs/FINDING_EXIT_CODE_OBSERVABILITY.md`, gate G9)
+and a bounded broker round trip (`docs/BROKER_TIMEOUT.md`, write and read share one 5 s budget). Then four
+parallel tasks on disjoint write scopes, integrated and verified together:
+
+- WCT thread walk: Toolhelp thread ids reach the probe loop, at most 8 threads per window through one
+  `WCT_GATE`, only when `silent >= 1`; a real deadlock now escalates with `wct_is_cycle=true`
+  (`docs/WCT_WALK.md`). Along the way `process_ids()` was fixed: the class-3 pid list was read with a
+  4-byte stride on x64.
+- Job nesting: the daemon reports whether it runs inside an outer Job (`job_nesting` in the banner plus
+  one stderr JSON line, policy `warn_continue`, `docs/JOB_NESTING.md`).
+- Event stream: real-daemon verification of `attach_events` (seq continuity, exact-once paging, offline
+  replay on reconnect) became gate G10; it found an adapter bug where `_applyEvent` ignored the event's
+  `fencing_token`, so a healthy job could be marked `failed` locally and leaked in the daemon
+  (`docs/EVENT_STREAM.md`).
+- Broker wedge: a helper that never answers, never reads, or stops after the first ping is cut off at
+  5 s and replaced; the daemon-level test freezes the real helper with `NtSuspendProcess`
+  (`docs/BROKER_TIMEOUT.md`).
+
+Integration totals after wave 3: 279 Rust tests, 109 Node tests, 10/10 gates, privacy 0 hits across 139
+files. Remaining candidates are in `docs/HANDOVER.md` §10.
 
 ## Known limitations (measured, not assumed)
 
-- `WCT` never reports a cycle end to end: no thread id reaches the runtime, so `wct_is_cycle` is
-  always false and `health.wct_note` says so. The rule and the CAS path are unit-tested only.
+- The WCT walk samples at most 8 threads per window (`MAX_WCT_THREADS`), so a cycle held outside that
+  subset is missed; `health.wct_note` reports what was walked (`docs/WCT_WALK.md`).
 - The silent-job heartbeat budget (`SILENT_RENEW_LIMIT = 4` windows) is a reasoned default, not a
   contract constant; it is what keeps an alive-but-silent tree from being escalated immediately.
-- G1's handle delta lands exactly on the contract limit of 8, so there is no margin: any new
-  per-job handle would fail it.
+- G1's handle delta sits at or below the contract limit of 8 with little margin; a new per-job handle
+  can push it over.
+- `job_events` has no retention or cleanup and grows for the life of the state directory
+  (`docs/EVENT_STREAM.md`).
 - `cargo test --workspace` needs a bounded harness (`RUST_TEST_THREADS=2` is pinned in
   `.cargo/config.toml`): concurrent real-process tests otherwise steal each other's console events
   and one of them hangs past 60 s.
-- Broker request/response reads are bounded at 5 s; a missed deadline stops the helper and the next
-  spawn starts a fresh one. The wedged-helper path is unit-tested against a silent pipe peer only: no
-  test wedges a real helper end to end.
-- `broker_is_job_free()` is a self-check, not a guard: if the sidecar itself runs inside a Job the
-  broker joins it and a spawned child would sit in two jobs.
+- The broker control round trip is bounded at 5 s for write and read; a helper that drips bytes without
+  a newline can still stretch the wait. The daemon-level wedge test uses `NtSuspendProcess` (test code
+  only, `docs/BROKER_TIMEOUT.md`).
+- Running the daemon inside an outer Job is reported (`job_nesting`, policy `warn_continue`) but not
+  prevented: the outer job's limits and kill-on-close still cover the daemon, the broker and every child
+  (`docs/JOB_NESTING.md`).
+- `cargo build --release` also builds the test fixtures `broker-sleeper`, `broker-wedged`, `wct-child`
+  and `ffi-sleeper`.

@@ -682,6 +682,11 @@ impl Drop for HandedOff {
 /// a spawn forever.
 const REPLY_BUDGET_MS: u32 = 5_000;
 
+/// Error text shared by every phase of a missed reply budget: callers and docs name one bound.
+fn reply_timeout() -> BrokerError {
+    BrokerError::InvalidRequest("the helper did not answer within the reply budget".to_string())
+}
+
 /// Read one newline-terminated line, giving up once `budget` elapses.
 ///
 /// The control channel is a synchronous byte pipe: a plain read blocks until the peer writes, so the
@@ -710,13 +715,36 @@ fn read_line_within(handle: Handle, budget: Duration) -> Result<String, BrokerEr
             continue;
         }
         if Instant::now() >= deadline {
-            return Err(BrokerError::InvalidRequest(format!(
-                "the helper did not answer within {} ms",
-                budget.as_millis()
-            )));
+            return Err(reply_timeout());
         }
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// Blocking write of one complete line on a synchronous pipe handle.
+///
+/// Runs on its own thread from [`BrokerClient::write_line_within`]; a partial write loops until the
+/// payload is out or the peer closes the pipe.
+fn write_whole_line(handle: Handle, payload: &[u8]) -> Result<(), BrokerError> {
+    let mut written = 0usize;
+    while written < payload.len() {
+        match win_ffi::pipe::write(handle, &payload[written..], None)? {
+            IoStatus::Complete(count) if count > 0 => written += count,
+            IoStatus::Complete(_) | IoStatus::Eof => {
+                return Err(BrokerError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "the helper closed the control pipe",
+                )));
+            }
+            IoStatus::Pending | IoStatus::Aborted => {
+                return Err(BrokerError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "the control pipe write did not complete",
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One pipe spawn: the helper's reply plus the handle it handed to this process.
@@ -857,20 +885,74 @@ impl BrokerClient {
     }
 
     /// Send one line and read exactly one reply line, bounded by [`REPLY_BUDGET_MS`].
+    ///
+    /// The budget covers the whole round trip: a helper that accepted the control pipe and then
+    /// stopped reading blocks the write just as a silent peer blocks the read, so both phases share
+    /// one deadline.
     fn request_line(&mut self, line: &str) -> Result<BrokerReply, BrokerError> {
-        self.stream.write_all(line.as_bytes())?;
-        self.stream.write_all(b"\n")?;
-        self.stream.flush()?;
-        match read_line_within(
-            self.replies.handle(),
-            Duration::from_millis(u64::from(REPLY_BUDGET_MS)),
-        ) {
+        let budget = Duration::from_millis(u64::from(REPLY_BUDGET_MS));
+        let deadline = Instant::now() + budget;
+        let answer = match self.write_line_within(line, deadline) {
+            Ok(()) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                read_line_within(self.replies.handle(), remaining)
+            }
+            Err(error) => Err(error),
+        };
+        match answer {
             Ok(reply) => Ok(serde_json::from_str(reply.trim())?),
             Err(error) => {
                 // A helper that missed the deadline is wedged, not slow: stop it now so the owner
                 // starts a fresh one instead of queueing behind a corpse.
                 let _ = win_ffi::process::terminate_process(self.child.process_handle(), 1);
                 Err(error)
+            }
+        }
+    }
+
+    /// Write one request line, giving up at `deadline`.
+    ///
+    /// The control pipe is a synchronous zero-buffer byte pipe: `WriteFile` blocks until the helper
+    /// reads, so a helper that accepted the pipe and then stopped reading would hold the caller
+    /// forever. The write runs on a short-lived thread against its own non-inheritable duplicate of
+    /// the handle, and the caller waits only until the shared deadline. On expiry the writer is
+    /// detached with its own handle and the caller stops the helper, closing the pipe and releasing
+    /// the thread. The duplicate means a straggling writer can never touch a handle this client has
+    /// already closed.
+    fn write_line_within(&self, line: &str, deadline: Instant) -> Result<(), BrokerError> {
+        let duplicate = win_ffi::process::duplicate_handle(
+            self.stream.handle(),
+            0,
+            sys::DUPLICATE_SAME_ACCESS,
+        )?;
+        let mut payload = Vec::with_capacity(line.len() + 1);
+        payload.extend_from_slice(line.as_bytes());
+        payload.push(b'\n');
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::Builder::new()
+            .name("dsh-broker-write".to_string())
+            .spawn(move || {
+                let result = write_whole_line(duplicate.handle(), &payload);
+                drop(duplicate);
+                let _ = done_tx.send(result);
+            })?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match done_rx.recv_timeout(remaining) {
+            Ok(result) => {
+                let _ = writer.join();
+                result
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // Drop the join handle: the thread owns its duplicate and exits once the caller
+                // stops the helper and the pipe breaks.
+                Err(reply_timeout())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = writer.join();
+                Err(BrokerError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "the control pipe writer exited without reporting",
+                )))
             }
         }
     }

@@ -9,8 +9,8 @@
  * Exit codes: 0 when no gate FAILed, 1 when at least one gate FAILed, 2 on bad arguments.
  * stdout carries the JSON summary only; progress goes to stderr.
  *
- * G1, G4, G5, G6, G7 and G8 need real Windows process, broker, console, or watchdog semantics,
- * so they are auto-skipped when --exe points at the in-memory mock (tools/mock-sidecar.mjs);
+ * G1, G4, G5, G6, G7, G8 and G10 need real Windows process, broker, console, watchdog or event-stream
+ * semantics, so they are auto-skipped when --exe points at the in-memory mock (tools/mock-sidecar.mjs);
  * --force-real overrides that. G2 and G3 still run against the mock because their scenarios are
  * wire-and-orchestration only, and every mock result carries the note that says so.
  */
@@ -25,6 +25,7 @@ const REAL_ONLY = new Set([
   'G6_QUIET_CPU_AUTO_RENEW',
   'G7_STALL_WATCHDOG_FENCING_CAS',
   'G8_LIVELOCK_AND_PUSH_MONITOR',
+  'G10_EVENT_STREAM_INTEGRITY',
 ]);
 const MOCK_NOTE = 'in-memory mock: this run proves the wire protocol + orchestration path only, not kernel process semantics';
 

@@ -11,7 +11,8 @@
 //! - `active:` job information class 1 (`BasicAccounting`) unavailable;
 //! - `root:` the root pid could not be opened, or its handle count is unreadable;
 //! - `ports:` the TCP owner table was unreadable, or the port list was truncated;
-//! - `wct:` the wait-chain walk was skipped for lack of a thread id, or it failed;
+//! - `wct:` the wait-chain probe was skipped (no explicit thread id, no live tree thread, no
+//!   session), or one per-thread query failed;
 //! - `echo:` the sampling process has no console attached to stdin.
 //!
 //! Contract R7/R8: this module only reads kernel state. It never signals, suspends or terminates
@@ -21,6 +22,7 @@
 use jobd_proto::{HealthSample, IoCounters, JobState};
 use win_ffi::job::{self, JobObject};
 use win_ffi::process;
+use win_ffi::snapshot;
 use win_ffi::sys;
 use win_ffi::tcp;
 use win_ffi::wct;
@@ -50,7 +52,9 @@ pub fn sample_tree(job: &JobObject, root_pid: u32, now_ms: i64) -> HealthSample 
 
 /// Sample one job tree and keep the degradation notes.
 ///
-/// No thread id is known for the tree, so the wait-chain probe reports `None` plus a `wct:` note.
+/// No explicit thread id is supplied here, so the wait-chain probe reports `None` plus a `wct:`
+/// note; a caller that wants a cycle verdict for the tree uses [`wct_tree_walk`] (the probe loop
+/// does, after a lost window).
 pub fn sample_tree_with_notes(job: &JobObject, root_pid: u32, now_ms: i64) -> SampleOutcome {
     sample_tree_detailed(job, root_pid, now_ms, None)
 }
@@ -201,6 +205,185 @@ fn sample_wct(root_thread_id: Option<u32>, notes: &mut Vec<String>) -> Option<bo
     }
 }
 
+/// Hard cap on threads queried by one wait-chain tree walk.
+///
+/// A probe window is a fixed budget and every WCT query is serialized process-wide. On this host
+/// one `GetThreadWaitChain` call measures ~16 ms, so eight threads bound one walk at roughly
+/// 130 ms even for a tree with hundreds of threads. Member pids are ordered with the root first
+/// and thread ids ascending inside a process, so the root's first thread is always walked.
+pub const MAX_WCT_THREADS: usize = 8;
+
+/// Wait-chain flags for the tree walk.
+///
+/// `WCT_OUT_OF_PROC_FLAG` lets the walk follow a wait edge into another process (for example a
+/// sibling in the job tree). For a chain that stays inside one process the measured node list is
+/// identical with and without it.
+const WCT_TREE_FLAGS: u32 = wct::WCT_OUT_OF_PROC_FLAG;
+
+/// Result of one bounded wait-chain walk over a job tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WctTreeWalk {
+    /// Live threads found for the job's member pids, before the cap.
+    pub threads_seen: usize,
+    /// Threads actually queried with `GetThreadWaitChain` (`<= MAX_WCT_THREADS`).
+    pub threads_walked: usize,
+    /// Queries that returned an error (thread exited mid-walk, access denied).
+    pub threads_failed: usize,
+    /// `Some(true)` when any queried thread reported a cycle; `Some(false)` when at least one
+    /// answered without a cycle; `None` when nothing was walked or no query answered.
+    pub cycle: Option<bool>,
+    /// One-line diagnostic persisted as the health record's `wct_note`; always starts with `wct:`.
+    pub note: String,
+}
+
+impl WctTreeWalk {
+    /// Nothing was walked; `threads_seen` still reports what enumeration found.
+    fn not_walked(threads_seen: usize, note: String) -> Self {
+        Self {
+            threads_seen,
+            threads_walked: 0,
+            threads_failed: 0,
+            cycle: None,
+            note,
+        }
+    }
+}
+
+/// Walk the wait chains of a bounded, deterministic subset of the live threads in `job`'s tree.
+///
+/// - Member pids come from `JobObjectBasicProcessIdList` (class 3); the root pid is placed first
+///   when it is still a member, the remaining pids follow ascending.
+/// - Thread ids come from one Toolhelp thread snapshot filtered to those pids; no thread handle is
+///   opened and only read-only WCT queries run (contract R7/R8: sampling never signals).
+/// - At most [`MAX_WCT_THREADS`] threads are queried, in one [`wct::WaitChainSession::walk_threads`]
+///   batch, so the process-wide WCT gate is held for the whole walk and no other WCT caller can
+///   interleave (the wrapper is not concurrency-safe on this build, see `win-ffi/PROBES.md`).
+/// - Every failure degrades to `None` plus a `wct:` note; the function never panics and never
+///   hides why no result was produced.
+pub fn wct_tree_walk(job: &JobObject, root_pid: u32) -> WctTreeWalk {
+    let members = match job.process_ids() {
+        Ok(pids) => pids,
+        Err(error) => {
+            return WctTreeWalk::not_walked(
+                0,
+                format!("wct: job member list unavailable: {error}; wait-chain walk skipped"),
+            );
+        }
+    };
+    if members.is_empty() {
+        return WctTreeWalk::not_walked(
+            0,
+            "wct: no live processes in the job tree; wait-chain walk skipped".to_string(),
+        );
+    }
+    let ordered = order_member_pids(root_pid, &members);
+    let threads = snapshot::thread_ids_for_processes(&ordered);
+    if threads.is_empty() {
+        return WctTreeWalk::not_walked(
+            0,
+            format!(
+                "wct: no live threads found for {} job process(es); wait-chain walk skipped",
+                ordered.len()
+            ),
+        );
+    }
+    let threads_seen = threads.len();
+    let walked_slice = &threads[..threads_seen.min(MAX_WCT_THREADS)];
+    let session = match wct::WaitChainSession::open(0) {
+        Ok(session) => session,
+        Err(error) => {
+            return WctTreeWalk::not_walked(
+                threads_seen,
+                format!(
+                    "wct: wait-chain session unavailable: {error}; {} of {threads_seen} thread(s) not walked",
+                    walked_slice.len()
+                ),
+            );
+        }
+    };
+    let results = session.walk_threads(walked_slice, WCT_TREE_FLAGS);
+    let mut answered = 0usize;
+    let mut failed = 0usize;
+    let mut last_error = None;
+    let mut found_cycle = false;
+    for (_, result) in &results {
+        match result {
+            Ok(chain) => {
+                answered += 1;
+                found_cycle |= chain.has_cycle();
+            }
+            Err(error) => {
+                failed += 1;
+                last_error = Some(*error);
+            }
+        }
+    }
+    let threads_walked = results.len();
+    let cycle = if found_cycle {
+        Some(true)
+    } else if answered > 0 {
+        Some(false)
+    } else {
+        None
+    };
+    let note = format_walk_note(
+        ordered.len(),
+        threads_seen,
+        threads_walked,
+        failed,
+        last_error,
+        cycle,
+    );
+    WctTreeWalk {
+        threads_seen,
+        threads_walked,
+        threads_failed: failed,
+        cycle,
+        note,
+    }
+}
+
+/// Order member pids deterministically: the root first when present, then ascending pid.
+fn order_member_pids(root_pid: u32, members: &[u32]) -> Vec<u32> {
+    let mut ordered: Vec<u32> = members.to_vec();
+    ordered.sort_unstable();
+    ordered.dedup();
+    if let Some(index) = ordered.iter().position(|pid| *pid == root_pid) {
+        let root = ordered.remove(index);
+        ordered.insert(0, root);
+    }
+    ordered
+}
+
+/// One-line `wct_note` for a completed walk: counts, cap, failures and the cycle verdict.
+fn format_walk_note(
+    processes: usize,
+    threads_seen: usize,
+    threads_walked: usize,
+    threads_failed: usize,
+    last_error: Option<win_ffi::Win32Error>,
+    cycle: Option<bool>,
+) -> String {
+    let mut note = format!(
+        "wct: walked {threads_walked} of {threads_seen} thread(s) in {processes} process(es)"
+    );
+    if threads_walked < threads_seen {
+        note.push_str(&format!(" (capped at {MAX_WCT_THREADS})"));
+    }
+    if threads_failed > 0 {
+        note.push_str(&format!("; {threads_failed} failed"));
+        if let Some(error) = last_error {
+            note.push_str(&format!(" (last error: {error})"));
+        }
+    }
+    match cycle {
+        Some(true) => note.push_str("; cycle detected"),
+        Some(false) => note.push_str("; no cycle"),
+        None => note.push_str("; no wait-chain result"),
+    }
+    note
+}
+
 /// True when stdin echo is disabled (a likely password prompt).
 ///
 /// Best effort and explicitly scoped: the console input mode is a property of a process's own
@@ -277,5 +460,28 @@ mod tests {
         let sampled = sample_echo(&mut notes);
         assert_eq!(sampled, first);
         assert_eq!(!notes.is_empty(), sampled.is_none());
+    }
+
+    #[test]
+    fn member_pids_order_root_first_then_ascending() {
+        assert_eq!(order_member_pids(40, &[900, 40, 20, 40]), vec![40, 20, 900]);
+        assert_eq!(order_member_pids(7, &[900, 20]), vec![20, 900]);
+        assert!(order_member_pids(1, &[]).is_empty());
+    }
+
+    #[test]
+    fn walk_note_states_counts_cap_failures_and_verdict() {
+        let clean = format_walk_note(1, 2, 2, 0, None, Some(false));
+        assert_eq!(clean, "wct: walked 2 of 2 thread(s) in 1 process(es); no cycle");
+        let capped = format_walk_note(2, 20, MAX_WCT_THREADS, 0, None, Some(true));
+        assert_eq!(
+            capped,
+            format!("wct: walked {MAX_WCT_THREADS} of 20 thread(s) in 2 process(es) (capped at {MAX_WCT_THREADS}); cycle detected")
+        );
+        let failed = format_walk_note(1, 3, 3, 1, Some(win_ffi::Win32Error::from_code(5)), Some(false));
+        assert!(failed.contains("; 1 failed (last error: 5 ("), "{failed}");
+        assert!(failed.ends_with("; no cycle"), "{failed}");
+        let silent = format_walk_note(1, 3, 3, 3, Some(win_ffi::Win32Error::from_code(5)), None);
+        assert!(silent.ends_with("; no wait-chain result"), "{silent}");
     }
 }

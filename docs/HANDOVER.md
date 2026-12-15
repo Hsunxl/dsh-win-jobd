@@ -39,6 +39,9 @@ double death, or proves quiescence. That is the gap this repo fills.
 | Terminate proof | member pids from `JobObjectBasicProcessIdList`, opened `PROCESS_SYNCHRONIZE`, waited | `ActiveProcesses == 0` arrives before member `EPROCESS` rundown; IOCP is a hint, handles are proof |
 | Identity triple | `(pid, process_seq, creation_time)` verified before any signal/sweep | class 92 still answers `STATUS_SUCCESS` on a post-exit open handle, and pids are reused |
 | Exit-code custody | the spawn reply carries a process handle the helper duplicated into the caller | the helper drops its own handle when the reply is written, so a fast child would otherwise take the process object (and its exit code) with it |
+| Bounded control round trip | write and read of one broker request share a single 5 s budget (`REPLY_BUDGET_MS`); a helper that misses it is terminated | the control pipe is a zero-buffer synchronous pipe, so a helper that stops reading blocks the *write*, not just the read |
+| WCT walk | Toolhelp thread enumeration, at most `MAX_WCT_THREADS = 8` threads per window, one `WCT_GATE` per batch, only when `silent >= 1` | `GetThreadWaitChain` is not concurrency-safe on this build and one call costs ~16 ms |
+| Job nesting | the daemon detects at startup whether it runs inside an outer Job: banner carries `job_nesting`, stderr gets one JSON warning, policy `warn_continue` | refusing would break every real-process test on this host, which itself runs in a Job, and the frozen exit-code table has no code for it |
 | Durable custody | SQLite WAL registry, `fencing_token`, lease rows (`crates/dsh-win-jobd/src/registry.rs`) | reconcile after a crash needs state that outlives the host |
 | Quota | 16 MiB log cap enforced while draining | a flooding job must not eat the disk |
 | ConPTY shape | `HPCON` passed **by value** (`cbSize=8`), `STARTF_USESTDHANDLES` with three NULL handles, no `CREATE_NEW_PROCESS_GROUP`/`CREATE_NO_WINDOW` | `&hpc` gives `0xC0000142`; missing null std handles gives a live shell writing to dead handles |
@@ -84,14 +87,15 @@ Two traps worth remembering:
 ## 6. State at handover (verified)
 
 - Repo: `https://github.com/Hsunxl/dsh-win-jobd` (public, `main`), local `D:/A_Whats_DSH/dsh-win-jobd`.
-- HEAD `7705f90`; remote `main` identical; working tree clean.
-- Rust 251 passed / 0 failed; adapter 104 pass / 0 fail.
-- Release binary 1,201,664 B; G1–G9 9 pass / 0 fail on that binary.
-- Privacy: 0 hits in the tree (126 files), 0 hits in full history, 0 tracked build artefacts.
+- HEAD `e523cfd`; remote `main` identical; working tree clean.
+- Rust 279 passed / 0 failed; adapter 109 pass / 0 fail.
+- Release binary 1,241,600 B; G1–G10 10 pass / 0 fail on that binary.
+- Privacy: 0 hits in the tree (139 files), 0 hits in full history, 0 tracked build artefacts.
 - Wave history: `dd32600..39291d2` wave 1, `2ddc576..8930277` wave 2, `f4c07dc` rename + redlines +
   #9515 RFC, `eb95c0d` clean-build note, `cbbf8e0` `WinJobdRegistry` rename, `6d98c71` handover,
   `7b4ad73` exit-code finding, `29548b9` exit-code handoff fix + gate G9, `7705f90` bounded broker
-  round trip (5 s deadline + helper replacement).
+  round trip, `c3f59d8` handover refresh, `e523cfd` wave 3 (WCT walk, job nesting, event stream + G10,
+  bounded broker write path).
 
 ## 7. Operations cheat-sheet
 
@@ -99,7 +103,9 @@ Two traps worth remembering:
 binary:   dsh-win-jobd.exe   (--serve | --broker-worker | --version)
 pipe:     \\.\pipe\dsh-win-jobd-v1-<owner_hash>-<profile_hash8>   (override: DSH_JOBD_PIPE)
 state:    %LOCALAPPDATA%\dsh-win-jobd\<profile_hash8>\  (jobd.lock.json, registry.db, postmortems/)
+banner:   {pipe, token?, lock, pid, proto_version, job_nesting:{in_job:bool|null, policy:"warn_continue"}}
 boot:     dsh-win-jobd: sqlite=<ver> (<module>) probe_ms=<n> lease_ms=<n> state_dir=<...> pipe=<...>
+stderr:   boot fingerprint, plus one JSON warning line when the daemon is nested in an outer Job
 flags:    --probe-interval-ms (default 3000, min 50) | --lease-ms (default 15000, min 100)
 calls:    hello, start_job, read_output, query_health, renew_lease, stop_job, list_jobs, remove_job,
           reconcile, attach_events, diagnose_lock, write_stdin, apply_watchdog_verdict, monitor_job
@@ -112,24 +118,29 @@ events:   input_required | watchdog_escalation | foreground_nudge | auto_renewed
 
 ## 8. Known limitations (measured, not assumed)
 
-- WCT never reports a cycle end to end: no thread id reaches the runtime, so `health.wct_is_cycle` is
-  always `false` (`health.wct_note` says so). Rule + CAS path are unit-tested only.
+- The WCT walk is a bounded sample, not a proof: at most 8 threads per window (`MAX_WCT_THREADS`), so a
+  cycle held outside that subset is missed; `health.wct_note` says what was walked (`docs/WCT_WALK.md`).
+  `WCT_OUT_OF_PROC_FLAG` lets a chain cross the job boundary, so a cycle can name a thread outside it.
+  `query_health` still reports the last probe window's walk, it does not walk on demand.
 - `SILENT_RENEW_LIMIT = 4` windows is a reasoned default, not a contract constant.
-- `attach_events` is a replay tail; live push delivery of non-monitor events is not independently
-  tested outside the gates.
-- Broker request/response reads are bounded at 5 s (`REPLY_BUDGET_MS`): a helper that misses the
-  deadline is terminated and `with_broker` starts a fresh one on the next spawn. Unit-tested against a
-  silent pipe peer (`a_silent_peer_times_out_and_a_late_line_still_arrives`); no test yet wedges a real
-  helper end to end.
-- **Fixed** in wave 3: a fast child used to lose its exit code (job settled `failed` with
-  `exit_code: null` although the child exited 0). The spawn reply now hands the caller a duplicated
-  process handle, so the code stays readable; `docs/FINDING_EXIT_CODE_OBSERVABILITY.md` records the
-  failure mode, the fix and the evidence (180/180 immediate-exit jobs, 2x50/50 concurrent ones). Gate
-  G9 keeps it fixed: 120 immediate exits must all report exit 0, and the gate fails 0/120 the moment
-  the handoff is disabled, because it launches the daemon with `DSH_JOBD_TEST_OPEN_DELAY_MS=120` so
-  the pid fallback always runs too late.
-- `broker_is_job_free()` is a self-check, not a guard: if the daemon itself runs inside a Job, the
-  broker joins it and a child would sit in two jobs.
+- `job_events` has no retention or cleanup: the table grows with every job for the life of the state
+  directory. `attach_events` is a replay tail; the adapter's event subscription is what makes delivery
+  live (`docs/EVENT_STREAM.md`).
+- The broker control round trip is bounded at 5 s for write *and* read, but a helper that keeps dripping
+  bytes without a newline can still stretch the wait; connection setup has a 10 s bound of its own
+  (`docs/BROKER_TIMEOUT.md`). The daemon-level wedge test freezes the helper with `NtSuspendProcess`,
+  an undocumented export used only by tests.
+- Running the daemon inside an outer Job is detected and reported (`job_nesting` in the banner, one
+  stderr JSON warning, policy `warn_continue`, `docs/JOB_NESTING.md`); the outer job's kill-on-close and
+  limits still apply to the daemon, the broker and every child, and an outer kill leaves rows for the
+  next startup's `reconcile`.
+- **Fixed** in wave 3: a fast child used to lose its exit code (see above, `docs/FINDING_EXIT_CODE_OBSERVABILITY.md`);
+  `process_ids()` read the class-3 pid list with a 4-byte stride on x64, which returned a spurious `0`
+  pid for every second entry and dropped the tail (`crates/win-ffi/src/job.rs`, tested); the adapter's
+  `_applyEvent` ignored `RegistryEvent.fencing_token`, so a healthy job could be marked `failed` locally
+  after an `auto_renewed` event and then leaked in the daemon (`docs/EVENT_STREAM.md`).
+- `cargo build --release` also builds the fixtures `broker-sleeper`, `broker-wedged`, `wct-child` and
+  `ffi-sleeper`; they are not part of the daemon contract.
 - Every number above is from Windows 11 `10.0.26300.10251`, `x86_64-pc-windows-gnu`, release profile.
 
 ## 9. Open decisions for the owner
@@ -137,22 +148,31 @@ events:   input_required | watchdog_escalation | foreground_nudge | auto_renewed
 1. **Publish the RFC upstream?** `docs/UPSTREAM_DISCUSSION_9515_RFC.md` is reply-ready. Upstream has no
    issues/PRs; the channel is Discussion #9515. Nothing has been posted. Posting is public and
    irreversible, so it stays with the owner.
-2. **Wave 3 scope**, if any: the four items below are the honest backlog, in value order.
+2. **Wave 4 scope**, if any: the remaining candidates are in §10.
 
-## 10. Backlog (wave 3 candidates)
+## 10. Backlog (wave 4 candidates)
 
-1. WCT thread-id plumbing: sample `GetThreadId` for the tree (or let `win-probes` walk threads) so
-   `wct_is_cycle` can actually become true; today the whole rule is dead weight at runtime.
-2. Job-nesting guard: refuse to serve (or warn loudly) when the daemon itself is inside a Job, and
-   document the two-job consequence.
-3. Live push-event test: assert `input_required` / `watchdog_escalation` arrive as pushes rather than
-   only in the replay tail.
+1. WCT escalation gate: `crates/win-probes/src/bin/wct-child.rs deadlock` already produces a real cycle
+   and a manual `--serve` run showed `wct_is_cycle=true` -> `watchdog_escalation` at `suspected_stall`;
+   turn that into a gate (G11) so the escalation path cannot regress silently.
+2. `job_events` retention: the table has no cap or pruning and grows for the life of the state
+   directory; decide a policy and test it.
+3. Adapter event projection edges recorded in `docs/EVENT_STREAM.md` §5: `settled` ignores
+   `payload_json.state/exit_code`, `reconciled` is not treated as a settle event, and `_pumpLoop` polls
+   only while it holds a locally non-terminal job.
+4. Move the WCT walk behind `Backend::sample` (today `probe_loop` calls `win_probes::wct_tree_walk`
+   directly because `HealthSample` carries no notes/flag).
+5. `broker_is_job_free()` is still never called at runtime: the daemon's startup check is the same
+   kernel query and the broker inherits the daemon's Job, so it is equivalent today; revisit if the
+   broker ever gets its own Job.
 
 ## 11. Where the rationale lives
 
 - `README.md` — positioning, Cordis install recipe, measured table.
 - `docs/ARCHITECTURE.md`, `docs/CONTRACT_V1.md`, `docs/INTERFACES.md` — design, wire/DB contract, seams.
 - `docs/GATES.md` — what each gate proves and how it can fail.
-- `docs/PROBES.md` — recorded toolchain/kernel probes (raw-dylib, class 92, ConPTY shape).
+- `docs/PROBES.md` — recorded toolchain/kernel probes (raw-dylib, class 92, ConPTY shape, x64 pid-list layout).
+- `docs/FINDING_EXIT_CODE_OBSERVABILITY.md`, `docs/WCT_WALK.md`, `docs/JOB_NESTING.md`, `docs/EVENT_STREAM.md`,
+  `docs/BROKER_TIMEOUT.md` — the wave-3 findings, designs and evidence.
 - `docs/WAVE2_CONTRACT.md` — the frozen unit split used for the parallel wave.
 - `docs/UPSTREAM_*` — the upstream issue and the #9515 RFC.

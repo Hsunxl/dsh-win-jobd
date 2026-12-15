@@ -31,3 +31,20 @@ or the value.
 exit `0xC0000142` with an empty output pipe; with the value passed directly, plus
 `STARTF_USESTDHANDLES` and three null handles, the child console works (echo captured, `0x03`
 stops the tree). See `crates/win-broker/tests/conpty_live.rs`.
+
+## T4 — `JobObjectBasicProcessIdList` is an array of `ULONG_PTR` on x64
+
+`process_ids()` read the class-3 pid list with a 4-byte stride. On x64 the entries are 8 bytes wide, so
+every second entry decoded as a spurious `0` pid and the tail of the list was dropped: a job with two
+live members reported `[pid, 0]`. Fixed to a `usize` stride; pinned by
+`crates/win-ffi/src/job.rs::tests::process_id_list_lists_every_member_without_padding_zeros`, which
+fails if a member is missing, a zero appears, or a pid repeats.
+
+## T5 — `GetThreadWaitChain` cost and cross-process flags
+
+Measured on this build: one `GetThreadWaitChain` call costs ~15.5–16.7 ms, and the call is not
+concurrency-safe (two threads calling it at once corrupt each other with `ERROR_INVALID_PARAMETER`), so
+`win_ffi::wct` serialises every walk behind one gate and `win-probes` caps a window at 8 threads
+(worst case ~130 ms). Without `WCT_OUT_OF_PROC_FLAG` a chain that leaves the job reports `cycle=false`;
+with the flag the same cross-process cycle closes as `cycle=true`. Same-process chains are identical
+under both flags. See `docs/WCT_WALK.md` and `crates/win-probes/tests/wct_walk.rs`.

@@ -1,4 +1,4 @@
-# Acceptance gates (G1–G9)
+# Acceptance gates (G1–G10)
 
 Driven by `tools/run-gates.mjs` over `tools/gate-client.mjs` (wire client + gate bodies). Protocol under test:
 `crates/jobd-proto/src/types.rs` — u32 LE length prefix + JSON-RPC 2.0 over a named pipe, `hello` with the
@@ -6,7 +6,7 @@ lock-file token (`docs/CONTRACT_V1.md`, `docs/JOBD_CLI.md`). Each gate boots its
 `--state-dir`, parses the one-line stdout banner, drives the scenario, then tears everything down.
 
 ```bash
-node tools/run-gates.mjs --exe <dsh-win-jobd.exe>                     # all nine gates, JSON on stdout
+node tools/run-gates.mjs --exe <dsh-win-jobd.exe>                     # all ten gates, JSON on stdout
 node tools/run-gates.mjs --exe <exe> --only G5_CONPTY_LIVE_RPC --keep    # one gate, scratch tree kept
 node tools/run-gates.mjs --exe "node tools/mock-sidecar.mjs"             # harness self-test, real-only gates SKIP
 node tools/gate-client.mjs G7_STALL_WATCHDOG_FENCING_CAS --exe <exe>      # one gate, single JSON line
@@ -21,11 +21,12 @@ every failing check with its observed value, error code or errno, `checks[]` is 
 
 No gate body mocks a process, a pipe, a Job, or a console. Each one boots the real executable, drives it over the
 real named pipe, and measures real kernel state: exit codes, `ActiveProcesses`, handle counts, directory removal
-errors, console bytes, lease tokens. Where a scenario cannot mean anything without kernel streams, the gate is
-marked real-only and the mock runner SKIPs it instead of pretending:
+errors, console bytes, lease tokens, and the daemon's own registry event log. Where a scenario cannot mean
+anything without kernel streams, the gate is marked real-only and the mock runner SKIPs it instead of pretending:
 `G1_50_CONCURRENT_EOF_BROKER`, `G4_TREE_IMMEDIATE_RMDIR`, `G5_CONPTY_LIVE_RPC`, `G6_QUIET_CPU_AUTO_RENEW`,
-`G7_STALL_WATCHDOG_FENCING_CAS`, `G8_LIVELOCK_AND_PUSH_MONITOR`, `G9_EXIT_CODE_CUSTODY`. `G2` and `G3` still run against the in-memory
-mock for wire-level triage, and every mock result carries the note that it proves the protocol path only.
+`G7_STALL_WATCHDOG_FENCING_CAS`, `G8_LIVELOCK_AND_PUSH_MONITOR`, `G9_EXIT_CODE_CUSTODY`,
+`G10_EVENT_STREAM_INTEGRITY`. `G2` and `G3` still run against the in-memory mock for wire-level triage, and every
+mock result carries the note that it proves the protocol path only.
 
 ## G1_50_CONCURRENT_EOF_BROKER — budget 120 s
 - Scenario: temp `git init` repo; 50 concurrent `start_job "git status"` (env `GIT_OPTIONAL_LOCKS=0`, so git never
@@ -130,10 +131,38 @@ mock for wire-level triage, and every mock result carries the note that it prove
 - Not a proof of speed: without the delay knob the same 120 jobs pass on a build without the handoff, so
   the delay is what turns a scheduling coin flip into a deterministic check.
 
+## G10_EVENT_STREAM_INTEGRITY — budget 120 s
+- Scenario: `--lease-ms 400 --probe-interval-ms 150`; one daemon driven through three phases with a paging
+  `attach_events` reader (`limit 2`). A: a prompt job (`Password:`) the probe flags `input_required` and a quick
+  `cmd /c exit 0` job, plus one `renew_lease` (`lease_renewed`), one `NUDGE_FOREGROUND` verdict
+  (`foreground_nudge`) and one `remove_job` (`removed`). B: a quiet `node -e "setTimeout(...)"` job is started,
+  then the only connection is closed for ~6.5 s: with no client connected the lease expires (the bounded
+  heartbeat budget may make `lease_expired` repeat) and the watchdog escalates once; a new connection resumes
+  from the recorded cursor. C: three fresh connections start nine `cmd /c exit 0` jobs concurrently while the
+  reader keeps paging, then both quiet jobs are force-stopped (`stopping` + `settled`).
+- Pass: every page continues at `cursor + 1` with no hole, duplicate, out-of-order row or malformed payload
+  (`payload_json` parses, `ts_ms > 0`, `fencing_token >= 1`); the merged paged history equals a full replay from
+  `since_seq = -1` (and `0`) field for field, contiguous `1..=N` exactly once; the resume starts at cursor + 1
+  and replays at least one `lease_expired` stamped inside the disconnected window plus exactly one
+  `watchdog_escalation`; `limit 0` returns one event and the tail cursor returns none; `renew_lease` bumps the
+  token by exactly one and `NUDGE_FOREGROUND` leaves the row state unchanged; the nine concurrent jobs each
+  have exactly one `registered < working < settled{state: completed, exit_code: 0}`; all observed kinds
+  (`registered`, `working`, `settled`, `auto_renewed`, `input_required`, `lease_renewed`, `foreground_nudge`,
+  `removed`, `lease_expired`, `watchdog_escalation`, `stopping`) appear; wall clock ≤ 120 s.
+- Observe: `samples[phase_a]`, `samples[offline_window]` (`disconnect_cursor`, `first_resumed_seq`,
+  `resumed_kinds`, `lease_expired_in_gap`, `escalation_in_gap`), `samples[concurrent]`, `samples[paging]`
+  (`phase_a_pages`, `phase_b_pages`, `concurrent_pages`, `cleanup_pages`), `samples[history]` (compact rows
+  `seq`, `job`, `kind`, `ts_ms`, `token`; full payloads omitted).
+- Fails on: a page whose first `seq` is not `cursor + 1`, a duplicate or out-of-order `seq`, a malformed
+  `payload_json`, a resume that skips offline events, no expiry stamped in the no-client window, zero or repeated
+  `watchdog_escalation` events, a concurrent job missing or misordering its lifecycle, or a replay that differs
+  from the paged history. Design notes and the adapter-level tests live in `docs/EVENT_STREAM.md`; the gate is
+  real-only because the mock emits no probe/watchdog/process lifecycle events.
+
 ## Triage
 - `startup_failure: ...` — no banner: `detail` carries `sidecar_stderr` and `sidecar_rc` verbatim.
 - Run the mock first (`--exe "node tools/mock-sidecar.mjs"`): a mock PASS with a real FAIL isolates protocol work
-  from kernel work. The mock has no process semantics, so G1 and G4–G8 are auto-skipped for it (override:
+  from kernel work. The mock has no process semantics, so G1 and G4–G10 are auto-skipped for it (override:
   `--force-real`).
 - `--only G7_STALL_WATCHDOG_FENCING_CAS --keep` keeps the scratch tree and the sidecar `--state-dir`; the real path
   goes to stderr while the JSON report redacts `os.tmpdir()` as `<tmp>`.
@@ -141,19 +170,21 @@ mock for wire-level triage, and every mock result carries the note that it prove
 
 ## Latest real run
 
-`target/release/dsh-win-jobd.exe` at wave-3 HEAD, Windows 11 `10.0.26300.10251`, one run per gate:
+`target/release/dsh-win-jobd.exe` after the wave-3 integration, Windows 11 `10.0.26300.10251`, one run of
+`node tools/run-gates.mjs` (10 gates, 0 fail, 0 skip):
 
 | Gate | Result | Observed |
 | --- | --- | --- |
-| G1 | PASS ~16 s | 52/52 accepted, 50/50 exit 0, no EOF hang, broker pid live, handle delta within bound |
-| G2 | PASS 2.6 s | `process_seq_matched` true, verdict `alive`, stop `cancelled`, `active_processes_after == 0` |
-| G3 | PASS 34.4 s | `peak == final == 16 777 216`, self-settled `cancelled` on quota |
-| G4 | PASS 0.5 s | `stop_ms 69`, `rm_ms 2` after stop returned |
-| G5 | PASS 1.5 s | live console output, `0x03` stop, `stop_ms 1271` |
-| G6 | PASS 1.9 s | lease renewed across the quiet window (`max_token=7`), `working > suspected_stall > completed` |
-| G7 | PASS 1.8 s | stale verdict `-32009`, valid `TERMINATE_AND_POSTMORTEM` -> `watchdog_terminated` |
-| G8 | PASS 2.5 s | `Drain3` livelock escalation, `monitor_job` matched, wake 0 ms |
-| G9 | PASS 2.6 s | 2 x 60 immediate exits, 120/120 report exit 0 (0/120 with the handoff disabled) |
+| G1 | PASS 22.1 s | 9/9 checks, 52/52 accepted, 50/50 exit 0, server handle delta 1, broker pid live |
+| G2 | PASS 2.7 s | 8/8 checks, `process_seq_matched` true, stop `cancelled`, `active_processes_after == 0` |
+| G3 | PASS 38.3 s | 6/6 checks, `peak == final == 16 777 216`, self-settled `cancelled` |
+| G4 | PASS 0.5 s | 5/5 checks, `stop_ms 71`, `rm_ms 1` |
+| G5 | PASS 1.5 s | 4/4 checks, live console output, `0x03` stop, `stop_ms 1275` |
+| G6 | PASS 1.9 s | 5/5 checks, `max_token=4`, `working>suspected_stall>working>suspected_stall>completed` |
+| G7 | PASS 3.1 s | 9/9 checks, stale verdict `-32009`, valid terminate -> `watchdog_terminated` |
+| G8 | PASS 2.7 s | 5/5 checks, `Drain3` livelock escalation, monitor matched, wake 0 ms |
+| G9 | PASS 12.7 s | 2/2 checks, 120/120 immediate exits report exit 0 |
+| G10 | PASS 8.7 s | 19/19 checks, 54 events, offline window replay on reconnect, elapsed 8.5 s |
 
-`G6` and `G7` were the two gates that failed on `HEAD 39291d2`; both pass now that the probe loop renews
+`G6` and `G7` were the two gates that failed on `HEAD 39291d2`; both pass since the probe loop renews
 quiet jobs and records the escalation event.

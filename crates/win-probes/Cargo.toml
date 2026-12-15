@@ -6,3 +6,8 @@ edition.workspace = true
 [dependencies]
 jobd-proto = { path = "../jobd-proto" }
 win-ffi = { path = "../win-ffi" }
+
+# Test child for the wait-chain tree walk: sleep / threads / deadlock / cross-lock modes.
+[[bin]]
+name = "wct-child"
+path = "src/bin/wct-child.rs"

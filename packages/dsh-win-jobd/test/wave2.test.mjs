@@ -10,6 +10,7 @@ import {
   jobSeamUrl,
   queryHealthResult,
   readOutputResult,
+  sleep,
   startJobResult,
   until,
 } from './_fixture.mjs'
@@ -401,5 +402,110 @@ test('adapter: an unknown verdict is refused locally', async () => {
   const id = await startedJob(registry, sidecar)
   await assert.rejects(() => registry.applyWatchdogVerdict(id, { verdict: 'KILL_IT', reason: 'x' }), /watchdog verdict must be one of/)
   assert.equal(sidecar.count('apply_watchdog_verdict'), 0)
+  await stop()
+})
+
+test('adapter: replayed event fencing tokens advance the mirror and never regress', async () => {
+  // The daemon's probe loop bumps the token on every auto_renewed window, and that
+  // payload carries no token; only the top-level RegistryEvent.fencing_token has it.
+  const state = { events: [] }
+  const verdictTokens = []
+  const { sidecar, registry, stop } = await compose(idleHandlers({
+    start_job: () => {
+      // Events exist only once the job has been spawned, as on the real daemon.
+      state.events.push(
+        { seq: 1, job_id: 'sidecar-job-1', ts_ms: 1, fencing_token: 1, kind: 'registered', payload_json: '{"state":"spawning"}' },
+        { seq: 2, job_id: 'sidecar-job-1', ts_ms: 2, fencing_token: 7, kind: 'auto_renewed', payload_json: '{"state":"working"}' },
+      )
+      return startJobResult({ fencing_token: 1 })
+    },
+    attach_events: params => ({ events: state.events.filter(event => event.seq > params.since_seq) }),
+    apply_watchdog_verdict: params => {
+      verdictTokens.push(params.expected_fencing_token)
+      return {
+        job_id: 'sidecar-job-1',
+        verdict: params.verdict,
+        state: 'working',
+        fencing_token: verdictTokens.length === 1 ? 9 : 11,
+      }
+    },
+  }))
+  registry.attachController('test')
+  const id = registry.start({ kind: 'bash', label: 'quiet' })
+  await until(() => sidecar.calls.some(call => call.method === 'attach_events' && call.params.since_seq === 2), {
+    label: 'auto_renewed event applied',
+  })
+  await registry.applyWatchdogVerdict(id, { verdict: 'NUDGE_FOREGROUND', reason: 'from the replayed token' })
+  assert.equal(verdictTokens[0], 7, 'the mirror used the fencing token carried by the auto_renewed event')
+
+  // An event emitted before the verdict reply but replayed after it must not pull the
+  // mirror back: fencing tokens only increase, so the mirror keeps the highest seen.
+  state.events.push({ seq: 3, job_id: 'sidecar-job-1', ts_ms: 3, fencing_token: 6, kind: 'auto_renewed', payload_json: '{"state":"working"}' })
+  await until(() => sidecar.calls.some(call => call.method === 'attach_events' && call.params.since_seq === 3), {
+    label: 'stale replayed event applied',
+  })
+  await registry.applyWatchdogVerdict(id, { verdict: 'NUDGE_FOREGROUND', reason: 'after the replay race' })
+  assert.deepEqual(verdictTokens, [7, 9], 'the verdict reply token 9 wins over the replayed event token 6')
+  await stop()
+})
+
+test('adapter: renew_lease that loses the CAS retries with the current token instead of failing the job', async () => {
+  const renewTokens = []
+  const settled = []
+  const { sidecar, registry, stop } = await compose(idleHandlers({
+    start_job: () => ({ ...startJobResult({ fencing_token: 1 }), lease_expires_at_ms: Date.now() - 1 }),
+    renew_lease: params => {
+      renewTokens.push(params.expected_fencing_token)
+      if (params.expected_fencing_token === 1) {
+        throw new SidecarRpcError(-32009, 'ERR_STALE_FENCING_TOKEN', {
+          method: 'renew_lease',
+          data: { current_fencing_token: 5, state: 'working' },
+        })
+      }
+      return { fencing_token: 6, lease_expires_at_ms: Date.now() + 60_000 }
+    },
+  }))
+  registry.attachController('test')
+  registry.events.subscribe({ owners: 'all' }, event => {
+    if (event.type === 'settled') settled.push(event)
+  })
+  const id = registry.start({ kind: 'bash', label: 'quiet' })
+  await until(() => renewTokens.length >= 2, { label: 'renewal retry' })
+  assert.deepEqual(renewTokens.slice(0, 2), [1, 5], 'the stale CAS reply supplies the token for the retry')
+  await sleep(50)
+  assert.equal(registry.get(id).status, 'running', 'a CAS race with the daemon probe loop must not fail the job')
+  assert.equal(settled.length, 0, 'no settled event is emitted for a healthy job')
+  assert.equal(sidecar.count('renew_lease'), 2, 'the retry succeeds with the fresh token and stops renewing')
+  await stop()
+})
+
+test('adapter: renew_lease refused on a terminal row neither retries nor fails the job', async () => {
+  const renewTokens = []
+  const settled = []
+  let reads = 0
+  const { registry, stop } = await compose(idleHandlers({
+    start_job: () => ({ ...startJobResult({ fencing_token: 1 }), lease_expires_at_ms: Date.now() - 1 }),
+    read_output: () => {
+      reads += 1
+      return reads === 1 ? readOutputResult({ text: '' }) : readOutputResult({ text: '', state: 'completed', exit_code: 0 })
+    },
+    renew_lease: params => {
+      renewTokens.push(params.expected_fencing_token)
+      throw new SidecarRpcError(-32009, 'ERR_STALE_FENCING_TOKEN', {
+        method: 'renew_lease',
+        data: { current_fencing_token: 6, state: 'completed' },
+      })
+    },
+  }))
+  registry.attachController('test')
+  registry.events.subscribe({ owners: 'all' }, event => {
+    if (event.type === 'settled') settled.push(event)
+  })
+  const id = registry.start({ kind: 'bash', label: 'just-finished' })
+  await until(() => registry.get(id).status === 'completed', { label: 'terminal drain settlement' })
+  await sleep(50)
+  assert.deepEqual(renewTokens, [1], 'a terminal row needs no retry and a settled row needs no renewal')
+  assert.equal(settled.length, 1, 'the job settles once, from read_output, as completed')
+  assert.equal(settled[0].job.status, 'completed')
   await stop()
 })

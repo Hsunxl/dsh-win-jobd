@@ -20,5 +20,6 @@ pub use novelty::{
 };
 pub use sample::{
     echo_input_disabled, sample_tree, sample_tree_detailed, sample_tree_with_notes,
-    wct_cycle_for_thread, SampleOutcome, MAX_LISTENING_PORTS,
+    wct_cycle_for_thread, wct_tree_walk, SampleOutcome, WctTreeWalk, MAX_LISTENING_PORTS,
+    MAX_WCT_THREADS,
 };

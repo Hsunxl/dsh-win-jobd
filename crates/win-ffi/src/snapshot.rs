@@ -1,7 +1,8 @@
-//! `CreateToolhelp32Snapshot` process enumeration.
+//! `CreateToolhelp32Snapshot` process and thread enumeration.
 //!
 //! Used by the stop path to learn which pids belong to a job tree, so the sidecar can prove
-//! those process objects are really gone before reporting a stop as settled.
+//! those process objects are really gone before reporting a stop as settled. The thread half
+//! gives the wait-chain probe the live thread ids of a job tree without opening a thread handle.
 
 use crate::errors::{Win32Error, Win32Result};
 use crate::sys::{self, HANDLE};
@@ -9,6 +10,8 @@ use std::mem::size_of;
 
 /// `TH32CS_SNAPPROCESS`.
 pub const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+/// `TH32CS_SNAPTHREAD`.
+pub const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
 /// `INVALID_HANDLE_VALUE`.
 const INVALID_HANDLE_VALUE: HANDLE = HANDLE::INVALID;
 
@@ -46,11 +49,42 @@ impl Default for ProcessEntry32W {
 
 const _: () = assert!(size_of::<ProcessEntry32W>() == 568);
 
+/// `THREADENTRY32` from `tlhelp32.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ThreadEntry32 {
+    pub dw_size: u32,
+    pub cnt_usage: u32,
+    pub th32_thread_id: u32,
+    pub th32_owner_process_id: u32,
+    pub tp_base_pri: i32,
+    pub tp_delta_pri: i32,
+    pub dw_flags: u32,
+}
+
+impl Default for ThreadEntry32 {
+    fn default() -> Self {
+        Self {
+            dw_size: 0,
+            cnt_usage: 0,
+            th32_thread_id: 0,
+            th32_owner_process_id: 0,
+            tp_base_pri: 0,
+            tp_delta_pri: 0,
+            dw_flags: 0,
+        }
+    }
+}
+
+const _: () = assert!(size_of::<ThreadEntry32>() == 28);
+
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" {
     fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> HANDLE;
     fn Process32FirstW(snapshot: HANDLE, entry: *mut ProcessEntry32W) -> i32;
     fn Process32NextW(snapshot: HANDLE, entry: *mut ProcessEntry32W) -> i32;
+    fn Thread32First(snapshot: HANDLE, entry: *mut ThreadEntry32) -> i32;
+    fn Thread32Next(snapshot: HANDLE, entry: *mut ThreadEntry32) -> i32;
     fn CloseHandle(handle: HANDLE) -> i32;
 }
 
@@ -81,6 +115,65 @@ pub fn processes() -> Vec<ProcessRow> {
         CloseHandle(snapshot);
     }
     rows
+}
+
+/// One row of the system thread table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadRow {
+    /// Thread id.
+    pub tid: u32,
+    /// Owning process id.
+    pub owner_pid: u32,
+}
+
+/// Snapshot every thread in the system. Returns an empty vector if the snapshot cannot be taken.
+pub fn threads() -> Vec<ThreadRow> {
+    let mut rows = Vec::with_capacity(512);
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            return rows;
+        }
+        let mut entry = ThreadEntry32 { dw_size: size_of::<ThreadEntry32>() as u32, ..Default::default() };
+        let mut ok = Thread32First(snapshot, &mut entry);
+        while ok != 0 {
+            rows.push(ThreadRow { tid: entry.th32_thread_id, owner_pid: entry.th32_owner_process_id });
+            entry.dw_size = size_of::<ThreadEntry32>() as u32;
+            ok = Thread32Next(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+    }
+    rows
+}
+
+/// Thread ids owned by `process_ids`, ordered by input pid order and then ascending tid.
+///
+/// One `TH32CS_SNAPTHREAD` snapshot is filtered down to the requested owners; no thread handle is
+/// opened. The caller chooses the pid order (the wait-chain walk puts the root first) and only
+/// the listed processes are ever returned. Duplicate pids are ignored, and an empty list yields an
+/// empty result without taking a snapshot.
+pub fn thread_ids_for_processes(process_ids: &[u32]) -> Vec<u32> {
+    let mut wanted: Vec<u32> = Vec::with_capacity(process_ids.len());
+    for pid in process_ids {
+        if !wanted.contains(pid) {
+            wanted.push(*pid);
+        }
+    }
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let rows = threads();
+    let mut ordered = Vec::new();
+    for pid in &wanted {
+        let mut group: Vec<u32> = rows
+            .iter()
+            .filter(|row| row.owner_pid == *pid)
+            .map(|row| row.tid)
+            .collect();
+        group.sort_unstable();
+        ordered.extend(group);
+    }
+    ordered
 }
 
 /// One tree member together with the identity triple read while it was still alive.
@@ -232,6 +325,40 @@ mod tests {
         let rows = processes();
         assert!(!rows.is_empty(), "snapshot should list processes");
         assert!(rows.iter().any(|row| row.pid == std::process::id()), "own pid missing");
+    }
+
+    #[test]
+    fn thread_snapshot_contains_own_threads_and_filters_by_owner() {
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            tid_tx
+                .send(crate::sys::current_thread_id())
+                .expect("send worker tid");
+            let _ = release_rx.recv();
+        });
+        let worker_tid = tid_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker tid");
+        let own_pid = std::process::id();
+        let own_tids = thread_ids_for_processes(&[own_pid]);
+        assert!(own_tids.contains(&crate::sys::current_thread_id()), "current thread missing: {own_tids:?}");
+        assert!(own_tids.contains(&worker_tid), "worker thread missing: {own_tids:?}");
+        assert!(own_tids.windows(2).all(|pair| pair[0] <= pair[1]), "own tids must be sorted: {own_tids:?}");
+        let repeated = thread_ids_for_processes(&[own_pid, own_pid]);
+        assert!(
+            repeated.windows(2).all(|pair| pair[0] < pair[1]),
+            "a repeated pid must not duplicate (or reorder) thread ids: {repeated:?}"
+        );
+        assert!(thread_ids_for_processes(&[]).is_empty());
+        assert!(thread_ids_for_processes(&[u32::MAX]).is_empty());
+        let rows = threads();
+        assert!(
+            rows.iter().any(|row| row.tid == worker_tid && row.owner_pid == own_pid),
+            "raw snapshot must carry the worker thread and its owner"
+        );
+        let _ = release_tx.send(());
+        worker.join().expect("worker joins");
     }
 
     #[test]

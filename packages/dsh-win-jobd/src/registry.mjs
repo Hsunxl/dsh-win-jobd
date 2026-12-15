@@ -31,7 +31,7 @@ import { launchSidecar } from './launch.mjs'
 import { OutputRing } from './ring.mjs'
 import { jobSeam } from './seam.mjs'
 import { PipeTransport } from './transport.mjs'
-import { assertWatchdogVerdict, isWatchdogEventKind, parseEventPayload } from './watchdog.mjs'
+import { assertWatchdogVerdict, isStaleFencingToken, isWatchdogEventKind, parseEventPayload } from './watchdog.mjs'
 
 const { JobRegistry, JobError } = jobSeam
 
@@ -56,6 +56,17 @@ const TERMINAL_SEAM = new Set(['completed', 'killed', 'failed'])
 
 /** Sidecar states that admit no further transition, including `cancelled`. */
 const TERMINAL_SIDECAR = new Set(['completed', 'failed', 'cancelled'])
+
+/**
+ * Attempts one `renew_lease` may spend when the fencing CAS keeps refusing it.
+ *
+ * The daemon's own probe loop auto-renews the lease and bumps `fencing_token` on
+ * every window, so a renewal from this mirror can legitimately lose the CAS to the
+ * daemon itself. Contract §2 says a `-32009` carries the current token and the
+ * caller must retry with it; three attempts tolerate two consecutive probe bumps
+ * before the failure is logged and the next drain tick tries again.
+ */
+const RENEW_ATTEMPTS = 3
 
 /**
  * Project one wire state onto the seam's three-way lifecycle.
@@ -1041,7 +1052,9 @@ export class WinJobdRegistry extends JobRegistry {
       record.progress = Number.isInteger(active) ? `${active} process${active === 1 ? '' : 'es'}` : record.progress
     }
     this._applyWireState(record, read.state, read.exit_code)
-    if (this._leaseExpired(record)) await this._renew(record)
+    // A row that just settled has no lease to extend; renewing it would only earn an
+    // `ERR_STALE_FENCING_TOKEN` or `ERR_INVALID_STATE` for a job that is already done.
+    if (!isTerminalStatus(record.status) && this._leaseExpired(record)) await this._renew(record)
   }
 
   /** Whether the recorded lease is past half its lifetime. */
@@ -1051,21 +1064,57 @@ export class WinJobdRegistry extends JobRegistry {
     return record.leaseExpiresAtMs - Date.now() < leaseMs / 2
   }
 
-  /** Extend one lease under fencing CAS. */
+  /**
+   * Extend one lease under fencing CAS.
+   *
+   * The daemon's probe loop auto-renews the lease and bumps `fencing_token` on every
+   * window, so a renewal from this mirror can race the daemon and be refused with
+   * `ERR_STALE_FENCING_TOKEN`. Contract §2 prescribes the recovery: the error carries
+   * `{ current_fencing_token, state }` and the caller retries with that value. A stale
+   * renewal is never proof the job died (the old code settled a healthy job `failed`
+   * as `lease lost`); a terminal state needs no renewal at all because the next drain
+   * reads it and settles the record from `read_output`.
+   * @param {JobRecord} record - live job whose lease is past half its lifetime.
+   * @returns {Promise<void>} resolves once the lease is extended or the failure was contained.
+   */
   async _renew(record) {
     const client = this._requireClient('renew_lease')
-    try {
-      const renewed = await client.renewLease({
-        job_id: record.sidecarId,
-        expected_fencing_token: record.fencingToken,
-        lease_ms: this._config.leaseMs,
-      })
-      record.fencingToken = renewed.fencing_token
-      record.leaseExpiresAtMs = renewed.lease_expires_at_ms
-    } catch (failure) {
-      this._log(`sidecar jobs: renew_lease for ${record.id} failed: ${this._describe(failure)}`)
-      if (failure instanceof SidecarRpcError && failure.jobCode === 'JOB_OWNER_NOT_LIVE') {
-        this._settle(record, 'failed', `lease lost: ${failure.symbolicName}`, 'producer')
+    for (let attempt = 1; attempt <= RENEW_ATTEMPTS; attempt += 1) {
+      try {
+        const renewed = await client.renewLease({
+          job_id: record.sidecarId,
+          expected_fencing_token: record.fencingToken,
+          lease_ms: this._config.leaseMs,
+        })
+        if (Number.isSafeInteger(renewed?.fencing_token)) {
+          record.fencingToken = Math.max(record.fencingToken, renewed.fencing_token)
+        }
+        if (Number.isSafeInteger(renewed?.lease_expires_at_ms)) {
+          record.leaseExpiresAtMs = renewed.lease_expires_at_ms
+        }
+        return
+      } catch (failure) {
+        if (!(failure instanceof SidecarRpcError) || !isStaleFencingToken(failure)) {
+          this._log(`sidecar jobs: renew_lease for ${record.id} failed: ${this._describe(failure)}`)
+          return
+        }
+        const data = failure.data
+        const current = data?.current_fencing_token
+        if (Number.isSafeInteger(current) && current > 0) {
+          record.fencingToken = Math.max(record.fencingToken, current)
+        }
+        // The row already settled: the next drain picks the terminal state up cleanly.
+        if (typeof data?.state === 'string' && TERMINAL_SIDECAR.has(data.state)) return
+        if (!Number.isSafeInteger(current) || current <= 0) {
+          this._log(`sidecar jobs: renew_lease for ${record.id} lost the CAS without a current token: ${this._describe(failure)}`)
+          return
+        }
+        if (this._closed || isTerminalStatus(record.status)) return
+        if (attempt === RENEW_ATTEMPTS) {
+          this._log(`sidecar jobs: renew_lease for ${record.id} kept losing the CAS after ${attempt} attempts`)
+          return
+        }
+        this._log(`sidecar jobs: renew_lease for ${record.id} lost the CAS; retrying with the current fencing token`)
       }
     }
   }
@@ -1085,7 +1134,7 @@ export class WinJobdRegistry extends JobRegistry {
    * they are relayed verbatim plus a job projection; `settled` keeps mapping onto
    * the settle path it always used. An event whose job left the mirror is dropped
    * rather than re-registered: the mirror is the seam's truth, not the wire's.
-   * @param {{ seq?: number, job_id?: string, kind?: string, payload_json?: string }} event - one replayed event.
+   * @param {{ seq?: number, job_id?: string, ts_ms?: number, fencing_token?: number, kind?: string, payload_json?: string }} event - one replayed event.
    * @returns {void}
    */
   _applyEvent(event) {
@@ -1099,7 +1148,14 @@ export class WinJobdRegistry extends JobRegistry {
     const record = [...this._store.values()].find(candidate => candidate.sidecarId === event?.job_id)
     if (record === undefined) return
     const payload = parseEventPayload(event.payload_json)
-    if (Number.isSafeInteger(payload.fencing_token)) record.fencingToken = payload.fencing_token
+    // `RegistryEvent.fencing_token` is the token at emission time; only some payloads
+    // repeat it and `auto_renewed` (the daemon's lease heartbeat) never does. Fencing
+    // tokens only increase, and a replayed event can arrive after an RPC reply that
+    // already saw a newer token, so the mirror adopts the highest token observed.
+    const eventToken = Number.isSafeInteger(event?.fencing_token) ? event.fencing_token : 0
+    const payloadToken = Number.isSafeInteger(payload.fencing_token) ? payload.fencing_token : 0
+    const observedToken = Math.max(eventToken, payloadToken)
+    if (observedToken > record.fencingToken) record.fencingToken = observedToken
     if (event.kind === 'settled') {
       this._settle(record, record.status === 'stopping' ? 'killed' : 'completed', record.detail, 'producer')
       return

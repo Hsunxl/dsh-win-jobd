@@ -36,7 +36,7 @@ scripts/
   privacy-audit.mjs              tracked-tree privacy scan (0 hits required)
   check-upstream-redlines.mjs    scans a local deepseek-harness checkout for 4 stop-work redlines
 tools/
-  run-gates.mjs                  nine real-Win11-process acceptance gates (G1–G9)
+  run-gates.mjs                  ten real-Win11-process acceptance gates (G1–G10)
   gate-client.mjs / mock-sidecar.mjs
 docs/
   ARCHITECTURE.md, CONTRACT_V1.md, GATES.md, JOBD_CLI.md, UPSTREAM_DISCUSSION_9515_RFC.md, ...
@@ -94,25 +94,26 @@ See `packages/dsh-win-jobd/README.md` for the adapter contract and error project
 
 ## Measured results (Windows 11 `10.0.26300.10251`, release binary)
 
-- Rust tests: **250 passed / 0 failed** (`cargo test --workspace --offline`)
-- Adapter Node tests: **104 passed / 0 failed**
+- Rust tests: **279 passed / 0 failed** (`cargo test --workspace --offline`)
+- Adapter Node tests: **109 passed / 0 failed**
 - Privacy audit: **0 hits** across tracked files; commit authors neutral
-- Acceptance gates (`node tools/run-gates.mjs --exe target/release/dsh-win-jobd.exe`): **9/9 PASS**
+- Acceptance gates (`node tools/run-gates.mjs --exe target/release/dsh-win-jobd.exe`): **10/10 PASS**
 - Exit-code custody: the spawn reply hands the caller a duplicated process handle, so a child that
   exits before its pid could be opened still reports its code. Verified with 180/180 immediate-exit
   jobs and 2x50/50 concurrent `git status` jobs (`docs/FINDING_EXIT_CODE_OBSERVABILITY.md`).
 
 | Gate | Result | Observed |
 | --- | --- | --- |
-| `G1_50_CONCURRENT_EOF_BROKER` | PASS 16.5 s | 52/52 accepted, 50/50 exit 0, 0 EOF hangs, broker handle delta 0 |
-| `G2_CRASH_RECONCILE_STOP` | PASS 2.5 s | killed client, `reconcile` matches `process_seq`, `ActiveProcesses == 0` after stop |
-| `G3_OUTPUT_QUOTA_BOMB` | PASS 34.1 s | log capped at exactly `16,777,216` B; job self-settled `cancelled` |
-| `G4_TREE_IMMEDIATE_RMDIR` | PASS 0.5 s | `stop_ms=71`, `remove_dir_all` in 2 ms, 0 sharing violations |
-| `G5_CONPTY_LIVE_RPC` | PASS 1.5 s | live ConPTY output over RPC, `0x03` stop -> `cancelled` |
-| `G6_QUIET_CPU_AUTO_RENEW` | PASS 1.9 s | silent CPU worker renewed lease (token 6), completed — proves R8 |
-| `G7_STALL_WATCHDOG_FENCING_CAS` | PASS 1.5 s | stale verdict `-32009`; valid `TERMINATE_AND_POSTMORTEM` sets `watchdog_terminated` |
-| `G8_LIVELOCK_AND_PUSH_MONITOR` | PASS 2.6 s | `Drain3` livelock escalation; `monitor_job` regex wakeup < 5 ms |
-| `G9_EXIT_CODE_CUSTODY` | PASS 2.6 s | 2 × 60 immediate exits, 120/120 report exit 0 from the handed process handle |
+| `G1_50_CONCURRENT_EOF_BROKER` | PASS 22.1 s | 52/52 accepted, 50/50 exit 0, 0 EOF hangs, broker pid live, server handle delta 1 |
+| `G2_CRASH_RECONCILE_STOP` | PASS 2.7 s | killed client, `reconcile` matches `process_seq`, `ActiveProcesses == 0` after stop |
+| `G3_OUTPUT_QUOTA_BOMB` | PASS 38.3 s | log capped at exactly `16,777,216` B; job self-settled `cancelled` |
+| `G4_TREE_IMMEDIATE_RMDIR` | PASS 0.5 s | `stop_ms=71`, `remove_dir_all` in 1 ms, 0 sharing violations |
+| `G5_CONPTY_LIVE_RPC` | PASS 1.5 s | live ConPTY output over RPC, `0x03` stop -> `cancelled` (`stop_ms=1275`) |
+| `G6_QUIET_CPU_AUTO_RENEW` | PASS 1.9 s | silent CPU worker renewed its lease (token 4), completed — proves R8 |
+| `G7_STALL_WATCHDOG_FENCING_CAS` | PASS 3.1 s | stale verdict `-32009`; valid `TERMINATE_AND_POSTMORTEM` sets `watchdog_terminated` |
+| `G8_LIVELOCK_AND_PUSH_MONITOR` | PASS 2.7 s | `Drain3` livelock escalation; `monitor_job` regex wakeup 0 ms |
+| `G9_EXIT_CODE_CUSTODY` | PASS 12.7 s | 2 × 60 immediate exits, 120/120 report exit 0 from the handed process handle |
+| `G10_EVENT_STREAM_INTEGRITY` | PASS 8.7 s | 54 events paged (limit 2), full replay identical, offline window replayed once on reconnect |
 
 ## Upstream positioning
 
@@ -120,11 +121,17 @@ See `docs/UPSTREAM_DISCUSSION_9515_RFC.md` for a reply-ready RFC grounded in Dis
 
 ## Known limitations
 
-- WCT is unit-tested and wired, but runtime thread IDs are not yet plumbed through the probe loop, so `health.wct_is_cycle` is currently always `false` (`health.wct_note` says so).
+- The WCT walk is a bounded sample, not a proof: at most 8 threads per window (`MAX_WCT_THREADS`), so a
+  cycle held by a thread outside that subset is missed. `health.wct_note` reports what was walked.
+  See `docs/WCT_WALK.md`.
 - `SILENT_RENEW_LIMIT = 4` windows is an engineering default, not a frozen contract constant.
-- `attach_events` is currently a replay tail; live push delivery of non-monitor events has not been independently tested outside the gates.
-- Helper broker RPC reads are bounded (5 s, `REPLY_BUDGET_MS`); a helper that misses the deadline is
-  killed and replaced on the next spawn. The bound is unit-tested against a silent pipe peer, not yet
-  exercised against a deliberately wedged real helper (see `docs/HANDOVER.md` §9).
-- `broker_is_job_free()` is a self-check, not a guard: if the daemon itself runs inside a Job, the broker joins it.
+- `job_events` has no retention or cleanup: the event log grows with every job for the life of the
+  state directory.
+- The broker control round trip is bounded at 5 s for both write and read; a helper that keeps dripping
+  bytes without a newline can still stretch the wait (`docs/BROKER_TIMEOUT.md`).
+- Running the daemon inside an outer Job is detected and reported (`job_nesting` in the banner plus one
+  stderr warning, policy `warn_continue`); the outer job's limits still apply to the daemon, the broker
+  and every child (`docs/JOB_NESTING.md`).
+- `cargo build --release` also builds the test fixtures `broker-sleeper`, `broker-wedged`, `wct-child`
+  and `ffi-sleeper`; they are not part of the daemon contract.
 - All measurements above are on Windows 11 `10.0.26300.10251`; other Windows builds are unverified.

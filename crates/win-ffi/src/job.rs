@@ -274,19 +274,24 @@ pub fn active_processes(job: Handle) -> Win32Result<u32> {
 
 /// Member pids from `JobObjectBasicProcessIdList` (information class 3).
 ///
+/// Layout on x64: `DWORD NumberOfAssignedProcesses`, `DWORD NumberOfProcessIdsInList`, then an
+/// array of `ULONG_PTR` (`usize`-sized) pids starting at byte 8. Reading the array with a 4-byte
+/// stride turns each entry's high half into a spurious `0` pid and drops the tail.
+///
 /// The list is a snapshot, not a lock: a member can leave between this query and the caller
 /// opening it, so per-pid failures are the caller problem, not a query failure here.
 pub fn process_ids(job: Handle) -> Win32Result<Vec<u32>> {
-    // Layout on x64: DWORD assigned, DWORD in_list, then `in_list` pids starting at byte 8.
-    let mut storage = vec![0u8; 8 + 4 * 4096];
+    let stride = size_of::<usize>();
+    let capacity = 4096usize;
+    let mut storage = vec![0u8; 8 + stride * capacity];
     let _returned = query_info(job, sys::JOB_OBJECT_BASIC_PROCESS_ID_LIST, &mut storage)?;
     let in_list = u32::from_ne_bytes([storage[4], storage[5], storage[6], storage[7]]) as usize;
-    let available = (storage.len() - 8) / 4;
-    let mut pids = Vec::with_capacity(in_list.min(available));
-    for index in 0..in_list.min(available) {
-        let offset = 8 + index * 4;
-        let bytes = [storage[offset], storage[offset + 1], storage[offset + 2], storage[offset + 3]];
-        pids.push(u32::from_ne_bytes(bytes));
+    let mut pids = Vec::with_capacity(in_list.min(capacity));
+    for index in 0..in_list.min(capacity) {
+        let offset = 8 + index * stride;
+        let mut raw = [0u8; size_of::<usize>()];
+        raw.copy_from_slice(&storage[offset..offset + stride]);
+        pids.push(usize::from_ne_bytes(raw) as u32);
     }
     Ok(pids)
  }
@@ -438,5 +443,36 @@ mod tests {
         let first = JobObject::named(&name).expect("first");
         let second = JobObject::named(&name).expect("second");
         assert_ne!(first.handle().raw(), second.handle().raw());
+    }
+
+    #[test]
+    fn process_id_list_lists_every_member_without_padding_zeros() {
+        let job = JobObject::anonymous().expect("job");
+        job.apply_limits(&JobLimits::kill_on_close()).expect("limits");
+        let child = crate::process::spawn_with_attributes(&crate::process::SpawnOptions {
+            command_line: "cmd /c ping -n 8 127.0.0.1 >nul".to_string(),
+            creation_flags: sys::CREATE_NO_WINDOW,
+            job_list: vec![job.handle()],
+            ..Default::default()
+        })
+        .expect("spawn child in the job");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut pids = Vec::new();
+        while std::time::Instant::now() < deadline {
+            pids = job.process_ids().expect("member pids");
+            if pids.contains(&child.pid) && pids.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(pids.contains(&child.pid), "root pid {} missing from {pids:?}", child.pid);
+        assert!(pids.len() >= 2, "a console child drags its console host into the job: {pids:?}");
+        assert!(pids.iter().all(|pid| *pid != 0), "spurious zero pid in {pids:?}");
+        let mut unique = pids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), pids.len(), "duplicate pids in {pids:?}");
+        drop(child);
+        drop(job);
     }
 }

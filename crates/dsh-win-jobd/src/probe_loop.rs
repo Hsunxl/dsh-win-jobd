@@ -8,7 +8,9 @@
 //!   extended and the fencing token bumped (a `suspected_stall` row returns to `working`);
 //! - input required: echo disabled, or an interactive prompt at the end of a silent window;
 //! - escalate: two silent windows past the lease, a Drain3 livelock, or a wait-chain cycle. The
-//!   escalation only marks `suspected_stall` and emits an event: silence never kills (R8).
+//!   escalation only marks `suspected_stall` and emits an event: silence never kills (R8). The
+//!   wait-chain walk is a bounded, serialized Toolhelp -> WCT pass over the job tree's live
+//!   threads and only runs for a job that already lost a window (see [`wct_for_window`]).
 //! - quiet: nothing but the health record moves.
 //!
 //! The thread holds a `Weak<Session>` so an abandoned session is never kept alive by its own probe
@@ -25,6 +27,7 @@ use jobd_proto::{
     InputRequiredEvent, JobState, WatchdogEscalationEvent, EVENT_INPUT_REQUIRED,
     EVENT_WATCHDOG_ESCALATION,
 };
+use win_ffi::job::JobObject;
 use win_probes::NoveltyTracker;
 
 use crate::registry::{RegistryError, VerdictTransition};
@@ -267,6 +270,25 @@ fn forget(shared: &Arc<ProbeShared>, job_id: &str) {
     }
 }
 
+/// `wct_note` for a window taken before the job has lost a silent window.
+const WCT_SKIPPED_NOTE: &str =
+    "wct: skipped (the job had not lost a window before this one); the wait-chain walk only runs after a lost window";
+
+/// Wait-chain result for one probe window: `(cycle, wct_note)`.
+///
+/// Contract §3: the wait-chain walk only runs for a job that already lost a window (`silent` is
+/// the quiet-window count carried into this window). [`win_probes::wct_tree_walk`] bounds the
+/// thread count, serializes the WCT batch behind the process-wide gate and states why it did not
+/// walk; `None` here means "not walked" or "walked without an answer", never a cycle.
+fn wct_for_window(job: &JobObject, root_pid: u32, silent: u32) -> (Option<bool>, String) {
+    if silent >= 1 {
+        let walk = win_probes::wct_tree_walk(job, root_pid);
+        (walk.cycle, walk.note)
+    } else {
+        (None, WCT_SKIPPED_NOTE.to_string())
+    }
+}
+
 /// Sample one job, persist the health record and apply the window decision.
 fn sample_job(
     session: &Arc<Session>,
@@ -277,7 +299,7 @@ fn sample_job(
     let job_id = runtime.job_id.clone();
     let now = unix_ms_now();
     let log_path = std::path::PathBuf::from(&row.log_path);
-    let sample = session
+    let mut sample = session
         .backend()
         .sample(&runtime.job, runtime.root_pid, now);
     let stdout_bytes = std::fs::metadata(&log_path)
@@ -348,10 +370,13 @@ fn sample_job(
     };
 
     let io_delta = read_delta.saturating_add(write_delta);
-    // Contract §3: the wait-chain walk only runs for a job that already lost a window. The runtime
-    // carries no root thread id today (the broker hands back no thread id, so the probe reports
-    // `None`), which is why this is `false` for real jobs and the escalation reasons in practice are
-    // the silent-window rule and the Drain3 livelock.
+    // Contract §3: the wait-chain walk only runs for a job that already lost a window (`silent` is
+    // the count carried into this one). The walk is a bounded, serialized Toolhelp -> WCT pass over
+    // the job tree's live threads; its verdict lands in `HealthSample.wct_cycle` and its
+    // explanation in the health record's `wct_note`. `wct_is_cycle` stays gated by `silent >= 1`,
+    // so a backend-supplied cycle cannot escalate earlier either.
+    let (wct_cycle, wct_note) = wct_for_window(&runtime.job, runtime.root_pid, silent);
+    sample.wct_cycle = wct_cycle;
     let wct_is_cycle = silent >= 1 && sample.wct_cycle.unwrap_or(false);
     let mut signals = ProgressSignals {
         cpu_delta_ms,
@@ -389,7 +414,7 @@ fn sample_job(
         "active_processes": sample.active_processes,
         "drain3_novelty": novelty,
         "log_bytes": stdout_bytes,
-        "wct_note": "no thread id is known for the tree; the wait-chain walk is skipped",
+        "wct_note": wct_note,
     });
     let decision = watchdog::decide(&signals, prompt.as_deref());
     // An explicit `input_required` row is only cleared by progress or by an answer, never by a
@@ -659,4 +684,67 @@ fn read_log_slice(path: &std::path::Path, offset: u64, limit: u64) -> Option<(St
     file.take(limit).read_to_end(&mut buffer).ok()?;
     let read = buffer.len() as u64;
     Some((String::from_utf8_lossy(&buffer).to_string(), read))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use win_ffi::job::JobLimits;
+    use win_ffi::process::{self, SpawnOptions};
+    use win_ffi::sys;
+
+    #[test]
+    fn wct_walk_is_skipped_before_a_window_is_lost() {
+        let job = JobObject::anonymous().expect("job");
+        let (cycle, note) = wct_for_window(&job, 0, 0);
+        assert_eq!(cycle, None);
+        assert_eq!(note, WCT_SKIPPED_NOTE);
+        assert!(note.starts_with("wct:"), "{note}");
+        assert!(note.contains("skipped"), "{note}");
+        assert!(!note.contains("no thread id"), "{note}");
+    }
+
+    #[test]
+    fn an_empty_job_walks_to_no_threads_after_a_lost_window() {
+        let job = JobObject::anonymous().expect("job");
+        let (cycle, note) = wct_for_window(&job, 0, 1);
+        assert_eq!(cycle, None);
+        assert!(note.starts_with("wct:"), "{note}");
+        assert!(note.contains("no live processes"), "{note}");
+        assert!(!note.contains("no thread id"), "{note}");
+    }
+
+    #[test]
+    fn a_lost_window_walks_a_live_child_and_reports_no_cycle() {
+        let job = JobObject::anonymous().expect("job");
+        job.apply_limits(&JobLimits::kill_on_close()).expect("limits");
+        let mut options = SpawnOptions::new("cmd /c ping -n 8 127.0.0.1 >nul");
+        options.creation_flags = sys::CREATE_NO_WINDOW | sys::CREATE_SUSPENDED;
+        let child = process::spawn(&options).expect("spawn ping shell");
+        job.assign(child.process_handle()).expect("assign");
+        child.resume().expect("resume");
+
+        let (cycle, note) = wct_for_window(&job, child.pid, 0);
+        assert_eq!(cycle, None, "silent=0 must not walk: {note}");
+        assert!(note.contains("skipped"), "{note}");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut outcome = wct_for_window(&job, child.pid, 1);
+        while outcome.0.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            outcome = wct_for_window(&job, child.pid, 1);
+        }
+        let (cycle, note) = outcome;
+        assert_eq!(cycle, Some(false), "note: {note}");
+        assert!(note.starts_with("wct: walked"), "note: {note}");
+        assert!(note.contains("no cycle"), "note: {note}");
+        assert!(note.contains("thread(s)"), "note: {note}");
+        assert!(!note.contains("no thread id"), "note: {note}");
+        eprintln!("measured: {note}");
+
+        // Dropping the child handles then the job runs KILL_ON_JOB_CLOSE over the tree.
+        drop(child);
+        drop(job);
+    }
 }

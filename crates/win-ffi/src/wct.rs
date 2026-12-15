@@ -21,7 +21,8 @@ pub type HWCT = *mut core::ffi::c_void;
 /// On Windows 11 26300 `GetThreadWaitChain` is not concurrency-safe: two threads calling it at
 /// the same time get `ERROR_INVALID_PARAMETER` and the process then access-violates. Measured
 /// with a four-thread barrier probe (see `PROBES.md`); a blocked thread holds no version of this
-/// lock, so a WCT walk can never deadlock the caller against itself.
+/// lock, so a WCT walk can never deadlock the caller against itself. [`WaitChainSession::walk_threads`]
+/// holds the gate for the whole bounded batch, so two walks can never interleave.
 static WCT_GATE: Mutex<()> = Mutex::new(());
 
 fn with_gate<T>(operation: impl FnOnce() -> T) -> T {
@@ -95,9 +96,13 @@ pub struct WaitChainSession {
 impl WaitChainSession {
     /// Open a session; `flags` is normally `0` (synchronous) or `WCT_ASYNC_OPEN_FLAG`.
     pub fn open(flags: u32) -> Win32Result<Self> {
-        let handle = with_gate(|| unsafe {
-            sys::advapi32::OpenThreadWaitChainSession(flags, core::ptr::null())
-        });
+        with_gate(|| Self::open_locked(flags))
+    }
+
+    /// Open a session with the gate already held.
+    fn open_locked(flags: u32) -> Win32Result<Self> {
+        let handle =
+            unsafe { sys::advapi32::OpenThreadWaitChainSession(flags, core::ptr::null()) };
         if handle.is_null() {
             return Err(Win32Error::last_error());
         }
@@ -111,12 +116,17 @@ impl WaitChainSession {
 
     /// Walk the wait chain of one thread.
     pub fn get_thread_wait_chain(&self, thread_id: u32, flags: u32) -> Win32Result<WaitChain> {
+        with_gate(|| self.get_thread_wait_chain_locked(thread_id, flags))
+    }
+
+    /// Walk the wait chain of one thread with the gate already held.
+    fn get_thread_wait_chain_locked(&self, thread_id: u32, flags: u32) -> Win32Result<WaitChain> {
         // WAITCHAIN_NODE_INFO contains only integers, arrays and a union of those, so zeroing is
         // a valid initial value for the out-parameter array.
         let mut raw: [WAITCHAIN_NODE_INFO; sys::WCT_MAX_NODE_COUNT] = unsafe { core::mem::zeroed() };
         let mut count: u32 = raw.len() as u32;
         let mut is_cycle: BOOL = sys::FALSE;
-        let ok = with_gate(|| unsafe {
+        let ok = unsafe {
             sys::advapi32::GetThreadWaitChain(
                 self.handle,
                 0,
@@ -126,7 +136,7 @@ impl WaitChainSession {
                 raw.as_mut_ptr(),
                 &mut is_cycle,
             )
-        });
+        };
         if ok == sys::FALSE {
             return Err(Win32Error::last_error());
         }
@@ -134,6 +144,27 @@ impl WaitChainSession {
         Ok(WaitChain {
             nodes: raw[..count].iter().map(node_from_raw).collect(),
             is_cycle: is_cycle != sys::FALSE,
+        })
+    }
+
+    /// Walk several threads in order while holding the process-wide gate once.
+    ///
+    /// The caller bounds `thread_ids` (a probe window walks a small subset of a job tree). One
+    /// result per id comes back in order; a thread that disappeared or cannot be opened degrades
+    /// to `Err` without aborting the batch. Holding the gate for the whole batch keeps another
+    /// WCT caller from interleaving between the walks.
+    pub fn walk_threads(
+        &self,
+        thread_ids: &[u32],
+        flags: u32,
+    ) -> Vec<(u32, Win32Result<WaitChain>)> {
+        with_gate(|| {
+            thread_ids
+                .iter()
+                .map(|thread_id| {
+                    (*thread_id, self.get_thread_wait_chain_locked(*thread_id, flags))
+                })
+                .collect()
         })
     }
 }
@@ -212,5 +243,40 @@ mod tests {
             .get_thread_wait_chain(sys::current_thread_id(), 0)
             .expect("second walk");
         assert_eq!(first.nodes.len(), second.nodes.len());
+    }
+
+    #[test]
+    fn walk_threads_returns_one_result_per_thread_in_order() {
+        let session = WaitChainSession::open(0).expect("session");
+        let current = sys::current_thread_id();
+        let results = session.walk_threads(&[current, u32::MAX, current], 0);
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].0, current);
+        assert!(!results[0].1.as_ref().expect("current thread chain").has_cycle());
+        assert_eq!(results[1].0, u32::MAX);
+        assert!(results[1].1.is_err(), "an impossible thread id must fail, not panic");
+        assert_eq!(results[2].0, current);
+        assert!(results[2].1.is_ok());
+    }
+
+    #[test]
+    fn concurrent_walks_are_serialized_by_the_gate() {
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let session = WaitChainSession::open(0).expect("session");
+                    let thread_id = sys::current_thread_id();
+                    for _ in 0..20 {
+                        let results = session.walk_threads(&[thread_id], 0);
+                        assert_eq!(results.len(), 1);
+                        let chain = results[0].1.as_ref().expect("walk under contention");
+                        assert!(!chain.has_cycle());
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("worker joins");
+        }
     }
 }

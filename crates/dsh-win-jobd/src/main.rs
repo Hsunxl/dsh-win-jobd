@@ -3,7 +3,8 @@
 //! Exit codes are contractual (`docs/JOBD_CLI.md`): `0` clean shutdown, `2` bad arguments,
 //! `3` the pipe is already owned by another sidecar for this profile, `4` registry open/migrate
 //! failed. A `--serve` startup failure prints one JSON error line to stderr so a harness can tell
-//! startup failure from a hang.
+//! startup failure from a hang. Running inside an outer Job is a warning, not a failure: the
+//! banner carries `job_nesting` and stderr gets one structured warning line (`docs/JOB_NESTING.md`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -11,6 +12,7 @@ use std::time::Duration;
 
 use dsh_win_jobd::args::{self, CliCommand, ExitCode, ServeArgs};
 use dsh_win_jobd::backend;
+use dsh_win_jobd::job_nesting::JobMembership;
 use dsh_win_jobd::lockfile::LockFile;
 use dsh_win_jobd::paths;
 use dsh_win_jobd::pipe_server::{PipeServer, ServeError};
@@ -56,6 +58,8 @@ fn run(arguments: &[String]) -> ExitCode {
 }
 
 fn serve_sidecar(serve: ServeArgs) -> ExitCode {
+    // Diagnostic only: detection never refuses service (docs/JOB_NESTING.md).
+    let job_membership = JobMembership::detect_current();
     let pipe_name = match serve.pipe.as_deref() {
         Some(name) => paths::pipe_path(name),
         None => paths::resolve_pipe_name(),
@@ -152,10 +156,17 @@ fn serve_sidecar(serve: ServeArgs) -> ExitCode {
         "lock": lock_path.to_string_lossy(),
         "pid": std::process::id(),
         "proto_version": dsh_win_jobd::PROTO_VERSION,
+        "job_nesting": job_membership.banner_field(),
     });
     println!("{banner}");
     use std::io::Write;
     let _ = std::io::stdout().flush();
+
+    // One structured JSON warning line, only when the daemon is nested or could not tell. Printed
+    // after the banner so the startup-failure paths keep their JSON-error-first contract.
+    if let Some(warning) = job_membership.diagnostic_line() {
+        eprintln!("{warning}");
+    }
 
     // Boot fingerprint on stderr, after the banner: every startup failure above prints one JSON
     // error line first, so this line may not exist on those paths. It reports the SQLite the

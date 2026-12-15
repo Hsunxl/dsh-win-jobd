@@ -9,6 +9,8 @@
 //! - [`lifecycle`] / [`stop`]: `start_job` bookkeeping and the signal -> IOCP -> Sweep-and-Gate stop;
 //! - [`probe_loop`] / [`watchdog`]: the per-window health probe with lease auto-renew, and the
 //!   verdict/monitor/stdin surface built on it (contract §2.2-§2.4, §3);
+//! - [`job_nesting`]: the startup probe for the daemon's own Job membership and the additive
+//!   banner field / stderr warning it produces (`docs/JOB_NESTING.md`);
 //! - [`backend`]: the only seam that touches `win-broker` and `win-probes`.
 //!
 //! Redline summary (audited by `docs/REVIEW_CHECKLIST.md`, spelled out in `README.md`):
@@ -25,6 +27,7 @@ pub mod backend_win;
 pub mod dispatch;
 pub mod hexcodec;
 pub mod hub;
+pub mod job_nesting;
 pub mod lifecycle;
 pub mod lockfile;
 pub mod paths;

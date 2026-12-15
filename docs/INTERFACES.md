@@ -64,4 +64,19 @@ pub struct PipeSpawned { pub reply: BrokerReply, pub process: Option<win_ffi::sy
 pub fn sample_tree(job: &win_ffi::job::JobObject, root_pid: u32, now_ms: i64) -> jobd_proto::HealthSample;
 pub fn novelty_tracker() -> NoveltyTracker;
 impl NoveltyTracker { pub fn push_line(&mut self, line: &str); pub fn novelty(&self) -> f64; }
+
+/// Bounded wait-chain walk over the job's threads (at most `MAX_WCT_THREADS = 8`).
+pub struct WctTreeWalk { pub threads_walked: usize, pub threads_total: usize, pub processes: usize, pub cycle: Option<bool>, pub note: String }
+pub fn wct_tree_walk(job: &win_ffi::job::JobObject, root_pid: u32) -> WctTreeWalk;
+```
+
+Supporting bindings added in wave 3:
+
+```rust
+// win_ffi::snapshot
+pub struct ThreadEntry32 { pub thread_id: u32, pub owner_pid: u32, /* ... */ }
+pub fn threads() -> Vec<ThreadEntry32>;
+pub fn thread_ids_for_processes(pids: &[u32]) -> Vec<u32>;
+// win_ffi::wct
+impl WaitChainSession { pub fn walk_threads(&self, thread_ids: &[u32], flags: u32) -> Vec<(u32, Win32Result<WaitChain>)>; }
 ```
