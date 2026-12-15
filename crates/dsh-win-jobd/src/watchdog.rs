@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use jobd_proto::{
     ApplyWatchdogVerdictParams, ApplyWatchdogVerdictResult, ErrorCode, ForegroundNudgeEvent,
-    JobState, JsonRpcError, MonitorJobParams, MonitorJobResult, MonitorWakeReason,
+    JobMode, JobState, JsonRpcError, MonitorJobParams, MonitorJobResult, MonitorWakeReason,
     StaleFencingTokenData, WatchdogVerdict, WriteStdinParams, WriteStdinResult,
     EVENT_FOREGROUND_NUDGE, EVENT_INPUT_REQUIRED,
 };
@@ -430,6 +430,18 @@ pub fn handle_write_stdin(
         return Err(rpc_error(
             ErrorCode::InvalidState,
             format!("job {} is {} and has no stdin", row.job_id, row.state.as_str()),
+        ));
+    }
+    // L9: interactive input exists only on a ConPTY job. A pipe-mode child is created with its
+    // stdin write end closed (see `win_broker::spawn::spawn_atomic`), so the refusal names the mode
+    // instead of claiming the pipe disappeared, which was the defect this branch replaces.
+    if row.mode == JobMode::Pipe {
+        return Err(rpc_error(
+            ErrorCode::InvalidState,
+            format!(
+                "job {} runs in pipe mode and its stdin is closed at spawn; interactive input needs a ConPTY job",
+                row.job_id
+            ),
         ));
     }
     let payload = base64_decode(&params.data_b64)

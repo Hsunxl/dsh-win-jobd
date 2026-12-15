@@ -188,3 +188,8 @@ Additive to protocol version 1: one optional response field, no renamed method, 
   unchanged: the log monitor still appends `quota_exceeded` and force-stops the row, which settles
   `cancelled` with `failure_class = "quota"`. No method name, code or state is renamed, and the
   adapter keeps mapping -32005 to `JOB_LIMIT_REACHED`.
+- `write_stdin` is a ConPTY-only surface: a pipe-mode child is created with its stdin write end
+  closed (`win_broker::spawn::spawn_atomic`), so the call answers `ERR_INVALID_STATE` with a detail
+  that names the mode and says interactive input needs a ConPTY job. The error code and the method
+  name are unchanged; only the detail text and this documented scope are new. Because pipe is the
+  default mode, a host that needs prompts must start the job with `mode: "conpty"`.

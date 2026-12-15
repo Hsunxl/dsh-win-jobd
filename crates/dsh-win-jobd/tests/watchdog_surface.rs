@@ -778,13 +778,22 @@ fn write_stdin_without_a_stdin_pipe_is_an_invalid_state() {
     let backend = ScriptedBackend::new(0, false);
     let session = session(&dir, Arc::clone(&backend), 600_000, 15_000);
     let job_id = start_job(&session, &dir);
-    let (code, message, _) = error(rpc(
+    let (code, message, data) = error(rpc(
         &session,
         "write_stdin",
         json!({"job_id": job_id, "data_b64": "aGk="}),
     ));
     assert_eq!(code, -32004);
     assert_eq!(message, "ERR_INVALID_STATE");
+    // L9: the refusal names the mode (pipe jobs are spawned with stdin at EOF) instead of claiming
+    // a pipe vanished, which is what the pre-fix message said for every default-mode job.
+    let detail = data
+        .as_ref()
+        .and_then(|value| value.get("detail"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(detail.contains("pipe mode"), "{detail}");
+    assert!(detail.contains("ConPTY"), "{detail}");
     session.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

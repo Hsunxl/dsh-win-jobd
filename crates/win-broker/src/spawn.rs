@@ -142,6 +142,8 @@ pub fn default_creation_flags(mode: JobMode) -> u32 {
 /// Returns only after the child is already a Job member: there is no window in which it runs
 /// uncontained. `stdout`/`stderr` are the parent read ends; the child standard input is a pipe whose write
 /// end this function closes immediately, so a child that reads stdin sees EOF instead of hanging.
+/// Pipe mode therefore has no interactive input at all: `write_stdin` is served only for ConPTY
+/// jobs (see [`crate::conpty_spawn::spawn_conpty`]).
 pub fn spawn_atomic(req: SpawnRequest) -> Result<SpawnedProcess, BrokerError> {
     spawn_with_flags(req, 0)
 }

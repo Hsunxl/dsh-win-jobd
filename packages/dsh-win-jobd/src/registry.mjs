@@ -990,6 +990,9 @@ export class WinJobdRegistry extends JobRegistry {
 
   /**
    * `write_stdin`: answer a prompt, or feed a job that reads standard input.
+   *
+   * ConPTY-only: a pipe-mode job (the default) is spawned with its stdin write end closed, so the
+   * sidecar refuses the call with `ERR_INVALID_STATE` and a detail naming the mode.
    * @param {string} jobId - registry-issued job id.
    * @param {string|Uint8Array} data - text or raw bytes; encoded as base64 on the wire.
    * @param {{ expectedFencingToken?: number }} [options] - CAS token, when the caller holds one.

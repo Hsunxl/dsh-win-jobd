@@ -241,6 +241,10 @@ original code stays reachable as `error.cause`:
 `-32005` is what `write_stdin` answers for a job whose log cap was hit (the sidecar has already
 force-stopped it), and `read_output` keeps serving the capped log.
 
+`write_stdin` is ConPTY-only: pipe-mode jobs (the default) are spawned with their stdin closed, so
+the call answers `ERR_INVALID_STATE` and the detail names the mode. Start a job with
+`mode: "conpty"` when it has to answer a prompt.
+
 ## Deviations from the seam, and why
 
 1. **`spec.run` is not called.** The producer is the sidecar; calling `run`
