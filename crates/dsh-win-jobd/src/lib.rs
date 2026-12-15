@@ -9,6 +9,8 @@
 //! - [`lifecycle`] / [`stop`]: `start_job` bookkeeping and the signal -> IOCP -> Sweep-and-Gate stop;
 //! - [`probe_loop`] / [`watchdog`]: the per-window health probe with lease auto-renew, and the
 //!   verdict/monitor/stdin surface built on it (contract §2.2-§2.4, §3);
+//! - [`checkin`]: the wave-4 check-in scheduler thread and the timer-field validation shared by
+//!   `start_job` and `set_checkin` (`docs/WAVE4_SUPERVISION.md` §1-§2);
 //! - [`job_nesting`]: the startup probe for the daemon's own Job membership and the additive
 //!   banner field / stderr warning it produces (`docs/JOB_NESTING.md`);
 //! - [`backend`]: the only seam that touches `win-broker` and `win-probes`.
@@ -24,6 +26,7 @@
 pub mod args;
 pub mod backend;
 pub mod backend_win;
+pub mod checkin;
 pub mod dispatch;
 pub mod hexcodec;
 pub mod hub;
@@ -42,6 +45,7 @@ pub mod watchdog;
 pub mod winrng;
 
 pub use args::{CliCommand, CliError, ExitCode};
+pub use checkin::{CheckinScheduler, CHECKIN_TICK_MS, MAX_CHECKIN_MS};
 pub use registry::{JobRow, Registry, RegistryError};
 pub use session::{Session, SessionConfig, TimingConfig};
 

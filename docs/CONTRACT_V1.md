@@ -41,8 +41,10 @@ Wrong `proto_version` -> `ERR_UNSUPPORTED_PROTO` (-32002).
 ## 4. Methods
 
 `hello`, `start_job`, `read_output`, `query_health`, `renew_lease`, `stop_job`, `list_jobs`,
-`remove_job`, `reconcile`, `attach_events`, `diagnose_lock`.
+`remove_job`, `reconcile`, `attach_events`, `diagnose_lock`, and the additive wave-2/4 methods
+`write_stdin`, `apply_watchdog_verdict`, `monitor_job`, `set_checkin`.
 Shapes live in `crates/jobd-proto/src/types.rs`; that file is the normative definition.
+Wave-4 supervision semantics are frozen in `docs/WAVE4_SUPERVISION.md` §1-§2 (see §8 below).
 
 ## 5. Persistence
 
@@ -55,6 +57,10 @@ single writer thread (all mutations serialize there).
 `process_seq`, `creation_time_100ns`, `state`, `exit_code`, `failure_class`,
 `incident_receipt_path`, `fencing_token` (default 1), `lease_expires_at_ms`,
 `input_prompt_excerpt`, `health_json`, `created_at_ms`, `updated_at_ms`, `settled_at_ms`.
+
+Wave-4 additive columns (older databases gain them with `ALTER TABLE jobs ADD COLUMN`):
+`startup_grace_ms` (default 300000), `check_every_ms`, `expected_max_ms`, `next_check_due_ms`,
+`deadline_at_ms`, `progress_contract_json`.
 
 `job_events` columns: `seq INTEGER PK AUTOINCREMENT`, `job_id`, `ts_ms`, `fencing_token`, `kind`, `payload_json`.
 
@@ -84,3 +90,48 @@ single writer thread (all mutations serialize there).
   `0`, `-1`, duplicates, and console pseudo handles).
 - R6: identity is the triple `(pid, NtQueryInformationProcess(92), GetProcessTimes.creation)`.
 - R7/R8: probes live in `crates/win-probes`; no kill on stdout silence alone.
+
+## 8. Wave 4 additive surface (supervision timers and optional probes)
+
+Additive to protocol version 1: old peers ignore the new optional fields. Normative semantics are in
+`docs/WAVE4_SUPERVISION.md` §1-§2; the wire shapes are in `crates/jobd-proto/src/types.rs`.
+
+- `start_job` accepts optional `startup_grace_ms`, `check_every_ms`, `expected_max_ms` and
+  `progress_contract` (`{files: [string], log_patterns: [string]}`; both lists empty is the same as
+  no contract). Timer values are `0..=2_592_000_000` (30 days); `0`/`None` means "not armed".
+  Invalid values are `ERR_INVALID_REQUEST`. `StartJobResult` carries `next_check_due_ms` and
+  `deadline_at_ms` when the corresponding timer was armed.
+- `set_checkin` params: `{job_id, expected_fencing_token, check_every_ms?, expected_max_ms?, clear?,
+  progress_contract?}`. Fencing CAS like `renew_lease`: mismatch -> `ERR_STALE_FENCING_TOKEN` with
+  `data: {current_fencing_token, state}`; terminal job -> `ERR_INVALID_STATE`; missing job ->
+  `ERR_JOB_NOT_FOUND`. Timer fields are tri-state: absent keeps the stored timer, `0` removes it,
+  `> 0` (re)arms it at `now + n`. `clear: true` requires both timer fields absent and removes both
+  timers (the progress contract stays unchanged when `progress_contract` is absent).
+  `progress_contract` replaces the stored contract when present; an empty contract clears it.
+  Result: `{job_id, fencing_token, check_every_ms?, expected_max_ms?, next_check_due_ms?,
+  deadline_at_ms?, progress_contract?}` in force after the call.
+- `JobView` gains the same optional `check_every_ms`, `expected_max_ms`, `next_check_due_ms`,
+  `deadline_at_ms` and `progress_contract` fields.
+- `query_health.health` always carries
+  `checkin: {check_every_ms, expected_max_ms, next_check_due_ms, deadline_at_ms}` with nulls when a
+  timer is unarmed. Optional `query_health.probes: {memory: bool, files: [string]}` adds
+  `memory: {working_set_bytes, processes: [{pid, working_set_bytes}]}` only when
+  `probes.memory` is true and `files: [{path, exists, size_bytes, modified_at_ms}]` only when
+  `probes.files` is non-empty; both are absent otherwise.
+- New `attach_events` kinds (event payload shapes):
+  - `checkin_due`: `{job_id, fencing_token, due_at_ms, fired_at_ms, check_every_ms, missed_periods,
+    next_check_due_ms, deadline_at_ms?, state}`. Overdue periods coalesce into one event:
+    `due_at_ms` is the first missed due time, `missed_periods >= 1`, and `next_check_due_ms` is
+    the first due time strictly after `fired_at_ms`.
+  - `checkin_deadline`: `{job_id, fencing_token, deadline_at_ms, fired_at_ms, expected_max_ms,
+    check_every_ms?, state}`. One-shot: firing clears `deadline_at_ms` and `expected_max_ms`
+    (disarmed in `JobView`/`SetCheckinResult`); the periodic timer keeps rolling.
+- When both timers are due in one scheduler tick (`CHECKIN_TICK_MS = 100`), `checkin_due` is
+  appended first, then `checkin_deadline`. Events carry the row's fencing token and signal the
+  in-process wake broadcast exactly like other event appends.
+- Cancellation: a transition to `completed`, `failed` or `cancelled`, and `remove_job`, clear both
+  timers in the same transaction; no `checkin_*` event is appended for a terminal or removed job
+  afterwards. `stopping`, `suspected_stall`, `input_required` and `uncertain` do not cancel
+  timers.
+- Timers are persisted on the row, so overdue timers fire on the first scheduler tick after a
+  daemon restart (with coalescing).

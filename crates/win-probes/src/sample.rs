@@ -223,10 +223,12 @@ const WCT_TREE_FLAGS: u32 = wct::WCT_OUT_OF_PROC_FLAG;
 /// Result of one bounded wait-chain walk over a job tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WctTreeWalk {
-    /// Live threads found for the job's member pids, before the cap.
+    /// Live threads found for the job's member pids in this snapshot (`total`), before the cap.
     pub threads_seen: usize,
-    /// Threads actually queried with `GetThreadWaitChain` (`<= MAX_WCT_THREADS`).
+    /// Threads handed to the wait-chain session in this batch (`scanned`, `<= MAX_WCT_THREADS`).
     pub threads_walked: usize,
+    /// Thread ids handed to the wait-chain session in this batch, in walk order.
+    pub walked_thread_ids: Vec<u32>,
     /// Queries that returned an error (thread exited mid-walk, access denied).
     pub threads_failed: usize,
     /// `Some(true)` when any queried thread reported a cycle; `Some(false)` when at least one
@@ -234,37 +236,59 @@ pub struct WctTreeWalk {
     pub cycle: Option<bool>,
     /// One-line diagnostic persisted as the health record's `wct_note`; always starts with `wct:`.
     pub note: String,
+    /// Per-job cursor for the next walk: the start index into the next live-thread snapshot.
+    /// It advances by the batch size (wrapping at `threads_seen`) so every thread is visited over
+    /// consecutive rounds; a failed walk leaves it unchanged so the same batch is retried.
+    pub cursor: usize,
+    /// 1-based index of this batch in the rotation (`start_cursor / MAX_WCT_THREADS + 1`).
+    pub batch: usize,
 }
 
 impl WctTreeWalk {
-    /// Nothing was walked; `threads_seen` still reports what enumeration found.
-    fn not_walked(threads_seen: usize, note: String) -> Self {
+    /// Nothing was walked; `threads_seen` still reports what enumeration found and `cursor`
+    /// stays at the batch start so the next window retries the same slice.
+    fn not_walked(threads_seen: usize, cursor: usize, note: String) -> Self {
+        let batch = if threads_seen > 0 {
+            cursor / MAX_WCT_THREADS + 1
+        } else {
+            0
+        };
         Self {
             threads_seen,
             threads_walked: 0,
+            walked_thread_ids: Vec::new(),
             threads_failed: 0,
             cycle: None,
             note,
+            cursor,
+            batch,
         }
     }
 }
 
-/// Walk the wait chains of a bounded, deterministic subset of the live threads in `job`'s tree.
+/// Walk the wait chains of the next bounded batch of live threads in `job`'s tree.
 ///
 /// - Member pids come from `JobObjectBasicProcessIdList` (class 3); the root pid is placed first
 ///   when it is still a member, the remaining pids follow ascending.
 /// - Thread ids come from one Toolhelp thread snapshot filtered to those pids; no thread handle is
 ///   opened and only read-only WCT queries run (contract R7/R8: sampling never signals).
-/// - At most [`MAX_WCT_THREADS`] threads are queried, in one [`wct::WaitChainSession::walk_threads`]
-///   batch, so the process-wide WCT gate is held for the whole walk and no other WCT caller can
-///   interleave (the wrapper is not concurrency-safe on this build, see `win-ffi/PROBES.md`).
+/// - Rotation (wave 4): the walk starts at `cursor` (reduced modulo the live thread count), takes
+///   up to [`MAX_WCT_THREADS`] threads with wrap-around, and returns the advanced `cursor`
+///   (`(start + walked) % total`). Over consecutive rounds every live thread is visited even when
+///   the tree has more threads than one batch. `total` is the live thread count of this snapshot
+///   and `scanned` is the number of threads handed to the wait-chain session in this batch.
+/// - At most [`MAX_WCT_THREADS`] threads are queried in one
+///   [`wct::WaitChainSession::walk_threads`] batch, so the process-wide WCT gate is held for the
+///   whole walk and no other WCT caller can interleave (the wrapper is not concurrency-safe on
+///   this build, see `win-ffi/PROBES.md`).
 /// - Every failure degrades to `None` plus a `wct:` note; the function never panics and never
 ///   hides why no result was produced.
-pub fn wct_tree_walk(job: &JobObject, root_pid: u32) -> WctTreeWalk {
+pub fn wct_tree_walk(job: &JobObject, root_pid: u32, cursor: usize) -> WctTreeWalk {
     let members = match job.process_ids() {
         Ok(pids) => pids,
         Err(error) => {
             return WctTreeWalk::not_walked(
+                0,
                 0,
                 format!("wct: job member list unavailable: {error}; wait-chain walk skipped"),
             );
@@ -272,6 +296,7 @@ pub fn wct_tree_walk(job: &JobObject, root_pid: u32) -> WctTreeWalk {
     };
     if members.is_empty() {
         return WctTreeWalk::not_walked(
+            0,
             0,
             "wct: no live processes in the job tree; wait-chain walk skipped".to_string(),
         );
@@ -281,6 +306,7 @@ pub fn wct_tree_walk(job: &JobObject, root_pid: u32) -> WctTreeWalk {
     if threads.is_empty() {
         return WctTreeWalk::not_walked(
             0,
+            0,
             format!(
                 "wct: no live threads found for {} job process(es); wait-chain walk skipped",
                 ordered.len()
@@ -288,20 +314,24 @@ pub fn wct_tree_walk(job: &JobObject, root_pid: u32) -> WctTreeWalk {
         );
     }
     let threads_seen = threads.len();
-    let walked_slice = &threads[..threads_seen.min(MAX_WCT_THREADS)];
+    let (started_at, batch, batch_len) = rotation_window(threads_seen, cursor);
+    let walked_ids: Vec<u32> = (0..batch_len)
+        .map(|offset| threads[(started_at + offset) % threads_seen])
+        .collect();
+    let next_cursor = (started_at + batch_len) % threads_seen;
     let session = match wct::WaitChainSession::open(0) {
         Ok(session) => session,
         Err(error) => {
             return WctTreeWalk::not_walked(
                 threads_seen,
+                started_at,
                 format!(
-                    "wct: wait-chain session unavailable: {error}; {} of {threads_seen} thread(s) not walked",
-                    walked_slice.len()
+                    "wct: wait-chain session unavailable: {error}; 0/{threads_seen} thread(s) walked in batch {batch}"
                 ),
             );
         }
     };
-    let results = session.walk_threads(walked_slice, WCT_TREE_FLAGS);
+    let results = session.walk_threads(&walked_ids, WCT_TREE_FLAGS);
     let mut answered = 0usize;
     let mut failed = 0usize;
     let mut last_error = None;
@@ -327,19 +357,23 @@ pub fn wct_tree_walk(job: &JobObject, root_pid: u32) -> WctTreeWalk {
         None
     };
     let note = format_walk_note(
-        ordered.len(),
         threads_seen,
         threads_walked,
         failed,
         last_error,
         cycle,
+        batch,
+        next_cursor,
     );
     WctTreeWalk {
         threads_seen,
         threads_walked,
+        walked_thread_ids: walked_ids,
         threads_failed: failed,
         cycle,
         note,
+        cursor: next_cursor,
+        batch,
     }
 }
 
@@ -355,21 +389,33 @@ fn order_member_pids(root_pid: u32, members: &[u32]) -> Vec<u32> {
     ordered
 }
 
-/// One-line `wct_note` for a completed walk: counts, cap, failures and the cycle verdict.
+/// Rotation window for a snapshot of `total` live threads: `(start, batch, batch_len)`.
+///
+/// `cursor` is reduced modulo `total`, so a stale cursor from a larger snapshot still lands on a
+/// valid thread. `batch` is the 1-based `start / MAX_WCT_THREADS + 1`; `batch_len` is at most
+/// [`MAX_WCT_THREADS`] and wraps around the end of the snapshot inside `wct_tree_walk`.
+fn rotation_window(total: usize, cursor: usize) -> (usize, usize, usize) {
+    let start = cursor % total;
+    let batch = start / MAX_WCT_THREADS + 1;
+    let batch_len = total.min(MAX_WCT_THREADS);
+    (start, batch, batch_len)
+}
+
+/// One-line `wct_note` for a completed walk: scanned/total, rotation batch/cursor, failures and
+/// the cycle verdict. The stable substrings `wct: walked`, `thread(s)` and `no cycle` stay in
+/// every verdict line (a cycle line carries `cycle found`).
 fn format_walk_note(
-    processes: usize,
     threads_seen: usize,
     threads_walked: usize,
     threads_failed: usize,
     last_error: Option<win_ffi::Win32Error>,
     cycle: Option<bool>,
+    batch: usize,
+    cursor: usize,
 ) -> String {
     let mut note = format!(
-        "wct: walked {threads_walked} of {threads_seen} thread(s) in {processes} process(es)"
+        "wct: walked {threads_walked}/{threads_seen} thread(s) (batch {batch}, cursor {cursor})"
     );
-    if threads_walked < threads_seen {
-        note.push_str(&format!(" (capped at {MAX_WCT_THREADS})"));
-    }
     if threads_failed > 0 {
         note.push_str(&format!("; {threads_failed} failed"));
         if let Some(error) = last_error {
@@ -377,9 +423,9 @@ fn format_walk_note(
         }
     }
     match cycle {
-        Some(true) => note.push_str("; cycle detected"),
-        Some(false) => note.push_str("; no cycle"),
-        None => note.push_str("; no wait-chain result"),
+        Some(true) => note.push_str(", cycle found"),
+        Some(false) => note.push_str(", no cycle"),
+        None => note.push_str(", no wait-chain result"),
     }
     note
 }
@@ -471,17 +517,48 @@ mod tests {
 
     #[test]
     fn walk_note_states_counts_cap_failures_and_verdict() {
-        let clean = format_walk_note(1, 2, 2, 0, None, Some(false));
-        assert_eq!(clean, "wct: walked 2 of 2 thread(s) in 1 process(es); no cycle");
-        let capped = format_walk_note(2, 20, MAX_WCT_THREADS, 0, None, Some(true));
+        let clean = format_walk_note(2, 2, 0, None, Some(false), 1, 0);
+        assert_eq!(clean, "wct: walked 2/2 thread(s) (batch 1, cursor 0), no cycle");
+        let rotated = format_walk_note(24, MAX_WCT_THREADS, 0, None, Some(false), 2, 16);
         assert_eq!(
-            capped,
-            format!("wct: walked {MAX_WCT_THREADS} of 20 thread(s) in 2 process(es) (capped at {MAX_WCT_THREADS}); cycle detected")
+            rotated,
+            format!("wct: walked {MAX_WCT_THREADS}/24 thread(s) (batch 2, cursor 16), no cycle")
         );
-        let failed = format_walk_note(1, 3, 3, 1, Some(win_ffi::Win32Error::from_code(5)), Some(false));
+        let cycle = format_walk_note(20, MAX_WCT_THREADS, 0, None, Some(true), 2, 16);
+        assert!(cycle.contains("cycle found"), "{cycle}");
+        let failed = format_walk_note(3, 3, 1, Some(win_ffi::Win32Error::from_code(5)), Some(false), 1, 0);
         assert!(failed.contains("; 1 failed (last error: 5 ("), "{failed}");
-        assert!(failed.ends_with("; no cycle"), "{failed}");
-        let silent = format_walk_note(1, 3, 3, 3, Some(win_ffi::Win32Error::from_code(5)), None);
-        assert!(silent.ends_with("; no wait-chain result"), "{silent}");
+        assert!(failed.ends_with(", no cycle"), "{failed}");
+        let silent = format_walk_note(3, 3, 3, Some(win_ffi::Win32Error::from_code(5)), None, 1, 0);
+        assert!(silent.ends_with(", no wait-chain result"), "{silent}");
+    }
+
+    #[test]
+    fn rotation_window_advances_and_wraps_over_every_thread() {
+        assert_eq!(rotation_window(24, 0), (0, 1, 8));
+        assert_eq!(rotation_window(24, 8), (8, 2, 8));
+        assert_eq!(rotation_window(24, 16), (16, 3, 8));
+        assert_eq!(rotation_window(4, 0), (0, 1, 4));
+        // Stale cursors are reduced modulo the current thread count.
+        assert_eq!(rotation_window(10, 27), (7, 1, 8));
+        // A full rotation (cursor back to 0) visits every index of the snapshot: odd counts.
+        for total in [9usize, 13, 15, 20, 24] {
+            let mut cursor = 0usize;
+            let mut seen = vec![false; total];
+            let mut rounds = 0usize;
+            loop {
+                let (start, _batch, len) = rotation_window(total, cursor);
+                for offset in 0..len {
+                    seen[(start + offset) % total] = true;
+                }
+                cursor = (start + len) % total;
+                rounds += 1;
+                assert!(rounds <= total, "rotation did not close for total={total}");
+                if cursor == 0 {
+                    break;
+                }
+            }
+            assert!(seen.iter().all(|hit| *hit), "total={total} rounds={rounds}: {seen:?}");
+        }
     }
 }

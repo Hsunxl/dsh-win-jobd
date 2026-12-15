@@ -19,7 +19,7 @@ use win_ffi::job::{JobLimits, JobObject};
 use crate::backend::{LogSignal, SpawnSpec};
 use crate::dispatch::{registry_to_rpc, rpc_error};
 use crate::paths::normalize_cwd;
-use crate::registry::{NewJob, Transition};
+use crate::registry::{normalize_progress_contract, NewJob, Transition};
 use crate::session::{JobRuntime, Session};
 use crate::stop::{run_stop, StopRequest};
 use crate::{unix_ms_now, uuid};
@@ -46,6 +46,12 @@ pub fn start_job(
     if params.log_path.trim().is_empty() {
         return Err(rpc_error(ErrorCode::InvalidState, "log_path must not be empty"));
     }
+    crate::checkin::validate_start_job_timers(
+        params.startup_grace_ms,
+        params.check_every_ms,
+        params.expected_max_ms,
+    )
+    .map_err(|detail| rpc_error(ErrorCode::InvalidRequest, detail))?;
     let cwd_norm = normalize_cwd(&params.cwd);
     if let Some(conflicting) = session.quarantine_conflict(&cwd_norm).map_err(registry_to_rpc)? {
         return Err(rpc_error(
@@ -70,6 +76,16 @@ pub fn start_job(
     let cap = params.output_bytes_cap.unwrap_or(jobd_proto::DEFAULT_OUTPUT_BYTES_CAP).max(1);
     let lease_ms = params.lease_ms.unwrap_or(session.timing().lease_ms).max(1);
     let lease_expires_at_ms = now.saturating_add(lease_ms as i64);
+    // Wave 4: the resolved grace and the armed timers are persisted on the row before any spawn
+    // happens, so a daemon restart keeps them. `0` and `None` both mean "not armed".
+    let startup_grace_ms = params
+        .startup_grace_ms
+        .unwrap_or_else(|| session.timing().startup_grace_ms);
+    let check_every_ms = params.check_every_ms.filter(|value| *value > 0);
+    let expected_max_ms = params.expected_max_ms.filter(|value| *value > 0);
+    let next_check_due_ms = check_every_ms.map(|ms| now.saturating_add(ms as i64));
+    let deadline_at_ms = expected_max_ms.map(|ms| now.saturating_add(ms as i64));
+    let progress_contract = normalize_progress_contract(params.progress_contract.clone());
     let env: Vec<(String, String)> = params
         .env
         .clone()
@@ -92,6 +108,12 @@ pub fn start_job(
             output_bytes_cap: cap,
             lease_expires_at_ms,
             created_at_ms: now,
+            startup_grace_ms,
+            check_every_ms,
+            expected_max_ms,
+            next_check_due_ms,
+            deadline_at_ms,
+            progress_contract,
         })
         .map_err(registry_to_rpc)?;
 
@@ -220,8 +242,8 @@ pub fn start_job(
         creation_time_100ns: identity.creation_time_100ns,
         fencing_token: working.fencing_token,
         lease_expires_at_ms: working.lease_expires_at_ms,
-        next_check_due_ms: None,
-        deadline_at_ms: None,
+        next_check_due_ms: working.next_check_due_ms,
+        deadline_at_ms: working.deadline_at_ms,
     })
 }
 
@@ -276,7 +298,39 @@ pub fn query_health(
             record.insert(key, value);
         }
     }
+    // Wave 4: the timer state is always reported in force, with nulls when a timer is unarmed.
+    record.insert(
+        "checkin".to_string(),
+        serde_json::json!({
+            "check_every_ms": row.check_every_ms,
+            "expected_max_ms": row.expected_max_ms,
+            "next_check_due_ms": row.next_check_due_ms,
+            "deadline_at_ms": row.deadline_at_ms,
+        }),
+    );
+    // Optional probes are added to the answer only, never to the stored periodic record, so a
+    // plain `query_health` never returns stale on-demand results from an earlier call.
+    let mut answer = record.clone();
+    if let Some(probes) = params.probes.as_ref() {
+        if probes.memory {
+            let process_ids = session
+                .runtime(&row.job_id)
+                .map(|runtime| runtime.job.process_ids().unwrap_or_default())
+                .unwrap_or_default();
+            answer.insert(
+                "memory".to_string(),
+                win_probes::optional::memory_probe(&process_ids, now),
+            );
+        }
+        if !probes.files.is_empty() {
+            answer.insert(
+                "files".to_string(),
+                win_probes::optional::files_probe(&probes.files, now),
+            );
+        }
+    }
     let merged = serde_json::Value::Object(record);
+    let response = serde_json::Value::Object(answer);
     let json = serde_json::to_string(&merged)
         .map_err(|error| rpc_error(ErrorCode::DbError, format!("serialize health: {error}")))?;
     session
@@ -288,7 +342,7 @@ pub fn query_health(
     // them (contract §3).
     Ok(QueryHealthResult {
         job_id: params.job_id,
-        health: merged,
+        health: response,
     })
 }
 
@@ -580,7 +634,9 @@ mod tests {
     const SLOW_PROBE: TimingConfig = TimingConfig {
         probe_interval_ms: 600_000,
         lease_ms: 15_000,
-        startup_grace_ms: crate::session::DEFAULT_STARTUP_GRACE_MS,
+        // Grace is not the subject of these legacy lifecycle tests; disable it so a short-lease
+        // expiry is observable within the test budget (wave 4 grace has its own tests).
+        startup_grace_ms: 0,
         sample_memory: false,
     };
 
@@ -762,6 +818,12 @@ mod tests {
                 output_bytes_cap: 1 << 20,
                 lease_expires_at_ms: now + 60_000,
                 created_at_ms: now,
+                startup_grace_ms: 0,
+                check_every_ms: None,
+                expected_max_ms: None,
+                next_check_due_ms: None,
+                deadline_at_ms: None,
+                progress_contract: None,
             })
             .expect("insert");
         session
@@ -964,7 +1026,7 @@ mod reconcile_tests {
         let timing = TimingConfig {
             probe_interval_ms: 600_000,
             lease_ms: 15_000,
-            startup_grace_ms: crate::session::DEFAULT_STARTUP_GRACE_MS,
+            startup_grace_ms: 0,
             sample_memory: false,
         };
         let session = Session::start(cfg, Arc::new(WindowsBackend), timing).expect("session");
@@ -993,6 +1055,12 @@ mod reconcile_tests {
                 output_bytes_cap: 1 << 20,
                 lease_expires_at_ms: now + 60_000,
                 created_at_ms: now,
+                startup_grace_ms: 0,
+                check_every_ms: None,
+                expected_max_ms: None,
+                next_check_due_ms: None,
+                deadline_at_ms: None,
+                progress_contract: None,
             })
             .expect("insert");
         session

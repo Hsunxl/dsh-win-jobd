@@ -45,6 +45,10 @@ pub const WATCHDOG_FAILURE_CLASS: &str = "watchdog_terminated";
 /// never terminates a tree (R8).
 pub const SILENT_RENEW_LIMIT: u32 = 4;
 
+/// Consecutive windows with resource activity (CPU or I/O) and no output progress before the
+/// watchdog hints or (with a declared progress contract) escalates `suspected_spin` (wave 4 §5).
+pub const BUSY_NO_OUTPUT_LIMIT: u32 = 4;
+
 /// Smallest log window the livelock detector will judge: shorter windows are noise.
 pub const LIVELOCK_MIN_LINES: usize = 20;
 
@@ -66,9 +70,9 @@ const MONITOR_SCAN_BYTES: u64 = 1024 * 1024;
 /// One probe window reduced to the numbers the decision rule needs (contract §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProgressSignals {
-    /// CPU time delta of the tree in milliseconds.
+    /// CPU time delta of the tree in milliseconds (resource activity only, never progress).
     pub cpu_delta_ms: u64,
-    /// Bytes moved through the job I/O counters in this window.
+    /// Bytes moved through the job I/O counters in this window (resource activity only).
     pub io_bytes_delta: u64,
     /// True when a listening port appeared that the previous window did not have.
     pub new_port: bool,
@@ -90,20 +94,65 @@ pub struct ProgressSignals {
     pub lease_expires_at_ms: i64,
     /// Sample timestamp.
     pub now_ms: i64,
+    /// True when the set of live job pids gained a pid compared with the previous window.
+    pub process_tree_advanced: bool,
+    /// True when a declared progress contract was satisfied in this window.
+    pub contract_satisfied: bool,
+    /// True when the job has a non-empty progress contract (declared files or log patterns).
+    pub has_progress_contract: bool,
+    /// Consecutive windows with resource activity and no output progress (including this one).
+    pub busy_no_output_windows: u32,
+    /// Resolved startup grace window in milliseconds; `0` disables grace handling.
+    pub startup_grace_ms: u64,
+    /// Job age at this sample (`now_ms - created_at_ms`), in milliseconds.
+    pub elapsed_ms: u64,
+    /// True once any window of this job produced output progress.
+    pub output_progress_seen: bool,
+    /// True once `startup_no_progress` was emitted for this job.
+    pub startup_no_progress_emitted: bool,
+    /// True once `no_output_hint` was emitted in the current busy epoch.
+    pub no_output_hint_emitted: bool,
+    /// True once a `watchdog_escalation` event was emitted in the current stall epoch.
+    pub escalation_emitted: bool,
 }
 
 impl ProgressSignals {
-    /// True when the window proves the tree did work (contract §3 auto-renew predicate).
-    pub fn made_progress(&self) -> bool {
-        self.cpu_delta_ms > 0
-            || self.io_bytes_delta > 0
+    /// Output progress (wave 4 §5): the only thing that renews as progress and resets counters.
+    ///
+    /// New log bytes, a new listening port, a new live pid in the job tree, or a satisfied
+    /// progress contract. CPU and I/O deltas are deliberately absent: they are
+    /// [`Self::resource_activity`] only.
+    pub fn output_progress(&self) -> bool {
+        self.stdout_delta_bytes > 0
             || self.new_port
-            || (self.stdout_delta_bytes > 0 && !self.drain3_livelock)
+            || self.process_tree_advanced
+            || self.contract_satisfied
     }
 
-    /// True when the window carried no CPU, no I/O and no output at all.
+    /// CPU or I/O activity in the window; never progress on its own.
+    pub fn resource_activity(&self) -> bool {
+        self.cpu_delta_ms > 0 || self.io_bytes_delta > 0
+    }
+
+    /// True when the window showed neither output progress nor resource activity.
     pub fn is_quiet(&self) -> bool {
-        self.cpu_delta_ms == 0 && self.io_bytes_delta == 0 && self.stdout_delta_bytes == 0
+        !self.output_progress() && !self.resource_activity()
+    }
+
+    /// True while the startup grace is still active and this window showed no output progress.
+    pub fn in_startup_grace(&self) -> bool {
+        self.startup_grace_ms > 0
+            && !self.output_progress_seen
+            && !self.output_progress()
+            && self.elapsed_ms < self.startup_grace_ms
+    }
+
+    /// True when the startup grace elapsed without any output progress and without one now.
+    pub fn grace_exhausted_without_progress(&self) -> bool {
+        self.startup_grace_ms > 0
+            && !self.output_progress_seen
+            && !self.output_progress()
+            && self.elapsed_ms >= self.startup_grace_ms
     }
 }
 
@@ -112,8 +161,20 @@ impl ProgressSignals {
 pub enum Decision {
     /// Nothing to do; only the health record moves.
     Quiet,
-    /// The window proved work: renew the lease, bump the token, reset the silence counter.
+    /// The window proved output progress: renew the lease, bump the token, reset the counters.
     AutoRenew,
+    /// Startup grace is active: renew the lease quietly (`auto_renewed`, reason `startup_grace`)
+    /// without touching the counters, hints or escalations.
+    GraceRenew,
+    /// Startup grace expired with no output progress: emit one `startup_no_progress` event and
+    /// move the row to `suspected_stall` with the lease deadline set to now.
+    StartupNoProgress,
+    /// Busy without output progress past the threshold and no declared contract: emit one
+    /// `no_output_hint` event and renew the lease as liveness only, with no state transition.
+    NoOutputHint,
+    /// Later busy-no-output windows of an epoch that already hinted: renew the lease as liveness
+    /// only (`liveness_busy_no_output`), no event and no state transition.
+    BusyNoOutputRenew,
     /// The tree is alive but did nothing: a bounded liveness renewal that keeps a silent job owned
     /// without pretending it made progress. It does not reset the silence counter.
     Heartbeat,
@@ -130,14 +191,25 @@ pub enum Decision {
 /// 1. output that keeps repeating itself, or a wait-chain cycle, escalates even while the tree
 ///    burns CPU: a busy loop that produces no new information is exactly what a livelock is
 ///    (G8), so CPU time must not veto it;
-/// 2. progress then wins over a stale prompt;
+/// 2. output progress wins over a stale prompt and resets the counters;
 /// 3. a live prompt, or disabled console echo on an idle tree, means a human answer is pending;
-/// 4. a live tree that produced nothing consumes one bounded liveness renewal
-///    ([`SILENT_RENEW_LIMIT`]);
-/// 5. once that budget is spent, two quiet windows past the lease escalate.
+/// 4. an active startup grace renews the lease quietly (wave 4 §4);
+/// 5. an expired grace without output progress emits `startup_no_progress` once, then stays
+///    quiet until output progress returns;
+/// 6. busy without output progress past [`BUSY_NO_OUTPUT_LIMIT`] escalates `suspected_spin` with a
+///    contract, or hints once per epoch and liveness-renews without a contract;
+/// 7. a live quiet tree consumes one bounded liveness renewal ([`SILENT_RENEW_LIMIT`]);
+/// 8. once that budget is spent, two quiet windows past the lease escalate.
 ///
 /// Escalation never terminates a tree: only a Tier-1 verdict does (R8).
 pub fn decide(signals: &ProgressSignals, prompt_excerpt: Option<&str>) -> Decision {
+    let output_progress = signals.output_progress();
+    let grace_exhausted = signals.grace_exhausted_without_progress();
+    // Once `startup_no_progress` was emitted, quiet or busy-no-output windows stay Quiet until
+    // output progress returns: no heartbeat, no auto-renew and no further escalation event.
+    if grace_exhausted && signals.startup_no_progress_emitted {
+        return Decision::Quiet;
+    }
     // Repeated output that is still flowing: the tree works but adds no information. This is
     // checked first because CPU and I/O counters stay busy in exactly this failure mode, and a
     // progress verdict would otherwise renew the lease for the rest of the livelock (G8).
@@ -147,7 +219,7 @@ pub fn decide(signals: &ProgressSignals, prompt_excerpt: Option<&str>) -> Decisi
     if signals.wct_is_cycle {
         return Decision::Escalate("wct_is_cycle".to_string());
     }
-    if signals.made_progress() {
+    if output_progress {
         return Decision::AutoRenew;
     }
     if let Some(excerpt) = prompt_excerpt {
@@ -155,6 +227,26 @@ pub fn decide(signals: &ProgressSignals, prompt_excerpt: Option<&str>) -> Decisi
     }
     if signals.console_echo_disabled && signals.is_quiet() {
         return Decision::InputRequired("console echo disabled".to_string());
+    }
+    if signals.in_startup_grace() {
+        return Decision::GraceRenew;
+    }
+    if grace_exhausted {
+        return Decision::StartupNoProgress;
+    }
+    if signals.busy_no_output_windows >= BUSY_NO_OUTPUT_LIMIT {
+        if signals.has_progress_contract {
+            if signals.escalation_emitted {
+                // The suspected_spin escalation already landed for this stall epoch: no new
+                // events or renewals until output progress returns.
+                return Decision::Quiet;
+            }
+            return Decision::Escalate("suspected_spin".to_string());
+        }
+        if signals.no_output_hint_emitted {
+            return Decision::BusyNoOutputRenew;
+        }
+        return Decision::NoOutputHint;
     }
     if signals.alive && signals.is_quiet() && signals.quiet_renewals < SILENT_RENEW_LIMIT {
         return Decision::Heartbeat;
@@ -1412,6 +1504,17 @@ mod tests {
             quiet_renewals: 0,
             lease_expires_at_ms: 10_000,
             now_ms: 1_000,
+            // Grace is disabled in the shared fixture; grace tests opt in explicitly.
+            process_tree_advanced: false,
+            contract_satisfied: false,
+            has_progress_contract: false,
+            busy_no_output_windows: 0,
+            startup_grace_ms: 0,
+            elapsed_ms: 10_000,
+            output_progress_seen: false,
+            startup_no_progress_emitted: false,
+            no_output_hint_emitted: false,
+            escalation_emitted: false,
         }
     }
 
@@ -1428,7 +1531,7 @@ mod tests {
         let timing = TimingConfig {
             probe_interval_ms: 600_000,
             lease_ms: 15_000,
-            startup_grace_ms: crate::session::DEFAULT_STARTUP_GRACE_MS,
+            startup_grace_ms: 0,
             sample_memory: false,
         };
         let session = Session::start(cfg, Arc::new(UnavailableBackend::default()), timing)
@@ -1453,24 +1556,52 @@ mod tests {
                 output_bytes_cap: 1 << 20,
                 lease_expires_at_ms: now + 60_000,
                 created_at_ms: now,
+                startup_grace_ms: 0,
+                check_every_ms: None,
+                expected_max_ms: None,
+                next_check_due_ms: None,
+                deadline_at_ms: None,
+                progress_contract: None,
             })
             .expect("insert");
     }
 
     #[test]
     fn progress_always_wins_the_window() {
+        // Output progress signals: new log bytes, a new port, a new live pid, a satisfied
+        // contract. Each one alone renews the lease.
         let mut window = signals();
-        window.cpu_delta_ms = 1;
-        assert_eq!(decide(&window, None), Decision::AutoRenew);
-        window.cpu_delta_ms = 0;
-        window.io_bytes_delta = 4;
-        assert_eq!(decide(&window, None), Decision::AutoRenew);
-        window.io_bytes_delta = 0;
         window.new_port = true;
         assert_eq!(decide(&window, None), Decision::AutoRenew);
         window.new_port = false;
         window.stdout_delta_bytes = 12;
         assert_eq!(decide(&window, None), Decision::AutoRenew);
+        window.stdout_delta_bytes = 0;
+        window.process_tree_advanced = true;
+        assert_eq!(decide(&window, None), Decision::AutoRenew);
+        window.process_tree_advanced = false;
+        window.contract_satisfied = true;
+        window.has_progress_contract = true;
+        assert_eq!(decide(&window, None), Decision::AutoRenew);
+    }
+
+    #[test]
+    fn cpu_and_io_are_resource_activity_never_progress() {
+        // CPU alone: resource activity, no output progress, below the busy threshold -> Quiet.
+        let mut busy = signals();
+        busy.cpu_delta_ms = 1;
+        assert!(busy.resource_activity());
+        assert!(!busy.output_progress());
+        assert!(!busy.is_quiet());
+        assert_eq!(decide(&busy, None), Decision::Quiet);
+        busy.cpu_delta_ms = 0;
+        busy.io_bytes_delta = 4;
+        assert!(busy.resource_activity());
+        assert!(!busy.output_progress());
+        assert_eq!(decide(&busy, None), Decision::Quiet);
+        // Both busy together still prove nothing about output.
+        busy.cpu_delta_ms = 80;
+        assert_eq!(decide(&busy, None), Decision::Quiet);
     }
 
     #[test]
@@ -1487,12 +1618,21 @@ mod tests {
 
     #[test]
     fn a_prompt_beats_an_escalation_only_when_the_tree_is_idle() {
+        // Output progress beats a stale prompt; a busy tree with no output progress is not
+        // renewed as progress, so a live prompt at the tail still asks for input.
         let mut window = signals();
-        window.cpu_delta_ms = 3;
+        window.stdout_delta_bytes = 3;
         assert_eq!(
             decide(&window, Some("Password:")),
             Decision::AutoRenew,
-            "a busy tree is not blocked on a stale prompt"
+            "output progress answers before a stale prompt"
+        );
+        window.stdout_delta_bytes = 0;
+        window.cpu_delta_ms = 3;
+        assert_eq!(
+            decide(&window, Some("Password:")),
+            Decision::InputRequired("Password:".to_string()),
+            "CPU is not output progress, so the prompt still wins"
         );
         window.cpu_delta_ms = 0;
         assert_eq!(
@@ -1504,6 +1644,11 @@ mod tests {
             decide(&window, None),
             Decision::InputRequired("console echo disabled".to_string())
         );
+        // Echo disabled with resource activity is not an idle prompt.
+        let mut busy = signals();
+        busy.cpu_delta_ms = 2;
+        busy.console_echo_disabled = true;
+        assert_eq!(decide(&busy, None), Decision::Quiet);
     }
 
     #[test]
@@ -1543,16 +1688,149 @@ mod tests {
         let mut dead = signals();
         dead.alive = false;
         assert_eq!(decide(&dead, None), Decision::Quiet);
-        // Neither is a busy tree: progress already answered the question.
+        // Neither is a busy tree: CPU/IO is resource activity, not quiet and not progress.
         let mut busy = signals();
         busy.cpu_delta_ms = 2;
-        assert_eq!(decide(&busy, None), Decision::AutoRenew);
+        assert_eq!(decide(&busy, None), Decision::Quiet);
+        busy.busy_no_output_windows = BUSY_NO_OUTPUT_LIMIT - 1;
+        assert_eq!(decide(&busy, None), Decision::Quiet);
         // A livelocked tree must not burn the heartbeat budget as if it were alive and idle.
         let mut spam = signals();
         spam.stdout_delta_bytes = 64;
         spam.drain3_livelock = true;
         assert_eq!(
             decide(&spam, None),
+            Decision::Escalate("drain3_livelock".to_string())
+        );
+    }
+
+    #[test]
+    fn startup_grace_renews_quietly_then_emits_startup_no_progress_once() {
+        let mut window = signals();
+        window.startup_grace_ms = 1_000;
+        window.elapsed_ms = 100;
+        assert_eq!(decide(&window, None), Decision::GraceRenew);
+        assert!(window.in_startup_grace());
+        // Busy or quiet, with or without a contract, grace only observes and renews quietly.
+        let mut busy_grace = window;
+        busy_grace.cpu_delta_ms = 50;
+        busy_grace.busy_no_output_windows = BUSY_NO_OUTPUT_LIMIT;
+        busy_grace.has_progress_contract = true;
+        assert_eq!(decide(&busy_grace, None), Decision::GraceRenew);
+        // Just before the deadline grace is still active; at the deadline it expired.
+        window.elapsed_ms = 999;
+        assert_eq!(decide(&window, None), Decision::GraceRenew);
+        window.elapsed_ms = 1_000;
+        assert_eq!(decide(&window, None), Decision::StartupNoProgress);
+        assert!(window.grace_exhausted_without_progress());
+        // After the single emission, quiet or busy windows stay Quiet until progress returns.
+        window.startup_no_progress_emitted = true;
+        assert_eq!(decide(&window, None), Decision::Quiet);
+        let mut busy_after = window;
+        busy_after.cpu_delta_ms = 50;
+        busy_after.busy_no_output_windows = BUSY_NO_OUTPUT_LIMIT;
+        busy_after.has_progress_contract = true;
+        busy_after.wct_is_cycle = true;
+        busy_after.no_output_hint_emitted = false;
+        assert_eq!(decide(&busy_after, None), Decision::Quiet);
+        // Output progress returns -> normal AutoRenew.
+        let mut recovered = window;
+        recovered.stdout_delta_bytes = 1;
+        assert_eq!(decide(&recovered, None), Decision::AutoRenew);
+        // A disabled grace (`0`) never renews or expires.
+        let mut disabled = signals();
+        disabled.elapsed_ms = 999_999;
+        assert_eq!(decide(&disabled, None), Decision::Heartbeat);
+    }
+
+    #[test]
+    fn output_progress_ends_grace_for_good() {
+        let mut window = signals();
+        window.startup_grace_ms = 1_000;
+        window.output_progress_seen = true;
+        window.elapsed_ms = 100;
+        assert!(!window.in_startup_grace());
+        assert!(!window.grace_exhausted_without_progress());
+        window.stdout_delta_bytes = 5;
+        assert_eq!(decide(&window, None), Decision::AutoRenew);
+        // Seen progress but now silent: normal quiet supervision, not grace.
+        window.stdout_delta_bytes = 0;
+        assert_eq!(decide(&window, None), Decision::Heartbeat);
+        window.quiet_renewals = SILENT_RENEW_LIMIT;
+        window.silent_windows = 2;
+        window.now_ms = 20_000;
+        assert_eq!(
+            decide(&window, None),
+            Decision::Escalate("silent_windows_and_lease_expired".to_string())
+        );
+    }
+
+    #[test]
+    fn busy_no_output_without_contract_hints_once_then_liveness_renews() {
+        let mut window = signals();
+        window.cpu_delta_ms = 40;
+        window.busy_no_output_windows = BUSY_NO_OUTPUT_LIMIT - 1;
+        // Below the threshold: resource activity is not quiet, so no heartbeat and no escalation.
+        assert_eq!(decide(&window, None), Decision::Quiet);
+        window.busy_no_output_windows = BUSY_NO_OUTPUT_LIMIT;
+        assert_eq!(decide(&window, None), Decision::NoOutputHint);
+        // The same busy epoch never hints twice; later windows renew liveness only.
+        window.no_output_hint_emitted = true;
+        assert_eq!(decide(&window, None), Decision::BusyNoOutputRenew);
+        window.busy_no_output_windows = BUSY_NO_OUTPUT_LIMIT + 3;
+        assert_eq!(decide(&window, None), Decision::BusyNoOutputRenew);
+        // A contract changes the verdict to an escalation.
+        window.has_progress_contract = true;
+        assert_eq!(
+            decide(&window, None),
+            Decision::Escalate("suspected_spin".to_string())
+        );
+        // After the escalation landed, the epoch stays silent: no new events or renewals.
+        window.escalation_emitted = true;
+        assert_eq!(decide(&window, None), Decision::Quiet);
+    }
+
+    #[test]
+    fn busy_no_output_with_contract_escalates_as_suspected_spin() {
+        let mut window = signals();
+        window.cpu_delta_ms = 25;
+        window.io_bytes_delta = 4096;
+        window.has_progress_contract = true;
+        window.busy_no_output_windows = BUSY_NO_OUTPUT_LIMIT;
+        assert_eq!(
+            decide(&window, None),
+            Decision::Escalate("suspected_spin".to_string())
+        );
+        // A contract that is declared but satisfied this window is output progress first.
+        window.contract_satisfied = true;
+        assert_eq!(decide(&window, None), Decision::AutoRenew);
+    }
+
+    #[test]
+    fn startup_no_progress_and_suspected_spin_stop_new_events_until_progress() {
+        // Suspected spin already escalated: busy contract windows are Quiet.
+        let mut spun = signals();
+        spun.startup_grace_ms = 0;
+        spun.cpu_delta_ms = 30;
+        spun.has_progress_contract = true;
+        spun.busy_no_output_windows = BUSY_NO_OUTPUT_LIMIT;
+        spun.escalation_emitted = true;
+        assert_eq!(decide(&spun, None), Decision::Quiet);
+        spun.stdout_delta_bytes = 8;
+        assert_eq!(decide(&spun, None), Decision::AutoRenew);
+        // Grace expired and emitted: a late wait-chain cycle does not fire a second escalation.
+        let mut stalled = signals();
+        stalled.startup_grace_ms = 500;
+        stalled.elapsed_ms = 600;
+        stalled.startup_no_progress_emitted = true;
+        stalled.wct_is_cycle = true;
+        assert_eq!(decide(&stalled, None), Decision::Quiet);
+        // Repeated output after grace is output progress and can still livelock-escalate.
+        stalled.wct_is_cycle = false;
+        stalled.stdout_delta_bytes = 4_000;
+        stalled.drain3_livelock = true;
+        assert_eq!(
+            decide(&stalled, None),
             Decision::Escalate("drain3_livelock".to_string())
         );
     }

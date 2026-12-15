@@ -1,4 +1,4 @@
-//! JSON-RPC 2.0 dispatch: the 14 contract methods, the handshake and the error mapping.
+//! JSON-RPC 2.0 dispatch: the 15 contract methods, the handshake and the error mapping.
 //!
 //! Contract §2/§3: nothing but `hello` is served before the handshake, the token is compared in
 //! constant time, an unknown method is `-32601`, and a malformed frame is `-32700` with a `null` id.
@@ -16,7 +16,7 @@ use jobd_proto::{
     JsonRpcRequest, JsonRpcResponse, ListJobsParams, ListJobsResult, LockHolder, MonitorJobParams,
     QueryHealthParams, ReadOutputParams, ReadOutputResult, ReconcileResult, RegistryEvent,
     RemoveJobParams, RemoveJobResult, RenewLeaseParams, RenewLeaseResult, StartJobParams,
-    StopJobParams, StopJobResult, WriteStdinParams,
+    SetCheckinParams, SetCheckinResult, StopJobParams, StopJobResult, WriteStdinParams,
 };
 
 use crate::hexcodec::base64_encode;
@@ -46,6 +46,7 @@ pub fn rpc_error(code: ErrorCode, detail: impl Into<String>) -> JsonRpcError {
 /// Map a registry failure onto its contract code.
 pub fn registry_to_rpc(error: RegistryError) -> JsonRpcError {
     match error {
+        RegistryError::InvalidRequest(detail) => rpc_error(ErrorCode::InvalidRequest, detail),
         RegistryError::StaleFencingToken => rpc_error(
             ErrorCode::StaleFencingToken,
             "expected_fencing_token does not match the stored token",
@@ -127,19 +128,25 @@ fn dispatch(
         }
         methods::RENEW_LEASE => {
             let params: RenewLeaseParams = parse_params(params)?;
-            let (fencing_token, lease_expires_at_ms) = session
-                .registry()
-                .renew_lease(
+            match session.registry().renew_lease(
                     &params.job_id,
                     params.expected_fencing_token,
                     params.lease_ms,
                     crate::unix_ms_now(),
-                )
-                .map_err(|error| (registry_to_rpc(error), false))?;
-            to_value(RenewLeaseResult {
-                fencing_token,
-                lease_expires_at_ms,
-            })
+                ) {
+                Ok((fencing_token, lease_expires_at_ms)) => to_value(RenewLeaseResult {
+                    fencing_token,
+                    lease_expires_at_ms,
+                }),
+                Err(RegistryError::StaleFencingToken) => {
+                    Err((stale_error_from_row(session, &params.job_id)?, false))
+                }
+                Err(error) => Err((registry_to_rpc(error), false)),
+            }
+        }
+        methods::SET_CHECKIN => {
+            let params: SetCheckinParams = parse_params(params)?;
+            to_value(handle_set_checkin(session, params).map_err(no_close)?)
         }
         methods::STOP_JOB => {
             let params: StopJobParams = parse_params(params)?;
@@ -248,6 +255,70 @@ fn handle_hello(
         pid: session.config().pid,
         user_hash: session.config().user_hash.clone(),
     })
+}
+
+/// `ERR_STALE_FENCING_TOKEN` carrying the row's current token and state (contract §2).
+fn stale_error_from_row(
+    session: &Arc<Session>,
+    job_id: &str,
+) -> Result<JsonRpcError, (JsonRpcError, bool)> {
+    match session.registry().get_job(job_id) {
+        Ok(Some(row)) => Ok(crate::watchdog::stale_fencing_error(
+            row.fencing_token,
+            row.state,
+        )),
+        Ok(None) => Err((
+            rpc_error(ErrorCode::JobNotFound, format!("no job {job_id}")),
+            false,
+        )),
+        Err(error) => Err((registry_to_rpc(error), false)),
+    }
+}
+
+/// `set_checkin` (wave 4 §1): validate, call the registry and translate the outcome.
+///
+/// Stale tokens carry `data.current_fencing_token` and `data.state` so a caller can retry with
+/// the current owner token; a terminal job is `ERR_INVALID_STATE` and a missing one
+/// `ERR_JOB_NOT_FOUND`.
+fn handle_set_checkin(
+    session: &Arc<Session>,
+    params: SetCheckinParams,
+) -> Result<SetCheckinResult, JsonRpcError> {
+    crate::checkin::validate_set_checkin(&params)
+        .map_err(|detail| rpc_error(ErrorCode::InvalidRequest, detail))?;
+    match session.registry().set_checkin(
+        &params.job_id,
+        params.expected_fencing_token,
+        params.check_every_ms,
+        params.expected_max_ms,
+        params.clear,
+        params.progress_contract.clone(),
+        crate::unix_ms_now(),
+    ) {
+        Ok(row) => Ok(SetCheckinResult {
+            job_id: row.job_id,
+            fencing_token: row.fencing_token,
+            check_every_ms: row.check_every_ms,
+            expected_max_ms: row.expected_max_ms,
+            next_check_due_ms: row.next_check_due_ms,
+            deadline_at_ms: row.deadline_at_ms,
+            progress_contract: row.progress_contract,
+        }),
+        Err(RegistryError::StaleFencingToken) => {
+            match session.registry().get_job(&params.job_id) {
+                Ok(Some(row)) => Err(crate::watchdog::stale_fencing_error(
+                    row.fencing_token,
+                    row.state,
+                )),
+                Ok(None) => Err(rpc_error(
+                    ErrorCode::JobNotFound,
+                    format!("no job {}", params.job_id),
+                )),
+                Err(error) => Err(registry_to_rpc(error)),
+            }
+        }
+        Err(error) => Err(registry_to_rpc(error)),
+    }
 }
 
 fn handle_read_output(
@@ -552,6 +623,12 @@ mod tests {
                 output_bytes_cap: 1024,
                 lease_expires_at_ms: now + 1_000,
                 created_at_ms: now,
+                startup_grace_ms: 0,
+                check_every_ms: None,
+                expected_max_ms: None,
+                next_check_due_ms: None,
+                deadline_at_ms: None,
+                progress_contract: None,
             })
             .expect("insert");
 
@@ -606,6 +683,12 @@ mod tests {
                 output_bytes_cap: 8,
                 lease_expires_at_ms: now + 1_000,
                 created_at_ms: now,
+                startup_grace_ms: 0,
+                check_every_ms: None,
+                expected_max_ms: None,
+                next_check_due_ms: None,
+                deadline_at_ms: None,
+                progress_contract: None,
             })
             .expect("insert");
         session
@@ -673,6 +756,12 @@ mod tests {
                     output_bytes_cap: 8,
                     lease_expires_at_ms: now + 1_000,
                     created_at_ms: now + index as i64,
+                    startup_grace_ms: 0,
+                    check_every_ms: None,
+                    expected_max_ms: None,
+                    next_check_due_ms: None,
+                    deadline_at_ms: None,
+                    progress_contract: None,
                 })
                 .expect("insert");
         }
@@ -731,6 +820,12 @@ mod tests {
                 output_bytes_cap: 8,
                 lease_expires_at_ms: now + 1_000,
                 created_at_ms: now,
+                startup_grace_ms: 0,
+                check_every_ms: None,
+                expected_max_ms: None,
+                next_check_due_ms: None,
+                deadline_at_ms: None,
+                progress_contract: None,
             })
             .expect("insert");
         // 100 bytes were written in total, but only the last 10 survived on disk.
@@ -777,6 +872,12 @@ mod tests {
                 output_bytes_cap: 1 << 20,
                 lease_expires_at_ms: now + 1_000,
                 created_at_ms: now,
+                startup_grace_ms: 0,
+                check_every_ms: None,
+                expected_max_ms: None,
+                next_check_due_ms: None,
+                deadline_at_ms: None,
+                progress_contract: None,
             })
             .expect("insert");
         let (reply, _) = process_frame(

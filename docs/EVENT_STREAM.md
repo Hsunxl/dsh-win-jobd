@@ -101,7 +101,7 @@ RUST_TEST_THREADS=2 cargo test -p dsh-win-jobd --offline --test event_stream
   test real_daemon_event_stream_is_exactly_once_and_resumes_across_disconnect ... ok
   test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; finished in 5.7-5.9s
 
-# package suite (required acceptance)
+# package suite (wave-3 run; post-wave-4 totals: 322 Rust across 42 binaries, 146 Node, 154 files)
 RUST_TEST_THREADS=2 cargo test -p dsh-win-jobd --offline
   lib unit tests:            86 passed; 0 failed
   tests/cli_smoke.rs:         6 passed; 0 failed
@@ -109,7 +109,7 @@ RUST_TEST_THREADS=2 cargo test -p dsh-win-jobd --offline
   tests/job_nesting.rs:       2 passed; 0 failed   (another task's target, present in the workspace)
   tests/watchdog_surface.rs: 14 passed; 0 failed
 
-# adapter suite (required acceptance)
+# adapter suite (wave-3 run)
 cd packages/dsh-win-jobd && node --test
   tests 109, pass 109, fail 0 (7.0 s); includes event-stream.test.mjs (2 real-daemon tests, repeated 3x green)
 
@@ -161,3 +161,87 @@ real-process gate; adding `G10_EVENT_STREAM_INTEGRITY` (gate-client + run-gates 
 10. **Real-daemon adapter tests depend on a build.** They locate `target/debug`, then
     `target/release`, or `DSH_JOBD_EXE`; with no binary they are reported as skipped, so a clean
     checkout without `cargo build` does not run them.
+
+## 6. Wave 4 supervision events and the wake path
+
+### 6.1 Wire kinds and payloads
+
+Wave 4 adds four `attach_events` kinds on the same replay stream (`crates/jobd-proto/src/types.rs`);
+they are additive to protocol v1, so an old adapter that does not know them still pages past them:
+
+| kind | payload (`payload_json`) | emitted by |
+| --- | --- | --- |
+| `checkin_due` | `{ job_id, fencing_token, due_at_ms, fired_at_ms, check_every_ms, missed_periods, next_check_due_ms, deadline_at_ms?, state }` | periodic check-in timer; missed periods coalesce into one event with their total |
+| `checkin_deadline` | `{ job_id, fencing_token, deadline_at_ms, fired_at_ms, expected_max_ms, check_every_ms?, state }` | one-shot deadline timer (disarms itself) |
+| `startup_no_progress` | `{ job_id, fencing_token, startup_grace_ms, elapsed_ms, health, tail_excerpt }` | startup grace elapsed with zero output progress |
+| `no_output_hint` | `{ job_id, fencing_token, busy_no_output_windows, threshold, health, tail_excerpt }` | busy CPU/IO without output progress and **no** progress contract |
+
+`watchdog_escalation` gains reason `suspected_spin` (busy without output progress **with** a
+declared contract); its existing payload shape is unchanged. Any terminal state and
+`remove_job` clear both timers in the same registry transaction, so no `checkin_*` event is
+appended for a terminal or removed job afterwards.
+
+### 6.2 Adapter relay (`packages/dsh-win-jobd`)
+
+- `_applyEvent` branches on `checkin_due`, `checkin_deadline`, `startup_no_progress` and
+  `no_output_hint` (via `parseCheckinPayload` in `src/watchdog.mjs`) in addition to the existing
+  watchdog kinds. Mirror fields update from the payload: `checkin_due` sets `nextCheckDueAt`,
+  `deadlineAt` and `checkEveryMs`; `checkin_deadline` clears `deadlineAt`; the grace/hint payloads
+  adopt `health` (and `startup_no_progress` projects the wire state to `suspected_stall`).
+- `watchdog_escalation` with reason `suspected_spin` keeps the existing seam event relay and
+  reviewer hook path and additionally queues a model notice.
+- Notices are collected while an event batch is applied and flushed after the batch
+  (`_flushCheckinNotices`): repeated `checkin_due` for one job coalesce into one notice whose
+  `missed_periods` is the sum; notices for jobs terminal in the mirror at flush time are dropped;
+  `settled` / `removed` cancel the mirrored timers and any pending notice state.
+- **Wake path.** The live TUI composition has no host schedule service (evidence: bundles
+  `@deepseek-ai/dsh-base`, `@deepseek-harness-tui/dsh-tui`, `dsh-flash-presets`,
+  `dsh-working-activity`, `dsh-tui-team-board` mount neither `schedule` nor `tool-schedule`).
+  The adapter turns each notice into a model-facing user message and delivers it through the same
+  interface `@deepseek-ai/dsh-tool-jobs` uses:
+  `ctx.get('agents')?.get(record.owner)` -> `agent.status === 'idle'` + `checkinDelivery: 'wakeup'`
+  -> `agent.followup(message)`; busy owner, `quiet` mode, or a spent `maxCheckinWakes` budget
+  (per owner, `checkin_due` + `no_output_hint` only) -> `agent.inject(message)`. A missing agent is
+  logged (`no live agent for owner`) and dropped.
+- Message shape: frozen `{ id: randomUUID(), role: 'user', content: [{ type: 'text', text }],
+  source: { kind: 'win-jobd-checkin', form: 'notice', summary } }`; `config.createUserMessage`
+  may replace the builder. Notice texts name the job id, kind, label and state, quote health
+  highlights (`silent_windows`, `busy_no_output_windows`, `wct_note`), next/deadline times, and
+  suggested `job_output` / `job_health` / `job_watch` / `job_kill` actions per kind.
+- Model tools `job_watch` and `job_health` are registered by `dsh-win-jobd/tool` only while the
+  active `jobs` provider exposes `watch()` and `health()`; `watch` drives `set_checkin` through the
+  serialized outbox with stale-fencing-token retry (3 attempts) and `health` drives `query_health`
+  with optional on-demand `probes`.
+
+### 6.3 Verification and evidence (adapter side)
+
+```text
+# adapter suites (host-free; fresh run)
+cd packages/dsh-win-jobd
+node --test test/checkin.test.mjs
+  tests 38, pass 38, fail 0
+node --test test/frame.test.mjs test/hello.test.mjs test/errors.test.mjs test/readat.test.mjs test/pipe.test.mjs test/registry.test.mjs test/wave2.test.mjs test/cordis-override.test.mjs test/checkin.test.mjs
+  tests 144, pass 144, fail 0
+node --test test/event-stream.test.mjs
+  tests 2, pass 2, fail 0  (existing real-daemon relay + lease-renewal tests still green)
+```
+
+`test/checkin.test.mjs` covers: config hooks -> `start_job` params and mirror adoption from
+`StartJobResult` / `list_jobs`; `set_checkin` mapping, stale-token retry, terminal/non-stale
+refusals and ownership; `query_health` probes on demand only; notice delivery for every event
+kind (idle `followup` vs busy/`quiet` `inject`), the per-owner wake budget, coalescing of one
+event batch, drop-on-terminal, settle cancelling pending notices, missing-agent logging, the
+frozen message/source shape and the `createUserMessage` hook; and the host-free `job_watch` /
+`job_health` tool factory (arguments, validation, unavailable-provider errors).
+
+The existing real-daemon relay test now passes `--startup-grace-ms 0` to its throwaway daemon:
+wave 4 makes the default 5-minute startup grace observe-only (no escalation of a quiet sleeper),
+which would otherwise hide the `watchdog_escalation` this test exists to verify.
+
+At wave-4 integration this is closed on both sides: gate G11 drives the real daemon through
+`checkin_due` / `checkin_deadline` / settlement cancellation and replays the event payloads;
+`test/checkin.test.mjs` covers adapter delivery (due/deadline/grace/hint notices, followup idle vs
+inject busy, wake budget, coalescing, drop on terminal, settle cancels timers, `watch`/`unwatch`/
+`health`, tool factory, `createUserMessage` fallback), and `test/event-stream.test.mjs` keeps the
+real-daemon smoke. `docs/WAVE4_SUPERVISION.md` is the contract; `docs/HOST_CONTEXT_VERIFICATION.md`
+proves the notice lands in a real host model request.

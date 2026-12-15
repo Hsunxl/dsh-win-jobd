@@ -13,10 +13,14 @@
 //! Privacy: no user paths, host names or private channel names appear here.
 
 pub mod novelty;
+pub mod optional;
 pub mod sample;
 
 pub use novelty::{
     novelty_tracker, template_line, NoveltyTracker, DEFAULT_WINDOW_BYTES, DEFAULT_WINDOW_LINES,
+};
+pub use optional::{
+    file_stamp, files_probe, memory_probe, read_file_stamp, FileStamp,
 };
 pub use sample::{
     echo_input_disabled, sample_tree, sample_tree_detailed, sample_tree_with_notes,

@@ -80,3 +80,61 @@ pub fn thread_ids_for_processes(pids: &[u32]) -> Vec<u32>;
 // win_ffi::wct
 impl WaitChainSession { pub fn walk_threads(&self, thread_ids: &[u32], flags: u32) -> Vec<(u32, Win32Result<WaitChain>)>; }
 ```
+
+## dsh-win-jobd adapter additions (wave 4)
+
+Additive to the installed `@deepseek-ai/dsh-jobs` seam; the wire shapes above are already frozen in
+`crates/jobd-proto/src/types.rs`. The adapter modules live in `packages/dsh-win-jobd/src`.
+
+### Client / RPC
+
+- `METHODS.SET_CHECKIN = 'set_checkin'` (`src/rpc.mjs`, last entry of `METHOD_NAMES`).
+- `SidecarClient.setCheckin(params)` (`src/client.mjs`): snake_case
+  `{ job_id, expected_fencing_token, check_every_ms?, expected_max_ms?, clear?, progress_contract? }`;
+  validates `*_ms` in `0..=MAX_CHECKIN_MS` (`30 days`), rejects `clear: true` combined with timer
+  fields, and forwards an empty `progress_contract` to clear a stored contract.
+- `SidecarClient.queryHealth(jobId, probes?)` accepts optional
+  `probes: { memory?: boolean, files?: string[] }`; empty probes are omitted so the periodic path
+  never probes.
+
+### Registry surface (not part of `ctx.jobs`)
+
+```js
+await registry.watch(jobId, { owner?, checkEveryMs?, expectedMaxMs?, clear?, progressContract? })
+  // -> wire SetCheckinResult; serialized outbox + 3-attempt stale-fencing retry; updates mirror
+await registry.unwatch(jobId, { owner? })            // watch(..., { clear: true })
+await registry.health(jobId, { owner?, probes? })    // -> wire QueryHealthResult
+```
+
+- Ownership uses `_expect(jobId, owner)` like other registry methods
+  (`JOB_NOT_FOUND` / `JOB_FOREIGN_SESSION`).
+- Mirror records/views carry `checkEveryMs`, `expectedMaxMs`, `nextCheckDueAt`, `deadlineAt`,
+  `progressContract` (`{ files, log_patterns }` or `null`), populated from `start_job` params and
+  reply (`next_check_due_ms` / `deadline_at_ms`), `set_checkin` results and `list_jobs` rows.
+- `DEFAULT_CONFIG` additions: `checkEveryMs: null`, `expectedMaxMs: null`, `checkinFor: null`,
+  `progressContractFor: null`, `startupGraceMs: null`, `startupGraceMsFor: null`,
+  `checkinDelivery: 'wakeup'`, `maxCheckinWakes: 12`, `createUserMessage: null`. Invalid values
+  throw at construction; invalid hook results throw synchronously from `start()` before anything
+  registers.
+- `_applyEvent` handles `checkin_due`, `checkin_deadline`, `startup_no_progress`,
+  `no_output_hint` and `watchdog_escalation` reason `suspected_spin`; notices flush after each
+  event batch through `ctx.get('agents')?.get(owner)` (`followup` idle + `wakeup`, else `inject`).
+- Exports (`src/index.mjs` and package subpaths): `CHECKIN_SOURCE_KIND = 'win-jobd-checkin'`,
+  `CHECKIN_DELIVERY`, `MAX_CHECKIN_MS`, `DEFAULT_MAX_CHECKIN_WAKES`, notice text/message builders
+  in `dsh-win-jobd/checkin`, `CHECKIN_EVENT_KINDS` / `isCheckinEventKind` /
+  `parseCheckinPayload` / `SUSPECTED_SPIN_REASON` from `src/watchdog.mjs`.
+
+### Model tools
+
+- `dsh-win-jobd/checkin-tool` (`src/checkin-tool.mjs`): pure
+  `createCheckinTools({ defineTool, getJobs, now? })` -> definitions `[job_watch, job_health]`.
+  `job_watch({ job_id, expected_max_ms?, check_every_ms?, clear?, progress_contract? })` returns
+  text JSON of `watch()`; `job_health({ job_id, memory?, files? })` returns text JSON of
+  `health()`. Both pass `exec.agent?.id` as `owner` and refuse with clear messages when the
+  provider lacks the method.
+- `dsh-win-jobd/tool` (`src/tool.mjs`): Cordis plugin `name = 'win-jobd-tool'`,
+  `inject = ['tools']`, static `import { defineTool } from '@deepseek-ai/dsh-tools'` (optional
+  peer dependency), registering the two tools only while the active `jobs` provider exposes
+  `watch()` and `health()`.
+- Message source: `{ kind: 'win-jobd-checkin', form: 'notice', summary }`; default message is a
+  frozen `{ id, role: 'user', content: [{ type: 'text', text }], source }` (no host import).

@@ -25,6 +25,7 @@ pub mod job;
 pub mod ntdll;
 pub mod pipe;
 pub mod process;
+pub mod psapi;
 pub mod rm;
 pub mod snapshot;
 pub mod sqlite;

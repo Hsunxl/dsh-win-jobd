@@ -26,6 +26,7 @@ const REAL_ONLY = new Set([
   'G7_STALL_WATCHDOG_FENCING_CAS',
   'G8_LIVELOCK_AND_PUSH_MONITOR',
   'G10_EVENT_STREAM_INTEGRITY',
+  'G11_SUPERVISION_TIMERS',
 ]);
 const MOCK_NOTE = 'in-memory mock: this run proves the wire protocol + orchestration path only, not kernel process semantics';
 

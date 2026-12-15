@@ -59,7 +59,7 @@ Two independent per-job timers, persisted on the `jobs` row so they survive daem
   `due_at_ms` = first missed due. `next_check_due_ms` is the first due time strictly after
   `fired_at_ms`. The periodic timer keeps running until cleared, replaced or the job ends.
 - **Deadline** (`expected_max_ms`): one-shot at `now + n`; emits one `checkin_deadline` and disarms
-  (`deadline_at_ms` becomes absent).
+  (both `deadline_at_ms` and `expected_max_ms` become absent from `JobView`/`SetCheckinResult`).
 - **Cancellation**: any terminal state (`completed`, `failed`, `cancelled`) and `remove_job` clear
   both timers in the same registry transaction as the state change; no `checkin_*` event may be
   appended for a terminal/removed job afterwards (early completion cancels both timers).
@@ -82,7 +82,7 @@ Config additions (`DEFAULT_CONFIG`, all optional):
 - `startupGraceMsFor: null` / `startupGraceMs: null` — forwarded as `startup_grace_ms`; `null` lets the daemon default apply
 - `checkinDelivery: 'wakeup'` — `'wakeup'` wakes an idle owner, `'quiet'` always injects
 - `maxCheckinWakes: 12` — per-owner budget of idle wakes caused by periodic check-ins/hints; after it is spent the notice is injected instead
-- `createUserMessage: null` — test/host injection hook; default resolves `createUserMessage` from `@deepseek-ai/dsh-llm` (sibling of the seam URL, then bare import) and falls back to a frozen `{ id, role: 'user', content, source }` object
+- `createUserMessage: null` — optional injection hook (an object factory, e.g. the host's `createUserMessage`); default is a local frozen `{ id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'win-jobd-checkin', form: 'notice', summary } }` object, so the zero-dep adapter needs no host import
 
 Registry surface (not part of the `ctx.jobs` seam):
 
@@ -129,6 +129,10 @@ tests stay host-free). Tools, registered only when the active `jobs` provider is
   heartbeat/auto-renew until output progress returns. Later output progress -> normal `AutoRenew`
   back to `working`.
 - `startup_no_progress` payload: `{ job_id, fencing_token, startup_grace_ms, elapsed_ms, health, tail_excerpt }`.
+- After `startup_no_progress` was emitted, quiet or busy-no-output windows yield `Decision::Quiet`
+  — no heartbeat/auto-renew and no further escalations or events — until output progress returns
+  (an external `renew_lease` / verdict may still move the row). `set_checkin` remains available
+  (the model can extend/replace timers or clear).
 
 ## 5. Output-only progress and suspected spin (item 4, daemon)
 
@@ -152,7 +156,7 @@ Replace the current `made_progress` rule (`cpu>0 || io>0 || new_port || new_log`
   5. echo disabled and quiet -> `InputRequired`
   6. grace active (see section 4) -> grace renewal
   7. grace expired without output progress -> `startup_no_progress` (section 4)
-  8. `busy_no_output_windows >= BUSY_NO_OUTPUT_LIMIT` with a declared contract -> `Escalate("suspected_spin")` (state `suspected_stall`, `watchdog_escalation` event, lease deadline set to `now`); without a contract -> emit exactly one `no_output_hint` event per busy epoch and keep liveness-renewing (`auto_renewed` reason `liveness_busy_no_output`) with **no** state transition and no escalation
+  8. `busy_no_output_windows >= BUSY_NO_OUTPUT_LIMIT` with a declared contract -> `Escalate("suspected_spin")` (state `suspected_stall`, `watchdog_escalation` event, lease deadline set to `now`; `escalation_emitted` keeps later windows event-free until output progress returns); without a contract -> emit exactly one `no_output_hint` event per busy epoch and keep liveness-renewing (`auto_renewed` reason `liveness_busy_no_output`) with **no** state transition and no escalation
   9. quiet windows: existing bounded `Heartbeat` (`quiet_renewals < SILENT_RENEW_LIMIT`, reason `liveness_heartbeat`) then `Escalate("silent_windows_and_lease_expired")` when `silent_windows >= 2 && now >= lease_expires_at_ms`
 - `no_output_hint` payload: `{ job_id, fencing_token, busy_no_output_windows, threshold, health, tail_excerpt }`.
 - Health JSON additions (each probe window): `output_progress`, `resource_activity`,
@@ -177,5 +181,5 @@ Replace the current `made_progress` rule (`cpu>0 || io>0 || new_port || new_log`
 
 - Daemon Rust tests: `checkin` timing/coalescing/CAS/remove/cancel-on-settle/restart; grace expiry + no further renewals; output-only progress (CPU-busy no output with contract -> `suspected_spin`, without -> `no_output_hint` only; quiet unchanged; log/port/tree/contract signals each count); WCT rotation covers all threads over rounds and finds a cycle in a later batch; optional probes only when requested / contract file progress.
 - Adapter JS tests (host-free stub agent): check-in due/deadline/grace/hint notices, followup idle vs inject busy, wake budget, coalescing, drop on terminal, settle cancels timers, `watch`/`unwatch`/`health` and the tool factory, `createUserMessage` fallback.
-- Real-daemon end-to-end: adapter against the real exe delivers a due check-in notice and delivers nothing after early settlement (gate G11 to be added at integration).
-- **Host-context test (item 6)**: boot the installed real host (`@deepseek-ai/dsh-agent-loop` + agents + a fake LLM provider that records every request) with our adapter in the composition; a check-in notice delivered through `ctx.agents` must appear in the next model request's messages (idle `followup` opens a turn; busy `inject` lands in the next step), proving the message crossed the wake interface into model context. Evidence recorded in `docs/E2E_HOST_CONTEXT.md` (or the gate doc).
+- Real-daemon end-to-end: gate G11 (`tools/gate-client.mjs`) covers the wire side — timers due/deadline/cancel, `set_checkin` CAS + clear, optional probes only on request, grace expiry, `suspected_spin` vs `no_output_hint`, contract file progress; the adapter's real-daemon smoke and `packages/dsh-win-jobd/test/event-stream.test.mjs` cover the JS delivery side.
+- **Host-context test (item 6)**: boot the installed real host (`@deepseek-ai/dsh-agent-loop` + agents + a fake LLM provider that records every request) with our adapter in the composition; a check-in notice delivered through `ctx.agents` must appear in the next model request's messages (idle `followup` opens a turn; busy `inject` lands in the next step), proving the message crossed the wake interface into model context. Implemented in `tools/host-context/verify-wake.mjs` (4/4 checks pass) with evidence and route proof in `docs/HOST_CONTEXT_VERIFICATION.md`.

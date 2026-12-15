@@ -67,11 +67,13 @@ tools/                run-gates.mjs, gate-client.mjs (G1..G8), mock-sidecar.mjs
 
 ```powershell
 cd D:/A_Whats_DSH/dsh-win-jobd
-cargo test --workspace --offline          # 250 tests, ~40 s
-cargo build --release --offline           # target/release/dsh-win-jobd.exe
-node tools/run-gates.mjs --exe target/release/dsh-win-jobd.exe   # G1..G9, ~60 s
-cd packages/dsh-win-jobd; node --test     # 104 tests
-cd ../..; node scripts/privacy-audit.mjs  # must print 0 hits
+cargo test --workspace --offline          # 322 tests across 42 binaries, ~80 s
+cargo build --release --offline           # target/release/dsh-win-jobd.exe (+ fixtures)
+node tools/run-gates.mjs --exe target/release/dsh-win-jobd.exe   # G1..G11, ~100 s
+cd packages/dsh-win-jobd; node --test     # 146 tests
+cd ../..; node tools/host-context/verify-wake.mjs   # real host wake proof, 4/4 checks
+node tools/host-context/check-route.mjs   # live TUI composition route evidence
+node scripts/privacy-audit.mjs            # must print 0 hits
 node scripts/check-upstream-redlines.mjs  # stop-work redlines vs the local upstream tree
 ```
 
@@ -103,26 +105,46 @@ Two traps worth remembering:
 binary:   dsh-win-jobd.exe   (--serve | --broker-worker | --version)
 pipe:     \\.\pipe\dsh-win-jobd-v1-<owner_hash>-<profile_hash8>   (override: DSH_JOBD_PIPE)
 state:    %LOCALAPPDATA%\dsh-win-jobd\<profile_hash8>\  (jobd.lock.json, registry.db, postmortems/)
-banner:   {pipe, token?, lock, pid, proto_version, job_nesting:{in_job:bool|null, policy:"warn_continue"}}
-boot:     dsh-win-jobd: sqlite=<ver> (<module>) probe_ms=<n> lease_ms=<n> state_dir=<...> pipe=<...>
+banner:   {pipe, token?, lock, pid, proto_version, job_nesting:{in_job:bool|null, policy:"warn_continue"},
+           startup_grace_ms, sample_memory}
+boot:     dsh-win-jobd: sqlite=<ver> (<module>) probe_ms=<n> lease_ms=<n> startup_grace_ms=<n>
+          probe_memory=<bool> state_dir=<...> pipe=<...>
 stderr:   boot fingerprint, plus one JSON warning line when the daemon is nested in an outer Job
 flags:    --probe-interval-ms (default 3000, min 50) | --lease-ms (default 15000, min 100)
+          --startup-grace-ms (default 300000, 0 disables) | --probe-memory (default off)
 calls:    hello, start_job, read_output, query_health, renew_lease, stop_job, list_jobs, remove_job,
-          reconcile, attach_events, diagnose_lock, write_stdin, apply_watchdog_verdict, monitor_job
-states:   starting, working, input_required, suspected_stall, cancelled, completed, failed,
-          quarantined, starting_failed
+          reconcile, attach_events, diagnose_lock, write_stdin, apply_watchdog_verdict, monitor_job,
+          set_checkin
+states:   spawning, working, suspected_stall, input_required, stopping, completed, failed, cancelled, uncertain
 verdicts: RENEW_LEASE | ESCALATE_INPUT_REQUIRED | NUDGE_FOREGROUND | TERMINATE_AND_POSTMORTEM
-errors:   -32009 ERR_STALE_FENCING_TOKEN (data: {current_fencing_token, state}) is the one that matters
-events:   input_required | watchdog_escalation | foreground_nudge | auto_renewed | lease_expired
+errors:   -32009 ERR_STALE_FENCING_TOKEN (data: {current_fencing_token, state}) is the one that matters;
+          -32004 ERR_INVALID_STATE for set_checkin on a terminal job
+renewals: auto_renewed reasons: startup_grace | liveness_busy_no_output | liveness_heartbeat | (plain progress)
+events:   input_required | watchdog_escalation (reasons incl. suspected_spin) | foreground_nudge |
+          auto_renewed | lease_expired | checkin_due | checkin_deadline | startup_no_progress | no_output_hint |
+          settled | removed
+health:   probe window keys + output_progress, resource_activity, busy_no_output_windows, grace_active,
+          grace_expires_at_ms, has_progress_contract, contract_satisfied, wct_scanned_threads,
+          wct_total_threads, wct_cursor, wct_note; query_health adds checkin{...} and, only on request,
+          probes {memory, files}
 ```
 
 ## 8. Known limitations (measured, not assumed)
 
-- The WCT walk is a bounded sample, not a proof: at most 8 threads per window (`MAX_WCT_THREADS`), so a
-  cycle held outside that subset is missed; `health.wct_note` says what was walked (`docs/WCT_WALK.md`).
-  `WCT_OUT_OF_PROC_FLAG` lets a chain cross the job boundary, so a cycle can name a thread outside it.
-  `query_health` still reports the last probe window's walk, it does not walk on demand.
-- `SILENT_RENEW_LIMIT = 4` windows is a reasoned default, not a contract constant.
+- The WCT walk is a bounded sample per walk (8 threads, `MAX_WCT_THREADS`) rotating over rounds on a
+  background worker; a cycle is found once rotation reaches it, not necessarily in the first window.
+  `health.wct_note` states the `x/y` coverage (`docs/WCT_WALK.md`); `WCT_OUT_OF_PROC_FLAG` lets a chain
+  cross the job boundary; `query_health` reports the last completed walk, not a live one.
+- Output-only progress cannot separate a CPU-heavy compute job from a spin: without a `progress_contract`
+  it only emits one `no_output_hint` and keeps liveness-renewing; with a contract the declared files/log
+  patterns decide. `SILENT_RENEW_LIMIT = 4` and `BUSY_NO_OUTPUT_LIMIT = 4` windows are defaults.
+- Startup grace (default 5 min) is observe-only; at expiry a job with zero output progress gets one
+  `startup_no_progress` and stops being auto-renewed until output progress returns.
+- Check-in delivery is adapter-owned because the live TUI composition mounts no host `schedule` service:
+  the daemon owns durable timers and the adapter wakes the owner via `ctx.agents` (`followup`/`inject`).
+  A notice for a missing agent is logged and dropped; the `dsh-win-jobd/tool` plugin needs host resolution
+  of `@deepseek-ai/dsh-tools` and is covered host-free in tests only (not mounted in the live profile).
+  `docs/HOST_CONTEXT_VERIFICATION.md` proves the adapter's default notice reaches real host model requests.
 - `job_events` has no retention or cleanup: the table grows with every job for the life of the state
   directory. `attach_events` is a replay tail; the adapter's event subscription is what makes delivery
   live (`docs/EVENT_STREAM.md`).
@@ -148,23 +170,34 @@ events:   input_required | watchdog_escalation | foreground_nudge | auto_renewed
 1. **Publish the RFC upstream?** `docs/UPSTREAM_DISCUSSION_9515_RFC.md` is reply-ready. Upstream has no
    issues/PRs; the channel is Discussion #9515. Nothing has been posted. Posting is public and
    irreversible, so it stays with the owner.
-2. **Wave 4 scope**, if any: the remaining candidates are in §10.
+2. **Wave 5 scope**, if any: the remaining candidates are in §10. Wave 4 (supervision) shipped:
+   check-in timers + model wake, startup grace, output-only progress + contract, WCT rotation, optional
+   probes, gate G11 and the host-context verification (`docs/WAVE4_SUPERVISION.md`,
+   `docs/HOST_CONTEXT_VERIFICATION.md`).
 
-## 10. Backlog (wave 4 candidates)
+## 10. Backlog (wave 5 candidates)
 
-1. WCT escalation gate: `crates/win-probes/src/bin/wct-child.rs deadlock` already produces a real cycle
-   and a manual `--serve` run showed `wct_is_cycle=true` -> `watchdog_escalation` at `suspected_stall`;
-   turn that into a gate (G11) so the escalation path cannot regress silently.
+1. WCT escalation gate (G12): `crates/win-probes/src/bin/wct-child.rs deadlock` produces a real cycle and
+   `tests/supervision.rs` covers later-batch cycle escalation, but no gate yet drives rotation + cycle
+   through the real daemon's event stream.
 2. `job_events` retention: the table has no cap or pruning and grows for the life of the state
    directory; decide a policy and test it.
 3. Adapter event projection edges recorded in `docs/EVENT_STREAM.md` §5: `settled` ignores
    `payload_json.state/exit_code`, `reconciled` is not treated as a settle event, and `_pumpLoop` polls
    only while it holds a locally non-terminal job.
-4. Move the WCT walk behind `Backend::sample` (today `probe_loop` calls `win_probes::wct_tree_walk`
-   directly because `HealthSample` carries no notes/flag).
+4. Move the WCT walk behind `Backend::sample` (today `probe_loop` spawns the background worker calling
+   `win_probes::wct_tree_walk` directly because `HealthSample` carries no notes/flag).
 5. `broker_is_job_free()` is still never called at runtime: the daemon's startup check is the same
    kernel query and the broker inherits the daemon's Job, so it is equivalent today; revisit if the
    broker ever gets its own Job.
+6. Producer-side progress contract: upstream `tool-bash`/`tool-terminal`/`tool-workflow` do not pass a
+   contract in `JobSpec`; today the model declares one via `job_watch` (or the adapter hook
+   `progressContractFor`). Revisit if upstream adds a `JobSpec` field.
+7. In-profile tool plugin mount: `dsh-win-jobd/tool` (`job_watch`, `job_health`) is covered host-free; an
+   end-to-end mount inside a real TUI profile (and optional delegation to a host `schedule` service when
+   a composition mounts one) is still unverified.
+8. Check-in ergonomics: notice text/tool description tuning and a documented default policy for
+   `checkEveryMs`/`expectedMaxMs` in profiles (adapter defaults are off).
 
 ## 11. Where the rationale lives
 
@@ -174,5 +207,7 @@ events:   input_required | watchdog_escalation | foreground_nudge | auto_renewed
 - `docs/PROBES.md` — recorded toolchain/kernel probes (raw-dylib, class 92, ConPTY shape, x64 pid-list layout).
 - `docs/FINDING_EXIT_CODE_OBSERVABILITY.md`, `docs/WCT_WALK.md`, `docs/JOB_NESTING.md`, `docs/EVENT_STREAM.md`,
   `docs/BROKER_TIMEOUT.md` — the wave-3 findings, designs and evidence.
+- `docs/WAVE4_SUPERVISION.md`, `docs/HOST_CONTEXT_VERIFICATION.md`, `tools/host-context/` — the wave-4
+  contract, the real-host wake proof and its harness (`verify-wake.mjs`, `check-route.mjs`).
 - `docs/WAVE2_CONTRACT.md` — the frozen unit split used for the parallel wave.
 - `docs/UPSTREAM_*` — the upstream issue and the #9515 RFC.

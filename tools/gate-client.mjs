@@ -48,6 +48,7 @@ export const GATES = [
   'G8_LIVELOCK_AND_PUSH_MONITOR',
   'G9_EXIT_CODE_CUSTODY',
   'G10_EVENT_STREAM_INTEGRITY',
+  'G11_SUPERVISION_TIMERS',
 ];
 /**
  * Per-gate start-up flags, exactly as docs/WAVE2_CONTRACT.md section 4 spells them.
@@ -57,10 +58,15 @@ export const GATES = [
  * job alive, so the lease has to be the server's configuration.
  */
 export const GATE_LAUNCH_ARGS = {
-  G6_QUIET_CPU_AUTO_RENEW: ['--lease-ms', '400', '--probe-interval-ms', '150'],
-  G7_STALL_WATCHDOG_FENCING_CAS: ['--lease-ms', '400', '--probe-interval-ms', '150'],
-  G8_LIVELOCK_AND_PUSH_MONITOR: ['--probe-interval-ms', '150'],
-  G10_EVENT_STREAM_INTEGRITY: ['--lease-ms', '400', '--probe-interval-ms', '150'],
+  // Wave 4 gives every job a 5-minute startup grace window by default. These legacy gates were
+  // written against the pre-grace escalation clock (lease expiry measured in hundreds of ms), so
+  // they disable the grace explicitly; G11 covers the grace behaviour itself.
+  G6_QUIET_CPU_AUTO_RENEW: ['--lease-ms', '400', '--probe-interval-ms', '150', '--startup-grace-ms', '0'],
+  G7_STALL_WATCHDOG_FENCING_CAS: ['--lease-ms', '400', '--probe-interval-ms', '150', '--startup-grace-ms', '0'],
+  G8_LIVELOCK_AND_PUSH_MONITOR: ['--probe-interval-ms', '150', '--startup-grace-ms', '0'],
+  G10_EVENT_STREAM_INTEGRITY: ['--lease-ms', '400', '--probe-interval-ms', '150', '--startup-grace-ms', '0'],
+  // G11 launches with the grace off at the server level and arms per-job grace in its grace phase.
+  G11_SUPERVISION_TIMERS: ['--lease-ms', '400', '--probe-interval-ms', '150', '--startup-grace-ms', '0'],
 };
 
 /**
@@ -85,6 +91,7 @@ export const GATE_BUDGET_MS = {
   G8_LIVELOCK_AND_PUSH_MONITOR: 150000,
   G9_EXIT_CODE_CUSTODY: 120000,
   G10_EVENT_STREAM_INTEGRITY: 120000,
+  G11_SUPERVISION_TIMERS: 120000,
 };
 
 // ---------------------------------------------------------------- errors ---
@@ -291,7 +298,20 @@ export class GateClient {
     return this.rpc('read_output', params, opts);
   }
 
-  queryHealth(jobId, opts = {}) { return this.rpc('query_health', { job_id: jobId }, opts); }
+  queryHealth(jobId, opts = {}) {
+    const params = { job_id: jobId };
+    if (opts.probes !== undefined) params.probes = opts.probes;
+    return this.rpc('query_health', params, opts);
+  }
+
+  setCheckin(jobId, opts = {}) {
+    const params = { job_id: jobId, expected_fencing_token: opts.expectedFencingToken };
+    if (opts.checkEveryMs !== undefined) params.check_every_ms = opts.checkEveryMs;
+    if (opts.expectedMaxMs !== undefined) params.expected_max_ms = opts.expectedMaxMs;
+    if (opts.clear !== undefined) params.clear = opts.clear;
+    if (opts.progressContract !== undefined) params.progress_contract = opts.progressContract;
+    return this.rpc('set_checkin', params, opts);
+  }
 
   stopJob(jobId, opts = {}) {
     const params = { job_id: jobId, force_user_stop: opts.force === true };
@@ -2137,6 +2157,335 @@ async function gateG10(ctx) {
   pushCheck(checks, 'within_120s_budget', elapsed <= 120000, elapsed + 'ms');
   return resultOf(checks, 'events=' + eventCount + ' offline=' + String(offlineCount) + ' elapsed=' + elapsed + 'ms', samples);
 }
+
+// --------------------------------------------------------------- gate 11 ---
+
+/**
+ * G11: check-in timers, output-only progress, startup grace and optional probes on a real daemon.
+ *
+ * The daemon launches with `--startup-grace-ms 0`; the grace phase arms a per-job `startup_grace_ms`.
+ * Phases:
+ * A. periodic + deadline timers: rolling `checkin_due`, one-shot `checkin_deadline`, periodic survives
+ *    the deadline, both cancelled by an early stop (`settled`);
+ * B. `set_checkin`: fencing CAS refusal, arm/keep/remove, deadline disarm, `clear`, terminal refusal,
+ *    `list_jobs` mirrors timers, on-demand `query_health` memory/files probes only when asked;
+ * C. early completion (`cmd /c exit 0`) cancels both timers before they can fire;
+ * D. startup grace: quiet renewals, one `startup_no_progress` at expiry, no renewals afterwards;
+ * E. busy no output with a progress contract escalates as `suspected_spin`; without a contract it
+ *    only gets one `no_output_hint` and stays working; a declared file whose bytes change keeps
+ *    renewing as output progress.
+ */
+async function gateG11(ctx) {
+  const checks = [];
+  const samples = [];
+  const startedAt = Date.now();
+  const cwd = path.join(ctx.tmpRoot, 'g11-cwd');
+  fs.mkdirSync(cwd, { recursive: true });
+  const reader = newEventReader(0);
+  const pageLimit = 20;
+  const decoded = () => reader.events.map((event) => Object.assign({}, event, { payload: eventPayload(event) }));
+  const forJob = (jobId, kind) => decoded().filter((event) => event.job_id === jobId && (kind === undefined || event.kind === kind));
+  const pump = async () => reader.pump(ctx.client, pageLimit);
+  const waitUntil = async (deadlineMs, predicate) => {
+    for (;;) {
+      if (predicate(decoded())) return true;
+      if ((await pump()) > 0) continue;
+      if (Date.now() >= deadlineMs) return predicate(decoded());
+      await sleep(30);
+    }
+  };
+  const drain = async (ms) => {
+    const until = Date.now() + ms;
+    while (Date.now() < until) { await pump(); await sleep(50); }
+  };
+  const isAbsent = (value) => value === undefined || value === null;
+  const freshToken = async (jobId) => {
+    const row = await jobRow(ctx, jobId);
+    return row !== null && Number.isSafeInteger(row.fencing_token) ? row.fencing_token : null;
+  };
+  const logPath = (label) => path.join(ctx.logsDir, 'g11-' + label + '.log');
+  const tickerScript = "let i=0; setInterval(function(){console.log('tick '+i++)}, 200)";
+  const tickerCommand = 'node -e ' + JSON.stringify(tickerScript);
+  const sleeperCommand = 'node -e ' + JSON.stringify('setTimeout(function () {}, 60000)');
+  const busyCommand = 'node -e ' + JSON.stringify('while (true) {}');
+  const setCheckinCas = async (jobId, options) => {
+    let lastError = null;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const token = await freshToken(jobId);
+      if (token === null) return { ok: false, error: 'no row for ' + jobId };
+      try {
+        const result = await ctx.client.setCheckin(jobId, Object.assign({}, options, { expectedFencingToken: token }), { timeoutMs: 10000 });
+        return { ok: true, result, token };
+      } catch (err) {
+        if (err !== null && err !== undefined && err.rpcCode === -32009) { lastError = err; continue; }
+        return { ok: false, error: describeError(err), rpcCode: err === null || err === undefined ? null : err.rpcCode };
+      }
+    }
+    return { ok: false, error: describeError(lastError), rpcCode: -32009 };
+  };
+  const stopJob = async (jobId, reason) => {
+    try { await ctx.client.stopJob(jobId, { force: true, reason, timeoutMs: 30000 }); } catch (err) { samples.push({ step: 'stop_error', job: String(jobId).slice(0, 8), error: describeError(err) }); }
+  };
+  const settledFor = (jobId, deadlineMs) => waitUntil(deadlineMs, (events) => events.some((event) => event.job_id === jobId && event.kind === 'settled'));
+
+  // A. periodic + deadline timers, cancelled by an early stop -------------------------------------
+  try {
+    const startedMs = Date.now();
+    const job = await ctx.client.startJob(jobParams(ctx, {
+      command: tickerCommand, cwd, done_condition: 'manual', log_path: logPath('timer'),
+      lease_ms: 60000, output_bytes_cap: 1048576, startup_grace_ms: 0,
+      check_every_ms: 400, expected_max_ms: 1400,
+    }), { timeoutMs: 25000 });
+    const jobId = job.job_id;
+    pushCheck(checks, 'timer_job_started', true, { job_id: jobId });
+    pushCheck(checks, 'start_reply_carries_timers',
+      Number.isSafeInteger(job.next_check_due_ms) && Number.isSafeInteger(job.deadline_at_ms)
+      && Math.abs(job.deadline_at_ms - (startedMs + 1400)) <= 900,
+      { next_check_due_ms: job.next_check_due_ms, deadline_at_ms: job.deadline_at_ms, started_ms: startedMs });
+    await waitUntil(Date.now() + 9000, (events) => {
+      const due = events.filter((event) => event.job_id === jobId && event.kind === 'checkin_due');
+      const deadlines = events.filter((event) => event.job_id === jobId && event.kind === 'checkin_deadline');
+      const last = deadlines[deadlines.length - 1];
+      return due.length >= 2 && deadlines.length === 1 && last !== undefined && due.some((event) => event.seq > last.seq);
+    });
+    const due = forJob(jobId, 'checkin_due');
+    const deadlines = forJob(jobId, 'checkin_deadline');
+    pushCheck(checks, 'periodic_due_events', due.length >= 2 && due.every((event) => event.payload.check_every_ms === 400
+      && Number.isSafeInteger(event.payload.due_at_ms) && Number.isSafeInteger(event.payload.fired_at_ms)
+      && Number.isSafeInteger(event.payload.next_check_due_ms)
+      && event.payload.next_check_due_ms > event.payload.fired_at_ms
+      && event.payload.next_check_due_ms === event.payload.due_at_ms + 400 * event.payload.missed_periods
+      && event.payload.missed_periods >= 1),
+      { count: due.length, first: due.slice(0, 3).map((event) => ({ seq: event.seq, payload: event.payload })) });
+    pushCheck(checks, 'deadline_fires_once', deadlines.length === 1
+      && deadlines[0].payload.expected_max_ms === 1400
+      && Number.isSafeInteger(deadlines[0].payload.deadline_at_ms)
+      && Math.abs(deadlines[0].payload.deadline_at_ms - (startedMs + 1400)) <= 900
+      && typeof deadlines[0].payload.state === 'string',
+      { count: deadlines.length, payload: deadlines[0] === undefined ? null : deadlines[0].payload });
+    pushCheck(checks, 'periodic_survives_deadline', deadlines.length === 1
+      && due.some((event) => event.payload.due_at_ms > deadlines[0].payload.deadline_at_ms),
+      { due_at: due.map((event) => event.payload.due_at_ms), deadline: deadlines[0] === undefined ? null : deadlines[0].payload.deadline_at_ms });
+    await stopJob(jobId, 'gate G11 stop timer job');
+    const settledSeen = await settledFor(jobId, Date.now() + 8000);
+    const settledEvent = forJob(jobId, 'settled')[0];
+    await drain(1200);
+    const afterSettle = forJob(jobId).filter((event) => (event.kind === 'checkin_due' || event.kind === 'checkin_deadline')
+      && settledEvent !== undefined && event.seq > settledEvent.seq);
+    pushCheck(checks, 'settle_cancels_checkins', settledSeen && settledEvent !== undefined && afterSettle.length === 0,
+      { settled_seq: settledEvent === undefined ? null : settledEvent.seq, after: afterSettle.map((event) => ({ seq: event.seq, kind: event.kind })) });
+    samples.push({ step: 'timers', job: jobId, due: due.length, deadlines: deadlines.length, elapsed_ms: Date.now() - startedAt });
+  } catch (err) {
+    pushCheck(checks, 'timer_phase_completed', false, describeError(err));
+  }
+
+  // B. set_checkin: CAS, arm/keep/remove, clear, terminal refusal, probes -------------------------
+  try {
+    const job = await ctx.client.startJob(jobParams(ctx, {
+      command: tickerCommand, cwd, done_condition: 'manual', log_path: logPath('checkin'),
+      lease_ms: 60000, output_bytes_cap: 1048576, startup_grace_ms: 0,
+    }), { timeoutMs: 25000 });
+    const jobId = job.job_id;
+    pushCheck(checks, 'start_reply_without_timers', isAbsent(job.next_check_due_ms) && isAbsent(job.deadline_at_ms),
+      { next_check_due_ms: job.next_check_due_ms, deadline_at_ms: job.deadline_at_ms });
+    const rowBefore = await jobRow(ctx, jobId);
+    pushCheck(checks, 'row_without_timers', rowBefore !== null && isAbsent(rowBefore.check_every_ms)
+      && isAbsent(rowBefore.expected_max_ms) && isAbsent(rowBefore.next_check_due_ms) && isAbsent(rowBefore.deadline_at_ms),
+      rowBefore);
+    const token = await freshToken(jobId);
+    let stale = null;
+    try {
+      await ctx.client.setCheckin(jobId, { expectedFencingToken: Math.max(0, token - 1), checkEveryMs: 300 }, { timeoutMs: 10000 });
+    } catch (err) { stale = err; }
+    pushCheck(checks, 'set_checkin_stale_cas_refused', stale !== null && stale.rpcCode === -32009
+      && stale.data !== undefined && stale.data !== null && Number.isSafeInteger(stale.data.current_fencing_token),
+      stale === null ? 'stale set_checkin accepted' : { rpc_code: stale.rpcCode, data: stale.data });
+    const armed = await setCheckinCas(jobId, { checkEveryMs: 300 });
+    pushCheck(checks, 'set_checkin_arms_periodic', armed.ok === true
+      && armed.result.check_every_ms === 300 && Number.isSafeInteger(armed.result.next_check_due_ms)
+      && isAbsent(armed.result.expected_max_ms) && isAbsent(armed.result.deadline_at_ms),
+      armed.ok ? armed.result : armed.error);
+    const rowArmed = await jobRow(ctx, jobId);
+    pushCheck(checks, 'row_mirrors_periodic', rowArmed !== null && rowArmed.check_every_ms === 300
+      && Number.isSafeInteger(rowArmed.next_check_due_ms) && isAbsent(rowArmed.expected_max_ms)
+      && isAbsent(rowArmed.deadline_at_ms), rowArmed);
+    const dueSeen = await waitUntil(Date.now() + 5000, (events) => events.some((event) => event.job_id === jobId && event.kind === 'checkin_due'));
+    pushCheck(checks, 'set_checkin_due_event', dueSeen, { due: forJob(jobId, 'checkin_due').length });
+    const replaced = await setCheckinCas(jobId, { checkEveryMs: 0, expectedMaxMs: 600 });
+    pushCheck(checks, 'set_checkin_replaces_periodic_with_deadline', replaced.ok === true
+      && isAbsent(replaced.result.check_every_ms) && isAbsent(replaced.result.next_check_due_ms)
+      && replaced.result.expected_max_ms === 600 && Number.isSafeInteger(replaced.result.deadline_at_ms),
+      replaced.ok ? replaced.result : replaced.error);
+    const deadlineSeen = await waitUntil(Date.now() + 5000, (events) => events.some((event) => event.job_id === jobId && event.kind === 'checkin_deadline'));
+    const deadlineEvent = forJob(jobId, 'checkin_deadline')[0];
+    await drain(1000);
+    const dueAfterDeadline = forJob(jobId, 'checkin_due').filter((event) => deadlineEvent !== undefined && event.seq > deadlineEvent.seq);
+    pushCheck(checks, 'removed_periodic_stays_silent', deadlineSeen && deadlineEvent !== undefined
+      && deadlineEvent.payload.expected_max_ms === 600 && dueAfterDeadline.length === 0,
+      { deadline: deadlineEvent === undefined ? null : deadlineEvent.payload, due_after: dueAfterDeadline.map((event) => event.seq) });
+    const rowAfterDeadline = await jobRow(ctx, jobId);
+    pushCheck(checks, 'deadline_disarms_timer', rowAfterDeadline !== null
+      && isAbsent(rowAfterDeadline.deadline_at_ms) && isAbsent(rowAfterDeadline.next_check_due_ms),
+      rowAfterDeadline);
+    const cleared = await setCheckinCas(jobId, { clear: true });
+    pushCheck(checks, 'set_checkin_clear', cleared.ok === true && isAbsent(cleared.result.check_every_ms)
+      && isAbsent(cleared.result.expected_max_ms) && isAbsent(cleared.result.deadline_at_ms)
+      && isAbsent(cleared.result.next_check_due_ms), cleared.ok ? cleared.result : cleared.error);
+    const markerFile = path.join(cwd, 'g11-probe.txt');
+    fs.writeFileSync(markerFile, 'probe-marker');
+    const plain = await ctx.client.queryHealth(jobId, { timeoutMs: 10000 });
+    const plainHealth = plain.health === undefined ? null : plain.health;
+    pushCheck(checks, 'health_has_checkin_and_no_optional_probes', plainHealth !== null
+      && plainHealth.checkin !== undefined && plainHealth.checkin !== null
+      && ['check_every_ms', 'expected_max_ms', 'next_check_due_ms', 'deadline_at_ms'].every((key) => isAbsent(plainHealth.checkin[key]))
+      && plainHealth.memory === undefined && plainHealth.files === undefined,
+      plainHealth === null ? null : { checkin: plainHealth.checkin, memory: plainHealth.memory, files: plainHealth.files });
+    const probed = await ctx.client.queryHealth(jobId, { probes: { memory: true, files: [markerFile] }, timeoutMs: 10000 });
+    const probedHealth = probed.health === undefined ? null : probed.health;
+    const memory = probedHealth === null ? undefined : probedHealth.memory;
+    const files = probedHealth === null ? undefined : probedHealth.files;
+    pushCheck(checks, 'on_demand_memory_probe', memory !== undefined && Number.isSafeInteger(memory.working_set_bytes)
+      && memory.working_set_bytes > 0 && Array.isArray(memory.processes) && memory.processes.length >= 1,
+      memory === undefined ? null : { working_set_bytes: memory.working_set_bytes, processes: memory.processes.length });
+    pushCheck(checks, 'on_demand_files_probe', Array.isArray(files) && files.length === 1
+      && files[0].path === markerFile && files[0].exists === true && files[0].size_bytes === 12,
+      files === undefined ? null : files);
+    await stopJob(jobId, 'gate G11 stop checkin job');
+    await settledFor(jobId, Date.now() + 8000);
+    const terminalToken = await freshToken(jobId);
+    let terminalError = null;
+    try {
+      await ctx.client.setCheckin(jobId, { expectedFencingToken: terminalToken, checkEveryMs: 300 }, { timeoutMs: 10000 });
+    } catch (err) { terminalError = err; }
+    pushCheck(checks, 'set_checkin_refuses_terminal_job', terminalError !== null && terminalError.rpcCode === -32004,
+      terminalError === null ? 'terminal job accepted set_checkin' : { rpc_code: terminalError.rpcCode });
+  } catch (err) {
+    pushCheck(checks, 'checkin_phase_completed', false, describeError(err));
+  }
+
+  // C. early completion cancels both timers -------------------------------------------------------
+  try {
+    const job = await ctx.client.startJob(jobParams(ctx, {
+      command: 'cmd /c exit 0', cwd, done_condition: 'process.exit==0', log_path: logPath('early'),
+      lease_ms: 60000, output_bytes_cap: 65536, startup_grace_ms: 0,
+      check_every_ms: 500, expected_max_ms: 5000,
+    }), { timeoutMs: 25000 });
+    const jobId = job.job_id;
+    pushCheck(checks, 'early_job_start_reply_has_timers', Number.isSafeInteger(job.next_check_due_ms) && Number.isSafeInteger(job.deadline_at_ms),
+      { next_check_due_ms: job.next_check_due_ms, deadline_at_ms: job.deadline_at_ms });
+    const settled = await settledFor(jobId, Date.now() + 8000);
+    await drain(900);
+    const checkins = forJob(jobId).filter((event) => event.kind === 'checkin_due' || event.kind === 'checkin_deadline');
+    pushCheck(checks, 'early_settle_cancels_timers', settled && checkins.length === 0,
+      { settled, checkins: checkins.map((event) => ({ seq: event.seq, kind: event.kind })) });
+  } catch (err) {
+    pushCheck(checks, 'early_settle_phase_completed', false, describeError(err));
+  }
+
+  // D. startup grace: observe quietly, then one startup_no_progress and no more renewals ----------
+  try {
+    const graceStarted = Date.now();
+    const job = await ctx.client.startJob(jobParams(ctx, {
+      command: sleeperCommand, cwd, done_condition: 'manual', log_path: logPath('grace'),
+      lease_ms: 400, output_bytes_cap: 1048576, startup_grace_ms: 900,
+    }), { timeoutMs: 25000 });
+    const jobId = job.job_id;
+    await waitUntil(Date.now() + 9000, (events) => events.some((event) => event.job_id === jobId
+      && (event.kind === 'startup_no_progress' || event.kind === 'watchdog_escalation' || event.kind === 'no_output_hint')));
+    const graceEvents = forJob(jobId, 'startup_no_progress');
+    const graceEvent = graceEvents[0];
+    const renewalsBefore = forJob(jobId, 'auto_renewed').filter((event) => graceEvent !== undefined && event.seq < graceEvent.seq);
+    const graceRenewals = renewalsBefore.filter((event) => event.payload.reason === 'startup_grace');
+    pushCheck(checks, 'grace_renews_quietly', graceRenewals.length >= 1
+      && forJob(jobId, 'watchdog_escalation').length === 0 && forJob(jobId, 'no_output_hint').length === 0,
+      { grace_renewals: graceRenewals.length, reasons: renewalsBefore.map((event) => event.payload.reason),
+        escalations: forJob(jobId, 'watchdog_escalation').length, hints: forJob(jobId, 'no_output_hint').length });
+    pushCheck(checks, 'startup_no_progress_once', graceEvents.length === 1 && graceEvent !== undefined
+      && graceEvent.payload.startup_grace_ms === 900 && graceEvent.payload.elapsed_ms >= 900
+      && graceEvent.ts_ms - graceStarted >= 700,
+      { count: graceEvents.length, payload: graceEvent === undefined ? null : graceEvent.payload,
+        offset_ms: graceEvent === undefined ? null : graceEvent.ts_ms - graceStarted });
+    const rowAfterGrace = await jobRow(ctx, jobId);
+    pushCheck(checks, 'grace_expiry_marks_suspected_stall', rowAfterGrace !== null && rowAfterGrace.state === 'suspected_stall',
+      rowAfterGrace === null ? null : rowAfterGrace.state);
+    if (graceEvent !== undefined) {
+      await drain(1100);
+      const renewalsAfter = forJob(jobId, 'auto_renewed').filter((event) => event.seq > graceEvent.seq);
+      const escalationsAfter = forJob(jobId, 'watchdog_escalation').filter((event) => event.seq > graceEvent.seq);
+      pushCheck(checks, 'grace_stops_renewals', renewalsAfter.length === 0 && escalationsAfter.length === 0,
+        { renewals: renewalsAfter.map((event) => ({ seq: event.seq, reason: event.payload.reason })),
+          escalations: escalationsAfter.map((event) => ({ seq: event.seq, reason: event.payload.reason })) });
+    }
+    await stopJob(jobId, 'gate G11 stop grace job');
+    await settledFor(jobId, Date.now() + 8000);
+  } catch (err) {
+    pushCheck(checks, 'grace_phase_completed', false, describeError(err));
+  }
+
+  // E. output-only progress: contract -> suspected_spin, no contract -> hint only -----------------
+  try {
+    const job5 = await ctx.client.startJob(jobParams(ctx, {
+      command: busyCommand, cwd, done_condition: 'manual', log_path: logPath('spin-contract'),
+      lease_ms: 2000, output_bytes_cap: 1048576, startup_grace_ms: 0,
+      progress_contract: { files: [], log_patterns: ['G11_NEVER_PRINTED'] },
+    }), { timeoutMs: 25000 });
+    const job5Id = job5.job_id;
+    const spinSeen = await waitUntil(Date.now() + 9000, (events) => events.some((event) => event.job_id === job5Id
+      && event.kind === 'watchdog_escalation' && event.payload.reason === 'suspected_spin'));
+    const spinEvents = forJob(job5Id, 'watchdog_escalation').filter((event) => event.payload.reason === 'suspected_spin');
+    pushCheck(checks, 'contract_busy_no_output_escalates', spinSeen && spinEvents.length === 1,
+      { count: spinEvents.length, payload: spinEvents[0] === undefined ? null : spinEvents[0].payload });
+    const row5 = await jobRow(ctx, job5Id);
+    pushCheck(checks, 'suspected_spin_marks_suspected_stall', row5 !== null && row5.state === 'suspected_stall',
+      row5 === null ? null : row5.state);
+    await stopJob(job5Id, 'gate G11 stop spin contract job');
+    await settledFor(job5Id, Date.now() + 8000);
+    const job6 = await ctx.client.startJob(jobParams(ctx, {
+      command: busyCommand, cwd, done_condition: 'manual', log_path: logPath('spin-hint'),
+      lease_ms: 400, output_bytes_cap: 1048576, startup_grace_ms: 0,
+    }), { timeoutMs: 25000 });
+    const job6Id = job6.job_id;
+    const hintSeen = await waitUntil(Date.now() + 9000, (events) => events.some((event) => event.job_id === job6Id && event.kind === 'no_output_hint'));
+    const hintEvents = forJob(job6Id, 'no_output_hint');
+    const livenessRenewals = forJob(job6Id, 'auto_renewed').filter((event) => event.payload.reason === 'liveness_busy_no_output');
+    pushCheck(checks, 'no_contract_busy_no_output_hints_only', hintSeen && hintEvents.length === 1
+      && hintEvents[0].payload.threshold === 4 && hintEvents[0].payload.busy_no_output_windows >= 4
+      && forJob(job6Id, 'watchdog_escalation').filter((event) => event.payload.reason === 'suspected_spin').length === 0
+      && livenessRenewals.length >= 1,
+      { hints: hintEvents.length, payload: hintEvents[0] === undefined ? null : hintEvents[0].payload, liveness_renewals: livenessRenewals.length });
+    await drain(900);
+    const row6 = await jobRow(ctx, job6Id);
+    pushCheck(checks, 'hint_once_and_no_state_change', forJob(job6Id, 'no_output_hint').length === 1
+      && row6 !== null && row6.state === 'working',
+      { hints: forJob(job6Id, 'no_output_hint').length, state: row6 === null ? null : row6.state });
+    await stopJob(job6Id, 'gate G11 stop spin hint job');
+    await settledFor(job6Id, Date.now() + 8000);
+    const writerScript = "const fs=require('fs');let i=0;setInterval(function(){fs.writeFileSync('g11-progress.txt',String(i++))},250)";
+    const progressFile = path.join(cwd, 'g11-progress.txt');
+    const job7 = await ctx.client.startJob(jobParams(ctx, {
+      command: 'node -e ' + JSON.stringify(writerScript), cwd, done_condition: 'manual',
+      log_path: logPath('file-contract'), lease_ms: 60000, output_bytes_cap: 1048576, startup_grace_ms: 0,
+      progress_contract: { files: [progressFile], log_patterns: [] },
+    }), { timeoutMs: 25000 });
+    const job7Id = job7.job_id;
+    await drain(1800);
+    const renewals7 = forJob(job7Id, 'auto_renewed');
+    const row7 = await jobRow(ctx, job7Id);
+    pushCheck(checks, 'contract_file_change_counts_as_progress', renewals7.length >= 1
+      && forJob(job7Id, 'watchdog_escalation').length === 0 && forJob(job7Id, 'no_output_hint').length === 0
+      && row7 !== null && row7.state === 'working',
+      { renewals: renewals7.length, escalations: forJob(job7Id, 'watchdog_escalation').length,
+        hints: forJob(job7Id, 'no_output_hint').length, state: row7 === null ? null : row7.state });
+    await stopJob(job7Id, 'gate G11 stop file contract job');
+    await settledFor(job7Id, Date.now() + 8000);
+  } catch (err) {
+    pushCheck(checks, 'progress_phase_completed', false, describeError(err));
+  }
+
+  const elapsed = Date.now() - startedAt;
+  pushCheck(checks, 'within_120s_budget', elapsed <= 120000, elapsed + 'ms');
+  return resultOf(checks, 'events=' + reader.events.length + ' elapsed=' + elapsed + 'ms', samples);
+}
 const IMPLS = {
   G1_50_CONCURRENT_EOF_BROKER: gateG1,
   G2_CRASH_RECONCILE_STOP: gateG2,
@@ -2148,6 +2497,7 @@ const IMPLS = {
   G8_LIVELOCK_AND_PUSH_MONITOR: gateG8,
   G9_EXIT_CODE_CUSTODY: gateG9,
   G10_EVENT_STREAM_INTEGRITY: gateG10,
+  G11_SUPERVISION_TIMERS: gateG11,
 };
 
 /** Keep the temp root out of the report so the harness output carries no user path. */

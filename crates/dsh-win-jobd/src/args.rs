@@ -47,12 +47,21 @@ pub struct ServeArgs {
     pub probe_interval_ms: u64,
     /// `--lease-ms`, default 15000, minimum 100 (contract §4).
     pub lease_ms: u64,
+    /// `--startup-grace-ms`, default 300000; `0` disables the startup grace (wave 4 §4).
+    pub startup_grace_ms: u64,
+    /// `--probe-memory`: include the working-set memory probe in every probe window (wave 4 §7).
+    pub sample_memory: bool,
 }
 
 impl ServeArgs {
     /// Timing for the session, with both values clamped to their contract minimums.
     pub fn timing(&self) -> TimingConfig {
-        TimingConfig::clamped(self.probe_interval_ms, self.lease_ms)
+        TimingConfig {
+            probe_interval_ms: self.probe_interval_ms,
+            lease_ms: self.lease_ms,
+            startup_grace_ms: self.startup_grace_ms,
+            sample_memory: self.sample_memory,
+        }
     }
 }
 
@@ -100,7 +109,8 @@ impl std::error::Error for CliError {}
 /// Usage text (`--help` and bad arguments).
 pub fn usage() -> &'static str {
     "usage:\n  dsh-win-jobd --serve --state-dir <dir> [--pipe <name>] \
-     [--token-file <path>] [--log-level <lvl>] [--probe-interval-ms <ms>] [--lease-ms <ms>]\n  \
+     [--token-file <path>] [--log-level <lvl>] [--probe-interval-ms <ms>] [--lease-ms <ms>] \
+     [--startup-grace-ms <ms>] [--probe-memory]\n  \
      dsh-win-jobd --broker-worker [--control <pipe-or-handle-arg>]\n  \
      dsh-win-jobd --version"
 }
@@ -129,6 +139,8 @@ where
     let mut control: Option<String> = None;
     let mut probe_interval_ms: Option<u64> = None;
     let mut lease_ms: Option<u64> = None;
+    let mut startup_grace_ms: Option<u64> = None;
+    let mut sample_memory = false;
 
     let mut index = 0;
     while index < items.len() {
@@ -167,6 +179,11 @@ where
                 let value = take_value(&items, &mut index, inline_value, "--lease-ms")?;
                 lease_ms = Some(parse_millis(&value, "--lease-ms")?);
             }
+            "--startup-grace-ms" => {
+                let value = take_value(&items, &mut index, inline_value, "--startup-grace-ms")?;
+                startup_grace_ms = Some(parse_millis(&value, "--startup-grace-ms")?);
+            }
+            "--probe-memory" => sample_memory = true,
             other => {
                 return Err(CliError::new(format!(
                     "unknown argument: {other}\n{}",
@@ -215,6 +232,8 @@ where
         log_level,
         probe_interval_ms: timing.probe_interval_ms,
         lease_ms: timing.lease_ms,
+        startup_grace_ms: startup_grace_ms.unwrap_or(timing.startup_grace_ms),
+        sample_memory,
     }))
 }
 
@@ -310,6 +329,58 @@ mod tests {
         };
         assert_eq!(serve.probe_interval_ms, 3000);
         assert_eq!(serve.lease_ms, 15000);
+        assert_eq!(
+            serve.startup_grace_ms,
+            crate::session::DEFAULT_STARTUP_GRACE_MS
+        );
+        assert_eq!(serve.startup_grace_ms, 300_000);
+        assert!(!serve.sample_memory);
+    }
+
+    #[test]
+    fn startup_grace_and_probe_memory_flags_parse() {
+        let parsed = parse([
+            "--serve",
+            "--state-dir",
+            "C:/tmp/state",
+            "--startup-grace-ms",
+            "900",
+            "--probe-memory",
+        ])
+        .unwrap();
+        let CliCommand::Serve(serve) = parsed else {
+            panic!("expected serve mode");
+        };
+        assert_eq!(serve.startup_grace_ms, 900);
+        assert!(serve.sample_memory);
+        let timing = serve.timing();
+        assert_eq!(timing.startup_grace_ms, 900);
+        assert!(timing.sample_memory);
+
+        // `0` disables the startup grace instead of being clamped up to a minimum.
+        let zero = parse([
+            "--serve",
+            "--state-dir",
+            "C:/tmp/state",
+            "--startup-grace-ms=0",
+        ])
+        .unwrap();
+        let CliCommand::Serve(serve) = zero else {
+            panic!("expected serve mode");
+        };
+        assert_eq!(serve.startup_grace_ms, 0);
+        assert_eq!(serve.timing().startup_grace_ms, 0);
+        assert!(!serve.sample_memory);
+
+        // A non-numeric grace value is still a bad argument.
+        assert!(parse([
+            "--serve",
+            "--state-dir",
+            "C:/tmp/state",
+            "--startup-grace-ms",
+            "soon",
+        ])
+        .is_err());
     }
 
     #[test]

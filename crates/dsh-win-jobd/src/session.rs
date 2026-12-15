@@ -19,6 +19,7 @@ use win_ffi::process::ProcessIdentity;
 use win_ffi::sys::OwnedHandle;
 
 use crate::backend::{Backend, LogGuard, LogSignal};
+use crate::checkin::CheckinScheduler;
 use crate::hub::{NotificationHub, WakeHub};
 use crate::probe_loop::ProbeLoop;
 use crate::paths::paths_overlap;
@@ -293,6 +294,7 @@ pub struct Session {
     shutting_down: AtomicBool,
     lease_watchdog_stop: Arc<AtomicBool>,
     lease_watchdog: Mutex<Option<JoinHandle<()>>>,
+    checkin: Mutex<Option<CheckinScheduler>>,
     probe: OnceLock<Arc<ProbeLoop>>,
 }
 
@@ -302,7 +304,8 @@ impl Session {
         Self::start(cfg, backend, TimingConfig::default())
     }
 
-    /// Open the registry, start the hub, the lease watchdog and the probe loop.
+    /// Open the registry, start the hub, the lease watchdog, the probe loop and the check-in
+    /// scheduler.
     pub fn start(
         cfg: SessionConfig,
         backend: Arc<dyn Backend>,
@@ -323,10 +326,12 @@ impl Session {
             shutting_down: AtomicBool::new(false),
             lease_watchdog_stop: Arc::new(AtomicBool::new(false)),
             lease_watchdog: Mutex::new(None),
+            checkin: Mutex::new(None),
             probe: OnceLock::new(),
         });
         session.start_lease_watchdog();
         session.start_probe_loop();
+        session.start_checkin_scheduler();
         Ok(session)
     }
 
@@ -420,13 +425,15 @@ impl Session {
         self.shutting_down.load(Ordering::SeqCst)
     }
 
-    /// Stop the probe loop, the lease watchdog, the hub thread and the registry writer, in that
-    /// order: both timers write to the registry, so they must be joined before it closes.
+    /// Stop the probe loop, the check-in scheduler, the lease watchdog, the hub thread and the
+    /// registry writer, in that order: all three timers write to the registry, so they must be
+    /// joined before it closes.
     pub fn shutdown(&self) {
         self.begin_shutdown();
         if let Some(probe) = self.probe.get() {
             probe.stop();
         }
+        self.stop_checkin_scheduler();
         self.stop_lease_watchdog();
         self.hub.shutdown();
         self.registry.shutdown();
@@ -459,6 +466,26 @@ impl Session {
         let probe = ProbeLoop::start(self);
         if self.probe.set(probe).is_err() {
             eprintln!("dsh-win-jobd: probe loop was already started");
+        }
+    }
+
+    /// Start the check-in scheduler (wave 4 §2), after the probe loop.
+    fn start_checkin_scheduler(self: &Arc<Self>) {
+        let scheduler = CheckinScheduler::start(self);
+        match self.checkin.lock() {
+            Ok(mut slot) => *slot = Some(scheduler),
+            Err(poisoned) => *poisoned.into_inner() = Some(scheduler),
+        }
+    }
+
+    /// Ask the check-in scheduler to stop and join it before the registry writer closes.
+    fn stop_checkin_scheduler(&self) {
+        let scheduler = match self.checkin.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(scheduler) = scheduler {
+            scheduler.stop();
         }
     }
 
@@ -659,6 +686,12 @@ mod tests {
                 output_bytes_cap: 1024,
                 lease_expires_at_ms: now + 1_000,
                 created_at_ms: now,
+                startup_grace_ms: 0,
+                check_every_ms: None,
+                expected_max_ms: None,
+                next_check_due_ms: None,
+                deadline_at_ms: None,
+                progress_contract: None,
             })
             .expect("insert");
         session

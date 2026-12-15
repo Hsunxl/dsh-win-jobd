@@ -82,7 +82,9 @@ async function composeReal(prefix, options = {}) {
       exe: sidecarExe,
       stateDir,
       pipe,
-      args: ['--probe-interval-ms', '150', '--lease-ms', '400'],
+      // Wave 4 startup grace (default 5 min) observes quietly and never escalates a
+      // sleeper, so this relay test disables it to exercise the pre-grace escalation path.
+      args: ['--probe-interval-ms', '150', '--lease-ms', '400', '--startup-grace-ms', '0'],
       logDir,
     },
     logDir,

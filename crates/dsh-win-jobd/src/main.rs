@@ -150,6 +150,7 @@ fn serve_sidecar(serve: ServeArgs) -> ExitCode {
     }
 
     // Exactly one JSON line on stdout, then silence: harnesses parse this banner.
+    let timing = serve.timing();
     let banner = serde_json::json!({
         "pipe": pipe_name,
         "token": token_hex,
@@ -157,6 +158,8 @@ fn serve_sidecar(serve: ServeArgs) -> ExitCode {
         "pid": std::process::id(),
         "proto_version": dsh_win_jobd::PROTO_VERSION,
         "job_nesting": job_membership.banner_field(),
+        "startup_grace_ms": timing.startup_grace_ms,
+        "sample_memory": timing.sample_memory,
     });
     println!("{banner}");
     use std::io::Write;
@@ -175,10 +178,12 @@ fn serve_sidecar(serve: ServeArgs) -> ExitCode {
         .map(|info| format!("{} ({})", info.libversion, info.module_path))
         .unwrap_or_else(|error| format!("unavailable: {error}"));
     eprintln!(
-        "dsh-win-jobd: sqlite={} probe_ms={} lease_ms={} state_dir={} pipe={pipe_name}",
+        "dsh-win-jobd: sqlite={} probe_ms={} lease_ms={} startup_grace_ms={} probe_memory={} state_dir={} pipe={pipe_name}",
         engine,
-        serve.timing().probe_interval_ms,
-        serve.timing().lease_ms,
+        timing.probe_interval_ms,
+        timing.lease_ms,
+        timing.startup_grace_ms,
+        timing.sample_memory,
         serve.state_dir.display()
     );
 

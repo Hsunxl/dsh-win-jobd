@@ -8,6 +8,7 @@
 import { METHODS, PROTO_VERSION } from './rpc.mjs'
 import { SidecarRpcError, PIPE_FAILED } from './errors.mjs'
 import { assertWatchdogVerdict } from './watchdog.mjs'
+import { MAX_CHECKIN_MS, normalizeProgressContract } from './checkin.mjs'
 
 /** Maximum bytes one `read_output` may ask for; the sidecar clamps above this. */
 export const READ_OUTPUT_MAX_BYTES = 1024 * 1024
@@ -43,6 +44,19 @@ function requireInteger(params, key) {
   const value = params?.[key]
   if (!Number.isSafeInteger(value)) {
     throw new TypeError(`sidecar call: ${key} must be a safe integer`)
+  }
+  return value
+}
+
+/**
+ * Assert a check-in duration parameter: an integer in `0..=MAX_CHECKIN_MS`.
+ * @param {unknown} value - candidate value.
+ * @param {string} key - parameter name for the error message.
+ * @returns {number} the validated value.
+ */
+function requireCheckinMs(value, key) {
+  if (!Number.isSafeInteger(value) || value < 0 || value > MAX_CHECKIN_MS) {
+    throw new TypeError(`set_checkin: ${key} must be an integer in 0..${MAX_CHECKIN_MS}, got ${JSON.stringify(value)}`)
   }
   return value
 }
@@ -141,10 +155,59 @@ export class SidecarClient {
   /**
    * `query_health`: sample multi-signal health for one job.
    * @param {string} jobId - target job.
+   * @param {{ memory?: boolean, files?: string[] }} [probes] - optional on-demand probes.
    * @returns {Promise<any>} the `query_health` result.
    */
-  async queryHealth(jobId) {
-    return await this.#transport.call(METHODS.QUERY_HEALTH, { job_id: requireString({ job_id: jobId }, 'job_id') })
+  async queryHealth(jobId, probes) {
+    const params = { job_id: requireString({ job_id: jobId }, 'job_id') }
+    if (probes !== undefined && probes !== null) {
+      if (typeof probes !== 'object' || Array.isArray(probes)) {
+        throw new TypeError(`query_health: probes must be an object, got ${JSON.stringify(probes)}`)
+      }
+      const normalized = {}
+      if (probes.memory !== undefined) {
+        if (typeof probes.memory !== 'boolean') {
+          throw new TypeError(`query_health: probes.memory must be a boolean, got ${JSON.stringify(probes.memory)}`)
+        }
+        if (probes.memory) normalized.memory = true
+      }
+      if (probes.files !== undefined) {
+        if (!Array.isArray(probes.files) || probes.files.some(file => typeof file !== 'string' || file.length === 0)) {
+          throw new TypeError('query_health: probes.files must be an array of non-empty strings')
+        }
+        if (probes.files.length > 0) normalized.files = [...probes.files]
+      }
+      if (Object.keys(normalized).length > 0) params.probes = normalized
+    }
+    return await this.#transport.call(METHODS.QUERY_HEALTH, params)
+  }
+
+  /**
+   * `set_checkin`: arm, replace or clear one job's check-in timers and progress contract.
+   * @param {{ job_id: string, expected_fencing_token: number, check_every_ms?: number,
+   *   expected_max_ms?: number, clear?: boolean, progress_contract?: { files?: string[],
+   *   log_patterns?: string[] } }} params - snake_case request body.
+   * @returns {Promise<any>} the `set_checkin` result carrying the state in force.
+   */
+  async setCheckin(params) {
+    const out = {
+      job_id: requireString(params, 'job_id'),
+      expected_fencing_token: requireInteger(params, 'expected_fencing_token'),
+    }
+    if (params.check_every_ms !== undefined) out.check_every_ms = requireCheckinMs(params.check_every_ms, 'check_every_ms')
+    if (params.expected_max_ms !== undefined) out.expected_max_ms = requireCheckinMs(params.expected_max_ms, 'expected_max_ms')
+    if (params.clear !== undefined) {
+      if (typeof params.clear !== 'boolean') throw new TypeError('set_checkin: clear must be a boolean')
+      if (params.clear) out.clear = true
+    }
+    if (out.clear === true && (out.check_every_ms !== undefined || out.expected_max_ms !== undefined)) {
+      throw new TypeError('set_checkin: clear requires check_every_ms and expected_max_ms to be absent')
+    }
+    if (params.progress_contract !== undefined) {
+      const contract = normalizeProgressContract(params.progress_contract, 'progress_contract')
+      if (contract !== null) out.progress_contract = contract
+    }
+    return await this.#transport.call(METHODS.SET_CHECKIN, out)
   }
 
   /**

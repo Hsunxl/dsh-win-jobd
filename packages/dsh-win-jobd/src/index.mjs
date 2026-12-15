@@ -63,6 +63,25 @@ export {
   WinJobdRegistry,
   seamStatusFor,
 } from './registry.mjs'
+export { createCheckinTools } from './checkin-tool.mjs'
+export {
+  CHECKIN_DELIVERY,
+  CHECKIN_NOTICE_KINDS,
+  CHECKIN_SOURCE_KIND,
+  DEFAULT_MAX_CHECKIN_WAKES,
+  MAX_CHECKIN_MS,
+  boundCheckinSummary,
+  buildCheckinNoticeText,
+  checkinNoticeSummary,
+  createCheckinUserMessage,
+  deepFreeze,
+  defaultCreateUserMessage,
+  formatCheckinTime,
+  formatHealthHighlights,
+  isEmptyProgressContract,
+  normalizeProgressContract,
+  validateCheckinMs,
+} from './checkin.mjs'
 export {
   HELLO_CLIENT_NAME_MAX,
   HELLO_TOKEN_HEX_LENGTH,
@@ -80,12 +99,17 @@ export {
 export { SEAM_SPECIFIER, SEAM_URL_ENV, jobSeam, loadJobSeam } from './seam.mjs'
 export { DEFAULT_HELLO_TIMEOUT_MS, DEFAULT_RECONNECT, DEFAULT_REQUEST_TIMEOUT_MS, PipeTransport, TRANSPORT_STATE } from './transport.mjs'
 export {
+  CHECKIN_EVENT_KINDS,
+  SUSPECTED_SPIN_REASON,
   WATCHDOG_VERDICT,
   WATCHDOG_VERDICTS,
   assertWatchdogVerdict,
+  isCheckinEventKind,
   isStaleFencingToken,
+  isSuspectedSpinReason,
   isWatchdogEventKind,
   isWatchdogVerdict,
+  parseCheckinPayload,
   parseEventPayload,
 } from './watchdog.mjs'
 

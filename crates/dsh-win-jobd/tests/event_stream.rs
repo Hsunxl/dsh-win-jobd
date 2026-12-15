@@ -104,6 +104,10 @@ impl Daemon {
                 lease.as_str(),
                 "--probe-interval-ms",
                 probe.as_str(),
+                // Wave 4: the 5-minute startup grace would renew the silent sleeper forever; this
+                // test measures the pre-grace escalation clock (lease expiry while offline).
+                "--startup-grace-ms",
+                "0",
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

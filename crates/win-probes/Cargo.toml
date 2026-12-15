@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 jobd-proto = { path = "../jobd-proto" }
 win-ffi = { path = "../win-ffi" }
+serde_json = "1"
 
 # Test child for the wait-chain tree walk: sleep / threads / deadlock / cross-lock modes.
 [[bin]]

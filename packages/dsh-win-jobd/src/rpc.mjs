@@ -30,6 +30,7 @@ export const METHODS = Object.freeze({
   WRITE_STDIN: 'write_stdin',
   APPLY_WATCHDOG_VERDICT: 'apply_watchdog_verdict',
   MONITOR_JOB: 'monitor_job',
+  SET_CHECKIN: 'set_checkin',
 })
 
 /** Every v1 method as a list, handy for coverage assertions in tests. */

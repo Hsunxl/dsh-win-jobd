@@ -6,7 +6,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -198,7 +198,10 @@ fn session(
         TimingConfig {
             probe_interval_ms,
             lease_ms,
-            ..TimingConfig::default()
+            // These tests exercise the pre-grace supervision rules; the startup grace is covered
+            // end-to-end in tests/supervision.rs.
+            startup_grace_ms: 0,
+            sample_memory: false,
         },
     )
     .expect("session")
@@ -270,9 +273,36 @@ fn append_line(path: &Path, line: &[u8]) {
 #[test]
 fn progress_windows_auto_renew_the_lease_and_bump_the_token() {
     let dir = scratch("renew");
-    let backend = ScriptedBackend::new(4, false);
+    // Wave 4: output progress means new log bytes, not CPU/IO. A writer appends a fresh line
+    // every 20 ms, so every 100 ms probe window sees stdout_delta_bytes > 0.
+    let backend = ScriptedBackend::new(0, false);
     let session = session(&dir, Arc::clone(&backend), 100, 400);
     let job_id = start_job(&session, &dir);
+    let log_path = dir.join("job.log");
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let stop = Arc::clone(&stop);
+        let log_path = log_path.clone();
+        std::thread::spawn(move || {
+            let mut line = 0u32;
+            while !stop.load(Ordering::SeqCst) {
+                // Alphabetic words only: the Drain3 novelty tracker collapses digits, so lines
+                // that differ only by a number would read as repetitive spam (a livelock).
+                let mut word = String::new();
+                let mut value = line;
+                loop {
+                    word.push((b'a' + (value % 26) as u8) as char);
+                    value /= 26;
+                    if value == 0 {
+                        break;
+                    }
+                }
+                append_line(&log_path, format!("progress {word}\n").as_bytes());
+                line += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+    };
 
     let grew = wait_until(Duration::from_secs(4), || {
         row(&session, &job_id).fencing_token >= 4
@@ -305,10 +335,12 @@ fn progress_windows_auto_renew_the_lease_and_bump_the_token() {
     );
     assert!(
         later.fencing_token > current.fencing_token,
-        "a silent CPU worker must keep renewing"
+        "a job producing new log bytes must keep renewing"
     );
     let probe = session.probe().expect("probe loop");
     assert_eq!(probe.silent_windows(&job_id), Some(0));
+    assert_eq!(probe.busy_no_output_windows(&job_id), Some(0));
+    assert_eq!(probe.output_progress_seen(&job_id), Some(true));
     assert_eq!(probe.interval_ms(), 100);
 
     let health: Value = serde_json::from_str(
@@ -330,10 +362,30 @@ fn progress_windows_auto_renew_the_lease_and_bump_the_token() {
         "drain3_livelock",
         "wct_is_cycle",
         "silent_windows",
+        "output_progress",
+        "resource_activity",
+        "busy_no_output_windows",
+        "grace_active",
+        "grace_expires_at_ms",
+        "has_progress_contract",
+        "contract_satisfied",
+        "wct_scanned_threads",
+        "wct_total_threads",
+        "wct_cursor",
     ] {
         assert!(health.get(key).is_some(), "health_json is missing {key}: {health}");
     }
+    assert_eq!(health["output_progress"], json!(true), "{health}");
+    assert_eq!(health["contract_satisfied"], json!(false), "{health}");
+    assert_eq!(health["has_progress_contract"], json!(false), "{health}");
+    assert_eq!(health["grace_active"], json!(false), "{health}");
+    assert!(
+        health.get("memory").is_none(),
+        "memory must stay off the default periodic path: {health}"
+    );
 
+    stop.store(true, Ordering::SeqCst);
+    let _ = writer.join();
     session.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

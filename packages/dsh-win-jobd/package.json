@@ -16,17 +16,28 @@
     "./transport": "./src/transport.mjs",
     "./client": "./src/client.mjs",
     "./registry": "./src/registry.mjs",
+    "./checkin": "./src/checkin.mjs",
+    "./checkin-tool": "./src/checkin-tool.mjs",
+    "./tool": "./src/tool.mjs",
     "./package.json": "./package.json"
   },
   "files": [
     "src/",
     "README.md"
   ],
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.1"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    }
+  },
   "engines": {
     "node": ">=22.15"
   },
   "scripts": {
     "test": "node --test test/",
-    "test:unit": "node --test test/frame.test.mjs test/hello.test.mjs test/errors.test.mjs test/readat.test.mjs test/pipe.test.mjs test/registry.test.mjs test/wave2.test.mjs"
+    "test:unit": "node --test test/frame.test.mjs test/hello.test.mjs test/errors.test.mjs test/readat.test.mjs test/pipe.test.mjs test/registry.test.mjs test/wave2.test.mjs test/checkin.test.mjs"
   }
 }

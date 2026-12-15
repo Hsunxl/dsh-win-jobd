@@ -14,6 +14,17 @@
 
 import { SidecarRpcError } from './errors.mjs'
 
+/** The four check-in event kinds added by wave 4. */
+export const CHECKIN_EVENT_KINDS = Object.freeze([
+  'checkin_due',
+  'checkin_deadline',
+  'startup_no_progress',
+  'no_output_hint',
+])
+
+/** Escalation reason that marks busy CPU/IO without output progress under a declared contract. */
+export const SUSPECTED_SPIN_REASON = 'suspected_spin'
+
 /** The four verdicts, in the order `docs/WAVE2_CONTRACT.md` lists them. */
 export const WATCHDOG_VERDICT = Object.freeze({
   /** Extend the lease and force `working`; the quiet-job default (never kill on silence). */
@@ -73,6 +84,97 @@ export function parseEventPayload(payloadJson) {
  */
 export function isWatchdogEventKind(kind) {
   return kind === 'input_required' || kind === 'watchdog_escalation' || kind === 'foreground_nudge'
+}
+
+/**
+ * True for the four check-in event kinds protocol v4 pushes.
+ * @param {unknown} kind - the event kind.
+ * @returns {boolean} whether the kind is one of the check-in events.
+ */
+export function isCheckinEventKind(kind) {
+  return typeof kind === 'string' && CHECKIN_EVENT_KINDS.includes(kind)
+}
+
+/**
+ * True when a watchdog escalation reason is the suspected-spin reason.
+ * @param {unknown} reason - the escalation reason.
+ * @returns {boolean} whether the reason is `suspected_spin`.
+ */
+export function isSuspectedSpinReason(reason) {
+  return reason === SUSPECTED_SPIN_REASON
+}
+
+/** Read one optional safe integer without trusting the wire payload. */
+function optionalInt(value) {
+  return Number.isSafeInteger(value) ? value : undefined
+}
+
+/** Read one optional non-negative integer (counts and durations). */
+function optionalCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : undefined
+}
+
+/** Read one optional health record. */
+function optionalHealth(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : undefined
+}
+
+/**
+ * Decode and normalize one check-in event payload without trusting its shape.
+ *
+ * Field names follow the adapter's camelCase constants; missing or malformed
+ * numbers become `undefined` so the registry can keep its mirror values.
+ * @param {string} kind - one {@link CHECKIN_EVENT_KINDS} value.
+ * @param {unknown} payloadJson - the `payload_json` member of one event.
+ * @returns {Record<string, any>|null} normalized payload, or null for another kind.
+ */
+export function parseCheckinPayload(kind, payloadJson) {
+  const raw = parseEventPayload(payloadJson)
+  const state = typeof raw.state === 'string' ? raw.state : undefined
+  switch (kind) {
+    case 'checkin_due':
+      return {
+        kind,
+        state,
+        fencingToken: optionalInt(raw.fencing_token),
+        dueAtMs: optionalInt(raw.due_at_ms),
+        firedAtMs: optionalInt(raw.fired_at_ms),
+        checkEveryMs: optionalCount(raw.check_every_ms),
+        missedPeriods: Number.isSafeInteger(raw.missed_periods) && raw.missed_periods >= 1 ? raw.missed_periods : 1,
+        nextCheckDueMs: optionalInt(raw.next_check_due_ms),
+        deadlineAtMs: optionalInt(raw.deadline_at_ms),
+      }
+    case 'checkin_deadline':
+      return {
+        kind,
+        state,
+        fencingToken: optionalInt(raw.fencing_token),
+        deadlineAtMs: optionalInt(raw.deadline_at_ms),
+        firedAtMs: optionalInt(raw.fired_at_ms),
+        expectedMaxMs: optionalCount(raw.expected_max_ms),
+        checkEveryMs: Number.isSafeInteger(raw.check_every_ms) && raw.check_every_ms > 0 ? raw.check_every_ms : undefined,
+      }
+    case 'startup_no_progress':
+      return {
+        kind,
+        fencingToken: optionalInt(raw.fencing_token),
+        startupGraceMs: optionalCount(raw.startup_grace_ms),
+        elapsedMs: optionalCount(raw.elapsed_ms),
+        health: optionalHealth(raw.health),
+        tailExcerpt: typeof raw.tail_excerpt === 'string' ? raw.tail_excerpt : undefined,
+      }
+    case 'no_output_hint':
+      return {
+        kind,
+        fencingToken: optionalInt(raw.fencing_token),
+        busyNoOutputWindows: optionalCount(raw.busy_no_output_windows),
+        threshold: optionalCount(raw.threshold),
+        health: optionalHealth(raw.health),
+        tailExcerpt: typeof raw.tail_excerpt === 'string' ? raw.tail_excerpt : undefined,
+      }
+    default:
+      return null
+  }
 }
 
 /**

@@ -1,4 +1,4 @@
-# Acceptance gates (G1–G10)
+# Acceptance gates (G1–G11)
 
 Driven by `tools/run-gates.mjs` over `tools/gate-client.mjs` (wire client + gate bodies). Protocol under test:
 `crates/jobd-proto/src/types.rs` — u32 LE length prefix + JSON-RPC 2.0 over a named pipe, `hello` with the
@@ -6,7 +6,7 @@ lock-file token (`docs/CONTRACT_V1.md`, `docs/JOBD_CLI.md`). Each gate boots its
 `--state-dir`, parses the one-line stdout banner, drives the scenario, then tears everything down.
 
 ```bash
-node tools/run-gates.mjs --exe <dsh-win-jobd.exe>                     # all ten gates, JSON on stdout
+node tools/run-gates.mjs --exe <dsh-win-jobd.exe>                     # all eleven gates, JSON on stdout
 node tools/run-gates.mjs --exe <exe> --only G5_CONPTY_LIVE_RPC --keep    # one gate, scratch tree kept
 node tools/run-gates.mjs --exe "node tools/mock-sidecar.mjs"             # harness self-test, real-only gates SKIP
 node tools/gate-client.mjs G7_STALL_WATCHDOG_FENCING_CAS --exe <exe>      # one gate, single JSON line
@@ -25,8 +25,10 @@ errors, console bytes, lease tokens, and the daemon's own registry event log. Wh
 anything without kernel streams, the gate is marked real-only and the mock runner SKIPs it instead of pretending:
 `G1_50_CONCURRENT_EOF_BROKER`, `G4_TREE_IMMEDIATE_RMDIR`, `G5_CONPTY_LIVE_RPC`, `G6_QUIET_CPU_AUTO_RENEW`,
 `G7_STALL_WATCHDOG_FENCING_CAS`, `G8_LIVELOCK_AND_PUSH_MONITOR`, `G9_EXIT_CODE_CUSTODY`,
-`G10_EVENT_STREAM_INTEGRITY`. `G2` and `G3` still run against the in-memory mock for wire-level triage, and every
-mock result carries the note that it proves the protocol path only.
+`G10_EVENT_STREAM_INTEGRITY`, `G11_SUPERVISION_TIMERS`. `G2` and `G3` still run against the in-memory mock for wire-level
+triage, and every mock result carries the note that it proves the protocol path only. The legacy escalation
+gates (`G6`, `G7`, `G8`, `G10`) pass `--startup-grace-ms 0` on the server command line because they measure
+the pre-wave-4 escalation clock; `G11` arms per-job grace where it tests it.
 
 ## G1_50_CONCURRENT_EOF_BROKER — budget 120 s
 - Scenario: temp `git init` repo; 50 concurrent `start_job "git status"` (env `GIT_OPTIONAL_LOCKS=0`, so git never
@@ -159,10 +161,38 @@ mock result carries the note that it proves the protocol path only.
   from the paged history. Design notes and the adapter-level tests live in `docs/EVENT_STREAM.md`; the gate is
   real-only because the mock emits no probe/watchdog/process lifecycle events.
 
+## G11_SUPERVISION_TIMERS — budget 120 s
+- Scenario: `--lease-ms 400 --probe-interval-ms 150 --startup-grace-ms 0` (grace off at server level; the grace
+  phase arms per-job `startup_grace_ms: 900`). One paging `attach_events` reader validates seq continuity.
+  A: ticker job with `check_every_ms: 400`, `expected_max_ms: 1400`: rolling `checkin_due` (arithmetic
+  `next = due + period * missed_periods`), one `checkin_deadline` near `start + 1400`, periodic continues after
+  it, then force stop -> `settled` -> no `checkin_*` event after the settle seq. B: `set_checkin` on a
+  timer-less job: stale CAS -> `-32009` with `current_fencing_token`; arm periodic (row mirrors it); replace
+  with `checkEveryMs: 0, expectedMaxMs: 600` -> periodic removed, one deadline, timer disarmed; `clear`;
+  on-demand `query_health` reports `checkin` (nulls) and only returns `memory`/`files` when `probes` asks; a
+  terminal job refuses `set_checkin` (`-32004`). C: `cmd /c exit 0` with `check_every_ms: 500`,
+  `expected_max_ms: 5000`: settles and both timers are cancelled with zero check-in events. D: silent sleeper
+  with `startup_grace_ms: 900`, lease 400: at least one `auto_renewed` reason `startup_grace`, exactly one
+  `startup_no_progress` after the grace with `elapsed_ms >= 900`, row `suspected_stall`, then no further
+  `auto_renewed`/`watchdog_escalation` for ~1.1 s. E: busy loop with a contract (`log_patterns` never
+  matching) escalates exactly one `watchdog_escalation` reason `suspected_spin` and lands in `suspected_stall`;
+  busy loop without a contract emits exactly one `no_output_hint` (`threshold: 4`, `busy_no_output_windows >= 4`),
+  stays `working`, keeps `liveness_busy_no_output` renewals and never escalates; a job writing a declared file
+  every 250 ms with no log output renews and never escalates/hints.
+- Pass: 32 checks (arithmetic timer payloads, exactly-once deadline, no due after settle, CAS data, probe
+  shapes `{working_set_bytes, processes}` / `{path, exists, size_bytes, modified_at_ms}`, grace observe-only +
+  one `startup_no_progress` + renewal stop, suspected_spin vs hint-only, contract file progress, wall clock
+  <= 120 s).
+- Fails on: any timer firing after settle, wrong `missed_periods` arithmetic, `set_checkin` accepting a stale
+  token or terminal job, optional probes leaking into a plain query, grace renewing past expiry or escalating
+  during grace, busy-no-output escalating without a contract, contract file changes not counting as progress.
+- Timers/grace design: `docs/WAVE4_SUPERVISION.md`; host-context delivery proof (the notice enters a real
+  host model request) is `docs/HOST_CONTEXT_VERIFICATION.md`.
+
 ## Triage
 - `startup_failure: ...` — no banner: `detail` carries `sidecar_stderr` and `sidecar_rc` verbatim.
 - Run the mock first (`--exe "node tools/mock-sidecar.mjs"`): a mock PASS with a real FAIL isolates protocol work
-  from kernel work. The mock has no process semantics, so G1 and G4–G10 are auto-skipped for it (override:
+  from kernel work. The mock has no process semantics, so G1 and G4–G11 are auto-skipped for it (override:
   `--force-real`).
 - `--only G7_STALL_WATCHDOG_FENCING_CAS --keep` keeps the scratch tree and the sidecar `--state-dir`; the real path
   goes to stderr while the JSON report redacts `os.tmpdir()` as `<tmp>`.
@@ -170,21 +200,22 @@ mock result carries the note that it proves the protocol path only.
 
 ## Latest real run
 
-`target/release/dsh-win-jobd.exe` after the wave-3 integration, Windows 11 `10.0.26300.10251`, one run of
-`node tools/run-gates.mjs` (10 gates, 0 fail, 0 skip):
+`target/release/dsh-win-jobd.exe` after the wave-4 integration, Windows 11 `10.0.26300.10251`, one run of
+`node tools/run-gates.mjs` (11 gates, 0 fail, 0 skip):
 
 | Gate | Result | Observed |
 | --- | --- | --- |
-| G1 | PASS 22.1 s | 9/9 checks, 52/52 accepted, 50/50 exit 0, server handle delta 1, broker pid live |
-| G2 | PASS 2.7 s | 8/8 checks, `process_seq_matched` true, stop `cancelled`, `active_processes_after == 0` |
-| G3 | PASS 38.3 s | 6/6 checks, `peak == final == 16 777 216`, self-settled `cancelled` |
-| G4 | PASS 0.5 s | 5/5 checks, `stop_ms 71`, `rm_ms 1` |
-| G5 | PASS 1.5 s | 4/4 checks, live console output, `0x03` stop, `stop_ms 1275` |
-| G6 | PASS 1.9 s | 5/5 checks, `max_token=4`, `working>suspected_stall>working>suspected_stall>completed` |
-| G7 | PASS 3.1 s | 9/9 checks, stale verdict `-32009`, valid terminate -> `watchdog_terminated` |
-| G8 | PASS 2.7 s | 5/5 checks, `Drain3` livelock escalation, monitor matched, wake 0 ms |
-| G9 | PASS 12.7 s | 2/2 checks, 120/120 immediate exits report exit 0 |
-| G10 | PASS 8.7 s | 19/19 checks, 54 events, offline window replay on reconnect, elapsed 8.5 s |
+| G1 | PASS 19.5 s | 9/9 checks, 52/52 accepted, 50/50 exit 0, server handle delta 1, broker pid live |
+| G2 | PASS 2.6 s | 8/8 checks, `process_seq_matched` true, stop `cancelled`, `active_processes_after == 0` |
+| G3 | PASS 37.0 s | 6/6 checks, `peak == final == 16 777 216`, self-settled `cancelled` |
+| G4 | PASS 0.6 s | 5/5 checks, `stop_ms 72`, `rm_ms 2` |
+| G5 | PASS 1.7 s | 4/4 checks, live console output, `0x03` stop, `stop_ms 1273` |
+| G6 | PASS 1.9 s | 5/5 checks, `max_token=5`, `working>suspected_stall>working>suspected_stall>completed` |
+| G7 | PASS 1.7 s | 9/9 checks, stale verdict `-32009`, valid terminate -> `watchdog_terminated` |
+| G8 | PASS 2.8 s | 5/5 checks, `Drain3` livelock escalation, monitor matched, wake 0 ms |
+| G9 | PASS 12.5 s | 2/2 checks, 120/120 immediate exits report exit 0 |
+| G10 | PASS 8.7 s | 19/19 checks, 50 events, offline window replay on reconnect, elapsed 8.6 s |
+| G11 | PASS 13.2 s | 32/32 checks, 81 events, timers/grace/progress/probes, elapsed 13.0 s |
 
-`G6` and `G7` were the two gates that failed on `HEAD 39291d2`; both pass since the probe loop renews
-quiet jobs and records the escalation event.
+`G6` and `G7` pass with `--startup-grace-ms 0`; `G11` passes with the same flag and an explicit per-job
+`startup_grace_ms: 900` for its grace phase.

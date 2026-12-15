@@ -22,7 +22,19 @@ use crate::hub::WakeHub;
 const JOB_COLUMNS: &str = "job_id, session_id, workspace_id, command, cwd, cwd_norm, done_condition, \
      mode, log_path, output_bytes_written, output_bytes_cap, output_rotated, root_pid, process_seq, \
      creation_time_100ns, state, exit_code, failure_class, incident_receipt_path, fencing_token, \
-     lease_expires_at_ms, input_prompt_excerpt, health_json, created_at_ms, updated_at_ms, settled_at_ms";
+     lease_expires_at_ms, input_prompt_excerpt, health_json, created_at_ms, updated_at_ms, settled_at_ms, \
+     startup_grace_ms, check_every_ms, expected_max_ms, next_check_due_ms, deadline_at_ms, \
+     progress_contract_json";
+
+/// Wave-4 columns added to the §5 `jobs` table; older databases gain them by `ALTER TABLE`.
+const WAVE4_JOB_COLUMNS: &[(&str, &str)] = &[
+    ("startup_grace_ms", "INTEGER NOT NULL DEFAULT 300000"),
+    ("check_every_ms", "INTEGER"),
+    ("expected_max_ms", "INTEGER"),
+    ("next_check_due_ms", "INTEGER"),
+    ("deadline_at_ms", "INTEGER"),
+    ("progress_contract_json", "TEXT"),
+];
 
 /// Schema of contract §5. `IF NOT EXISTS` makes boot idempotent; the columns are frozen.
 const SCHEMA_SQL: &str = r#"
@@ -52,7 +64,13 @@ CREATE TABLE IF NOT EXISTS jobs (
     health_json TEXT,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL,
-    settled_at_ms INTEGER
+    settled_at_ms INTEGER,
+    startup_grace_ms INTEGER NOT NULL DEFAULT 300000,
+    check_every_ms INTEGER,
+    expected_max_ms INTEGER,
+    next_check_due_ms INTEGER,
+    deadline_at_ms INTEGER,
+    progress_contract_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_session ON jobs(session_id, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state);
@@ -73,6 +91,8 @@ CREATE INDEX IF NOT EXISTS idx_job_events_job ON job_events(job_id, seq);
 pub enum RegistryError {
     /// SQLite or I/O failure (wire code `ERR_DB`).
     Db(String),
+    /// The request carries values the registry refuses (wire code `ERR_INVALID_REQUEST`).
+    InvalidRequest(String),
     /// `expected_fencing_token` did not match (`ERR_STALE_FENCING_TOKEN`).
     StaleFencingToken,
     /// No such job (`ERR_JOB_NOT_FOUND`).
@@ -87,6 +107,7 @@ impl core::fmt::Display for RegistryError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             RegistryError::Db(detail) => write!(f, "registry: {detail}"),
+            RegistryError::InvalidRequest(detail) => write!(f, "invalid request: {detail}"),
             RegistryError::StaleFencingToken => f.write_str("stale fencing token"),
             RegistryError::NotFound(job_id) => write!(f, "job not found: {job_id}"),
             RegistryError::InvalidState(detail) => write!(f, "invalid state: {detail}"),
@@ -158,6 +179,18 @@ pub struct JobRow {
     pub updated_at_ms: i64,
     /// Settlement timestamp.
     pub settled_at_ms: Option<i64>,
+    /// Resolved startup grace window in milliseconds (`0` disables it; wave 4).
+    pub startup_grace_ms: u64,
+    /// Periodic check-in cadence in milliseconds, when a periodic timer is armed (wave 4).
+    pub check_every_ms: Option<u64>,
+    /// Estimated maximum duration in milliseconds, when a deadline timer is armed (wave 4).
+    pub expected_max_ms: Option<u64>,
+    /// Next periodic check-in due time in Unix milliseconds (wave 4).
+    pub next_check_due_ms: Option<i64>,
+    /// Deadline timer in Unix milliseconds; armed only until it fires (wave 4).
+    pub deadline_at_ms: Option<i64>,
+    /// Progress contract in force, when one was declared (wave 4).
+    pub progress_contract: Option<jobd_proto::ProgressContract>,
 }
 
 impl JobRow {
@@ -190,11 +223,11 @@ impl JobRow {
             exit_code: self.exit_code,
             created_at_ms: self.created_at_ms,
             updated_at_ms: self.updated_at_ms,
-            check_every_ms: None,
-            expected_max_ms: None,
-            next_check_due_ms: None,
-            deadline_at_ms: None,
-            progress_contract: None,
+            check_every_ms: self.check_every_ms,
+            expected_max_ms: self.expected_max_ms,
+            next_check_due_ms: self.next_check_due_ms,
+            deadline_at_ms: self.deadline_at_ms,
+            progress_contract: self.progress_contract.clone(),
         }
     }
 }
@@ -226,6 +259,18 @@ pub struct NewJob {
     pub lease_expires_at_ms: i64,
     /// Creation timestamp.
     pub created_at_ms: i64,
+    /// Resolved startup grace window in milliseconds (wave 4).
+    pub startup_grace_ms: u64,
+    /// Periodic check-in cadence in milliseconds, when armed (wave 4).
+    pub check_every_ms: Option<u64>,
+    /// Estimated maximum duration in milliseconds, when armed (wave 4).
+    pub expected_max_ms: Option<u64>,
+    /// Absolute first periodic check-in due time, when armed (wave 4).
+    pub next_check_due_ms: Option<i64>,
+    /// Absolute deadline timer time, when armed (wave 4).
+    pub deadline_at_ms: Option<i64>,
+    /// Progress contract, when declared (wave 4).
+    pub progress_contract: Option<jobd_proto::ProgressContract>,
 }
 
 /// One requested state change; the registry applies CAS, the update and the event atomically.
@@ -487,6 +532,44 @@ impl Registry {
         })
     }
 
+    /// `set_checkin`: fencing CAS plus tri-state check-in timers and the progress contract (wave 4).
+    pub fn set_checkin(
+        &self,
+        job_id: &str,
+        expected_fencing_token: u64,
+        check_every_ms: Option<u64>,
+        expected_max_ms: Option<u64>,
+        clear: bool,
+        progress_contract: Option<jobd_proto::ProgressContract>,
+        now_ms: i64,
+    ) -> Result<JobRow, RegistryError> {
+        let job_id = job_id.to_string();
+        self.call_signalled(move |conn| {
+            conn.set_checkin(
+                &job_id,
+                expected_fencing_token,
+                check_every_ms,
+                expected_max_ms,
+                clear,
+                progress_contract,
+                now_ms,
+            )
+        })
+    }
+
+    /// Fire every due check-in/deadline timer of non-terminal rows in one transaction (wave 4).
+    ///
+    /// A tick with nothing due signals nothing, so an idle scheduler never looks like a state
+    /// change to a `monitor_job` waiter; a tick that appended events signals the wake broadcast
+    /// exactly like the other event-appending mutations.
+    pub fn sweep_checkins(&self, now_ms: i64) -> Result<usize, RegistryError> {
+        let emitted = self.call(move |conn| conn.sweep_checkins(now_ms))?;
+        if emitted > 0 {
+            self.wake.signal();
+        }
+        Ok(emitted)
+    }
+
     /// Fetch one row.
     pub fn get_job(&self, job_id: &str) -> Result<Option<JobRow>, RegistryError> {
         let job_id = job_id.to_string();
@@ -610,6 +693,7 @@ impl RegistryConn {
         db.exec("PRAGMA foreign_keys=ON;").map_err(RegistryError::from)?;
         db.busy_timeout(5_000).map_err(RegistryError::from)?;
         db.exec(SCHEMA_SQL).map_err(RegistryError::from)?;
+        migrate_jobs_schema(&db)?;
         Ok(Self { db })
     }
 
@@ -633,13 +717,23 @@ impl RegistryConn {
 
     /// Insert the pre-spawn row and its `registered` event.
     pub fn insert_job(&mut self, job: &NewJob) -> Result<JobRow, RegistryError> {
+        let progress_contract = normalize_progress_contract(job.progress_contract.clone());
+        let progress_contract_json = match progress_contract.as_ref() {
+            Some(contract) => Some(serde_json::to_string(contract).map_err(|error| {
+                RegistryError::Db(format!("serialize progress_contract: {error}"))
+            })?),
+            None => None,
+        };
         let sql = format!(
             "INSERT INTO jobs (job_id, session_id, workspace_id, command, cwd, cwd_norm, \
              done_condition, mode, log_path, output_bytes_written, output_bytes_cap, \
              output_rotated, root_pid, process_seq, creation_time_100ns, state, exit_code, \
              failure_class, incident_receipt_path, fencing_token, lease_expires_at_ms, \
-             input_prompt_excerpt, health_json, created_at_ms, updated_at_ms, settled_at_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+             input_prompt_excerpt, health_json, created_at_ms, updated_at_ms, settled_at_ms, \
+             startup_grace_ms, check_every_ms, expected_max_ms, next_check_due_ms, deadline_at_ms, \
+             progress_contract_json) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+                     ?, ?, ?, ?, ?, ?)"
         );
         let mode = mode_str(job.mode);
         self.in_transaction(|db| {
@@ -672,6 +766,12 @@ impl RegistryConn {
                 binder.int(job.created_at_ms)?;
                 binder.int(job.created_at_ms)?;
                 binder.opt_int(None)?;
+                binder.int(job.startup_grace_ms as i64)?;
+                binder.opt_int(job.check_every_ms.map(|value| value as i64))?;
+                binder.opt_int(job.expected_max_ms.map(|value| value as i64))?;
+                binder.opt_int(job.next_check_due_ms)?;
+                binder.opt_int(job.deadline_at_ms)?;
+                binder.opt_text(progress_contract_json.as_deref())?;
                 binder.finish()?;
             }
             drop(stmt);
@@ -754,12 +854,18 @@ impl RegistryConn {
                 row.fencing_token
             };
             let settled_at = if transition.settle { Some(now_ms) } else { None };
+            let terminal = transition.state.is_terminal();
             let mut stmt = db
                 .prepare(
                     "UPDATE jobs SET state = ?, exit_code = COALESCE(?, exit_code), \
                      failure_class = COALESCE(?, failure_class), \
                      incident_receipt_path = COALESCE(?, incident_receipt_path), \
                      settled_at_ms = COALESCE(?, settled_at_ms), fencing_token = ?, \
+                     check_every_ms = CASE WHEN ? THEN NULL ELSE check_every_ms END, \
+                     expected_max_ms = CASE WHEN ? THEN NULL ELSE expected_max_ms END, \
+                     next_check_due_ms = CASE WHEN ? THEN NULL ELSE next_check_due_ms END, \
+                     deadline_at_ms = CASE WHEN ? THEN NULL ELSE deadline_at_ms END, \
+                     progress_contract_json = CASE WHEN ? THEN NULL ELSE progress_contract_json END, \
                      updated_at_ms = ? WHERE job_id = ?",
                 )
                 .map_err(RegistryError::from)?;
@@ -771,6 +877,9 @@ impl RegistryConn {
                 binder.opt_text(transition.incident_receipt_path.as_deref())?;
                 binder.opt_int(settled_at)?;
                 binder.int(next_token as i64)?;
+                for _ in 0..5 {
+                    binder.int(i64::from(terminal))?;
+                }
                 binder.int(now_ms)?;
                 binder.text(&job_id)?;
                 binder.finish()?;
@@ -813,6 +922,7 @@ impl RegistryConn {
                 row.fencing_token
             };
             let settled_at = if verdict.settle { Some(now_ms) } else { None };
+            let terminal = verdict.state.is_terminal();
             let mut stmt = db
                 .prepare(
                     "UPDATE jobs SET state = ?, fencing_token = ?, \
@@ -822,6 +932,11 @@ impl RegistryConn {
                      failure_class = COALESCE(?, failure_class), \
                      incident_receipt_path = COALESCE(?, incident_receipt_path), \
                      settled_at_ms = COALESCE(?, settled_at_ms), updated_at_ms = ? \
+                     , check_every_ms = CASE WHEN ? THEN NULL ELSE check_every_ms END \
+                     , expected_max_ms = CASE WHEN ? THEN NULL ELSE expected_max_ms END \
+                     , next_check_due_ms = CASE WHEN ? THEN NULL ELSE next_check_due_ms END \
+                     , deadline_at_ms = CASE WHEN ? THEN NULL ELSE deadline_at_ms END \
+                     , progress_contract_json = CASE WHEN ? THEN NULL ELSE progress_contract_json END \
                      WHERE job_id = ?",
                 )
                 .map_err(RegistryError::from)?;
@@ -837,6 +952,9 @@ impl RegistryConn {
                 binder.opt_text(verdict.incident_receipt_path.as_deref())?;
                 binder.opt_int(settled_at)?;
                 binder.int(now_ms)?;
+                for _ in 0..5 {
+                    binder.int(i64::from(terminal))?;
+                }
                 binder.text(&job_id)?;
                 binder.finish()?;
             }
@@ -958,6 +1076,144 @@ impl RegistryConn {
             .to_string();
             append_event(db, job_id, now_ms, next_token, "lease_renewed", &payload)?;
             Ok((next_token, deadline))
+        })
+    }
+
+    /// Update check-in timers and the progress contract under fencing CAS (wave 4).
+    ///
+    /// Timer fields are tri-state: `None` keeps the stored timer, `Some(0)` removes it, `Some(n>0)`
+    /// (re)arms it at `now_ms + n`. `clear` removes both timers and refuses timer fields.
+    /// `progress_contract` replaces the stored contract when present; an empty contract clears it.
+    pub fn set_checkin(
+        &mut self,
+        job_id: &str,
+        expected_fencing_token: u64,
+        check_every_ms: Option<u64>,
+        expected_max_ms: Option<u64>,
+        clear: bool,
+        progress_contract: Option<jobd_proto::ProgressContract>,
+        now_ms: i64,
+    ) -> Result<JobRow, RegistryError> {
+        if clear && (check_every_ms.is_some() || expected_max_ms.is_some()) {
+            return Err(RegistryError::InvalidRequest(
+                "clear: true requires check_every_ms and expected_max_ms to be absent".to_string(),
+            ));
+        }
+        for (name, value) in [
+            ("check_every_ms", check_every_ms),
+            ("expected_max_ms", expected_max_ms),
+        ] {
+            if let Some(ms) = value {
+                if ms > crate::checkin::MAX_CHECKIN_MS {
+                    return Err(RegistryError::InvalidRequest(format!(
+                        "{name} must be 0..={} (0 removes the timer)",
+                        crate::checkin::MAX_CHECKIN_MS
+                    )));
+                }
+            }
+        }
+        self.in_transaction(|db| {
+            let row = fetch_job(db, job_id)?
+                .ok_or_else(|| RegistryError::NotFound(job_id.to_string()))?;
+            if row.fencing_token != expected_fencing_token {
+                return Err(RegistryError::StaleFencingToken);
+            }
+            if row.state.is_terminal() {
+                return Err(RegistryError::InvalidState(format!(
+                    "{job_id} is {} and accepts no check-in timers",
+                    row.state.as_str()
+                )));
+            }
+            let mut check_every = row.check_every_ms;
+            let mut next_due = row.next_check_due_ms;
+            let mut expected_max = row.expected_max_ms;
+            let mut deadline = row.deadline_at_ms;
+            if clear {
+                check_every = None;
+                next_due = None;
+                expected_max = None;
+                deadline = None;
+            } else {
+                match check_every_ms {
+                    None => {}
+                    Some(0) => {
+                        check_every = None;
+                        next_due = None;
+                    }
+                    Some(ms) => {
+                        check_every = Some(ms);
+                        next_due = Some(now_ms.saturating_add(ms as i64));
+                    }
+                }
+                match expected_max_ms {
+                    None => {}
+                    Some(0) => {
+                        expected_max = None;
+                        deadline = None;
+                    }
+                    Some(ms) => {
+                        expected_max = Some(ms);
+                        deadline = Some(now_ms.saturating_add(ms as i64));
+                    }
+                }
+            }
+            let next_contract = match progress_contract {
+                Some(contract) => normalize_progress_contract(Some(contract)),
+                None => row.progress_contract.clone(),
+            };
+            let contract_json = match next_contract.as_ref() {
+                Some(contract) => Some(serde_json::to_string(contract).map_err(|error| {
+                    RegistryError::Db(format!("serialize progress_contract: {error}"))
+                })?),
+                None => None,
+            };
+            let mut stmt = db
+                .prepare(
+                    "UPDATE jobs SET check_every_ms = ?, expected_max_ms = ?, next_check_due_ms = ?, \
+                     deadline_at_ms = ?, progress_contract_json = ?, updated_at_ms = ? \
+                     WHERE job_id = ?",
+                )
+                .map_err(RegistryError::from)?;
+            {
+                let mut binder = Binder::new(&mut stmt);
+                binder.opt_int(check_every.map(|value| value as i64))?;
+                binder.opt_int(expected_max.map(|value| value as i64))?;
+                binder.opt_int(next_due)?;
+                binder.opt_int(deadline)?;
+                binder.opt_text(contract_json.as_deref())?;
+                binder.int(now_ms)?;
+                binder.text(job_id)?;
+                binder.finish()?;
+            }
+            drop(stmt);
+            fetch_job(db, job_id)?
+                .ok_or_else(|| RegistryError::NotFound(job_id.to_string()))
+        })
+    }
+
+    /// Fire every due timer for non-terminal rows inside one transaction (wave 4).
+    ///
+    /// A due periodic timer rolls forward and emits one coalesced `checkin_due`; a due deadline
+    /// emits one `checkin_deadline` and disarms (`deadline_at_ms` and `expected_max_ms`). When
+    /// both are due in one transaction the periodic event is appended first.
+    pub fn sweep_checkins(&mut self, now_ms: i64) -> Result<usize, RegistryError> {
+        let sql = format!(
+            "SELECT {JOB_COLUMNS} FROM jobs \
+             WHERE state NOT IN ('completed', 'failed', 'cancelled') \
+               AND (next_check_due_ms <= ? OR deadline_at_ms <= ?) \
+             ORDER BY created_at_ms, job_id"
+        );
+        self.in_transaction(|db| {
+            let mut stmt = db.prepare(&sql).map_err(RegistryError::from)?;
+            stmt.bind_int64(1, now_ms).map_err(RegistryError::from)?;
+            stmt.bind_int64(2, now_ms).map_err(RegistryError::from)?;
+            let due_rows = collect_rows(&mut stmt)?;
+            drop(stmt);
+            let mut emitted = 0usize;
+            for row in &due_rows {
+                emitted += fire_checkins(db, row, now_ms)?;
+            }
+            Ok(emitted)
         })
     }
 
@@ -1151,6 +1407,35 @@ fn mode_str(mode: JobMode) -> &'static str {
     }
 }
 
+/// Collapse the "empty contract" spelling to `None`: both lists empty means no contract (wave 4).
+pub fn normalize_progress_contract(
+    contract: Option<jobd_proto::ProgressContract>,
+) -> Option<jobd_proto::ProgressContract> {
+    contract.filter(|value| !value.files.is_empty() || !value.log_patterns.is_empty())
+}
+
+/// Add the wave-4 columns to a `jobs` table created by an older schema (idempotent).
+fn migrate_jobs_schema(db: &Db) -> Result<(), RegistryError> {
+    let mut stmt = db
+        .prepare("PRAGMA table_info(jobs);")
+        .map_err(RegistryError::from)?;
+    let mut existing: Vec<String> = Vec::new();
+    loop {
+        match stmt.step().map_err(RegistryError::from)? {
+            Step::Row => existing.push(column_text(&stmt, 1)),
+            Step::Done => break,
+        }
+    }
+    drop(stmt);
+    for (name, ddl) in WAVE4_JOB_COLUMNS {
+        if !existing.iter().any(|column| column == name) {
+            db.exec(&format!("ALTER TABLE jobs ADD COLUMN {name} {ddl};"))
+                .map_err(RegistryError::from)?;
+        }
+    }
+    Ok(())
+}
+
 fn parse_mode(text: &str) -> JobMode {
     match text {
         "conpty" => JobMode::Conpty,
@@ -1198,6 +1483,12 @@ fn decode_row(stmt: &Stmt<'_>) -> Result<JobRow, RegistryError> {
     let state = parse_state(&state_name).ok_or_else(|| {
         RegistryError::Db(format!("unknown job state in row: {state_name}"))
     })?;
+    let progress_contract = match column_opt_text(stmt, 31) {
+        Some(text) => Some(serde_json::from_str::<jobd_proto::ProgressContract>(&text).map_err(
+            |error| RegistryError::Db(format!("invalid progress_contract_json: {error}")),
+        )?),
+        None => None,
+    };
     Ok(JobRow {
         job_id: column_text(stmt, 0),
         session_id: column_text(stmt, 1),
@@ -1225,6 +1516,12 @@ fn decode_row(stmt: &Stmt<'_>) -> Result<JobRow, RegistryError> {
         created_at_ms: stmt.column_int64(23),
         updated_at_ms: stmt.column_int64(24),
         settled_at_ms: column_opt_int(stmt, 25),
+        startup_grace_ms: stmt.column_int64(26) as u64,
+        check_every_ms: column_opt_int(stmt, 27).map(|value| value as u64),
+        expected_max_ms: column_opt_int(stmt, 28).map(|value| value as u64),
+        next_check_due_ms: column_opt_int(stmt, 29),
+        deadline_at_ms: column_opt_int(stmt, 30),
+        progress_contract,
     })
 }
 
@@ -1275,6 +1572,102 @@ fn append_event(
     Ok(())
 }
 
+/// Emit the due timer events for one non-terminal row and persist the rolled/disarmed state.
+fn fire_checkins(db: &Db, row: &JobRow, now_ms: i64) -> Result<usize, RegistryError> {
+    let mut next_due = row.next_check_due_ms;
+    let mut expected_max = row.expected_max_ms;
+    let mut deadline = row.deadline_at_ms;
+    let mut emitted = 0usize;
+    let mut changed = false;
+    if let (Some(cadence), Some(due_ms)) = (row.check_every_ms, row.next_check_due_ms) {
+        if cadence > 0 && due_ms <= now_ms {
+            let elapsed = now_ms.saturating_sub(due_ms) as u64;
+            let missed_periods = elapsed / cadence + 1;
+            let next = due_ms
+                .saturating_add((missed_periods as i64).saturating_mul(cadence as i64));
+            let payload = jobd_proto::CheckinDueEvent {
+                job_id: row.job_id.clone(),
+                fencing_token: row.fencing_token,
+                due_at_ms: due_ms,
+                fired_at_ms: now_ms,
+                check_every_ms: cadence,
+                missed_periods,
+                next_check_due_ms: next,
+                deadline_at_ms: row.deadline_at_ms,
+                state: row.state,
+            };
+            let payload_json = serde_json::to_string(&payload).map_err(|error| {
+                RegistryError::Db(format!("serialize checkin_due: {error}"))
+            })?;
+            append_event(
+                db,
+                &row.job_id,
+                now_ms,
+                row.fencing_token,
+                jobd_proto::EVENT_CHECKIN_DUE,
+                &payload_json,
+            )?;
+            next_due = Some(next);
+            emitted += 1;
+            changed = true;
+        }
+    }
+    match (deadline, expected_max) {
+        (Some(deadline_ms), Some(max_ms)) if deadline_ms <= now_ms => {
+            let payload = jobd_proto::CheckinDeadlineEvent {
+                job_id: row.job_id.clone(),
+                fencing_token: row.fencing_token,
+                deadline_at_ms: deadline_ms,
+                fired_at_ms: now_ms,
+                expected_max_ms: max_ms,
+                check_every_ms: row.check_every_ms,
+                state: row.state,
+            };
+            let payload_json = serde_json::to_string(&payload).map_err(|error| {
+                RegistryError::Db(format!("serialize checkin_deadline: {error}"))
+            })?;
+            append_event(
+                db,
+                &row.job_id,
+                now_ms,
+                row.fencing_token,
+                jobd_proto::EVENT_CHECKIN_DEADLINE,
+                &payload_json,
+            )?;
+            deadline = None;
+            expected_max = None;
+            emitted += 1;
+            changed = true;
+        }
+        (Some(_), Some(_)) | (None, None) => {}
+        _ => {
+            // A half-armed deadline is not a timer: disarm it instead of leaving a stuck row.
+            deadline = None;
+            expected_max = None;
+            changed = true;
+        }
+    }
+    if changed {
+        let mut stmt = db
+            .prepare(
+                "UPDATE jobs SET check_every_ms = ?, expected_max_ms = ?, next_check_due_ms = ?, \
+                 deadline_at_ms = ?, updated_at_ms = ? WHERE job_id = ?",
+            )
+            .map_err(RegistryError::from)?;
+        {
+            let mut binder = Binder::new(&mut stmt);
+            binder.opt_int(row.check_every_ms.map(|value| value as i64))?;
+            binder.opt_int(expected_max.map(|value| value as i64))?;
+            binder.opt_int(next_due)?;
+            binder.opt_int(deadline)?;
+            binder.int(now_ms)?;
+            binder.text(&row.job_id)?;
+            binder.finish()?;
+        }
+    }
+    Ok(emitted)
+}
+
 /// Helpers shared by the crate's tests: throwaway state directories under the OS temp dir.
 #[cfg(test)]
 pub mod tests_support {
@@ -1315,6 +1708,12 @@ mod tests {
             output_bytes_cap: jobd_proto::DEFAULT_OUTPUT_BYTES_CAP,
             lease_expires_at_ms: now + 60_000,
             created_at_ms: now,
+            startup_grace_ms: 0,
+            check_every_ms: None,
+            expected_max_ms: None,
+            next_check_due_ms: None,
+            deadline_at_ms: None,
+            progress_contract: None,
         }
     }
 
@@ -1583,6 +1982,55 @@ mod tests {
         registry.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn wave4_columns_are_migrated_on_an_old_jobs_table() {
+        let dir = temp_dir("migrate");
+        let path = dir.join(crate::REGISTRY_FILE);
+        {
+            let db = Db::open(path.to_str().expect("utf8 path")).expect("open raw db");
+            db.exec(
+                "CREATE TABLE jobs (job_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, \
+                 workspace_id TEXT, command TEXT NOT NULL, cwd TEXT NOT NULL, cwd_norm TEXT NOT NULL, \
+                 done_condition TEXT NOT NULL, mode TEXT NOT NULL, log_path TEXT NOT NULL, \
+                 output_bytes_written INTEGER NOT NULL DEFAULT 0, \
+                 output_bytes_cap INTEGER NOT NULL DEFAULT 536870912, \
+                 output_rotated INTEGER NOT NULL DEFAULT 0, root_pid INTEGER, process_seq INTEGER, \
+                 creation_time_100ns INTEGER, state TEXT NOT NULL, exit_code INTEGER, \
+                 failure_class TEXT, incident_receipt_path TEXT, \
+                 fencing_token INTEGER NOT NULL DEFAULT 1, lease_expires_at_ms INTEGER, \
+                 input_prompt_excerpt TEXT, health_json TEXT, created_at_ms INTEGER NOT NULL, \
+                 updated_at_ms INTEGER NOT NULL, settled_at_ms INTEGER);",
+            )
+            .expect("old schema");
+            let now = crate::unix_ms_now();
+            let insert = format!(
+                "INSERT INTO jobs (job_id, session_id, command, cwd, cwd_norm, done_condition, \
+                 mode, log_path, state, lease_expires_at_ms, created_at_ms, updated_at_ms) \
+                 VALUES ('job-old', 's1', 'cmd /c echo hi', 'C:/Work', 'c:/work', '', 'pipe', \
+                 'C:/Work/job.log', 'working', {}, {now}, {now});",
+                now + 60_000
+            );
+            db.exec(&insert).expect("old row");
+        }
+        let registry = Registry::open_in(&dir).expect("open migrated registry");
+        let row = registry.get_job("job-old").expect("select").expect("row");
+        assert_eq!(row.startup_grace_ms, 300_000, "old rows get the default grace");
+        assert_eq!(row.check_every_ms, None);
+        assert_eq!(row.expected_max_ms, None);
+        assert_eq!(row.next_check_due_ms, None);
+        assert_eq!(row.deadline_at_ms, None);
+        assert_eq!(row.progress_contract, None);
+        // The additive columns are writable after the ALTER TABLE migration.
+        let updated = registry
+            .set_checkin("job-old", 1, Some(1_000), Some(2_000), false, None, row.created_at_ms)
+            .expect("set_checkin on a migrated row");
+        assert_eq!(updated.check_every_ms, Some(1_000));
+        assert_eq!(updated.next_check_due_ms, Some(row.created_at_ms + 1_000));
+        assert_eq!(updated.deadline_at_ms, Some(row.created_at_ms + 2_000));
+        registry.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Fencing-checked verdicts and the wake broadcast they raise (contract §2.2/§2.3).
@@ -1607,6 +2055,12 @@ mod verdict_tests {
                 output_bytes_cap: 1 << 20,
                 lease_expires_at_ms: now + 1_000,
                 created_at_ms: now,
+                startup_grace_ms: 0,
+                check_every_ms: None,
+                expected_max_ms: None,
+                next_check_due_ms: None,
+                deadline_at_ms: None,
+                progress_contract: None,
             })
             .expect("insert")
     }
@@ -1747,6 +2201,49 @@ mod verdict_tests {
         request.now_ms = now + 2;
         let _ = registry.apply_verdict(request).expect("verdict");
         assert!(wake.generation() > after_insert, "a verdict must signal");
+        registry.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_terminal_verdict_clears_both_timers_while_a_non_terminal_one_keeps_them() {
+        let dir = temp_dir("verdict-checkin");
+        let registry = Registry::open_in(&dir).expect("registry");
+        let now = crate::unix_ms_now();
+        insert(&registry, "job-v", now);
+        let contract = jobd_proto::ProgressContract {
+            files: vec!["C:/out/x".to_string()],
+            log_patterns: Vec::new(),
+        };
+        let armed = registry
+            .set_checkin("job-v", 1, Some(1_000), Some(2_000), false, Some(contract), now)
+            .expect("arm timers");
+        assert_eq!(armed.check_every_ms, Some(1_000));
+        assert_eq!(armed.next_check_due_ms, Some(now + 1_000));
+        assert_eq!(armed.deadline_at_ms, Some(now + 2_000));
+
+        // A non-terminal verdict (suspected_stall) leaves the timers and contract untouched.
+        let escalated = registry
+            .apply_verdict(verdict("escalated", JobState::SuspectedStall))
+            .expect("escalate");
+        assert_eq!(escalated.state, JobState::SuspectedStall);
+        assert_eq!(escalated.check_every_ms, Some(1_000));
+        assert_eq!(escalated.expected_max_ms, Some(2_000));
+        assert_eq!(escalated.next_check_due_ms, Some(now + 1_000));
+        assert_eq!(escalated.deadline_at_ms, Some(now + 2_000));
+        assert!(escalated.progress_contract.is_some());
+
+        // A terminal verdict clears both timers and the progress contract in the same transaction.
+        let mut terminal = verdict("settled", JobState::Cancelled);
+        terminal.expected_fencing_token = escalated.fencing_token;
+        terminal.settle = true;
+        let settled = registry.apply_verdict(terminal).expect("settle");
+        assert_eq!(settled.state, JobState::Cancelled);
+        assert_eq!(settled.check_every_ms, None);
+        assert_eq!(settled.expected_max_ms, None);
+        assert_eq!(settled.next_check_due_ms, None);
+        assert_eq!(settled.deadline_at_ms, None);
+        assert_eq!(settled.progress_contract, None);
         registry.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

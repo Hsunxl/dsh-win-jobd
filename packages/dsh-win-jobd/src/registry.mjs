@@ -31,7 +31,25 @@ import { launchSidecar } from './launch.mjs'
 import { OutputRing } from './ring.mjs'
 import { jobSeam } from './seam.mjs'
 import { PipeTransport } from './transport.mjs'
-import { assertWatchdogVerdict, isStaleFencingToken, isWatchdogEventKind, parseEventPayload } from './watchdog.mjs'
+import {
+  SUSPECTED_SPIN_REASON,
+  assertWatchdogVerdict,
+  isCheckinEventKind,
+  isStaleFencingToken,
+  isWatchdogEventKind,
+  parseCheckinPayload,
+  parseEventPayload,
+} from './watchdog.mjs'
+import {
+  CHECKIN_DELIVERY,
+  DEFAULT_MAX_CHECKIN_WAKES,
+  buildCheckinNoticeText,
+  checkinNoticeSummary,
+  createCheckinUserMessage,
+  isEmptyProgressContract,
+  normalizeProgressContract,
+  validateCheckinMs,
+} from './checkin.mjs'
 
 const { JobRegistry, JobError } = jobSeam
 
@@ -69,6 +87,17 @@ const TERMINAL_SIDECAR = new Set(['completed', 'failed', 'cancelled'])
 const RENEW_ATTEMPTS = 3
 
 /**
+ * Attempts one `set_checkin` may spend when the fencing CAS keeps refusing it.
+ *
+ * Same recovery as {@link RENEW_ATTEMPTS}: the daemon's probe loop bumps
+ * `fencing_token` on every window, so a check-in update from this mirror can
+ * lose the CAS to the daemon; the `-32009` reply carries the current token and
+ * three attempts tolerate two consecutive probe bumps before the failure
+ * surfaces to the caller.
+ */
+const CHECKIN_ATTEMPTS = 3
+
+/**
  * Project one wire state onto the seam's three-way lifecycle.
  *
  * `uncertain` is the detached-disposer state: the process tree may still be
@@ -95,6 +124,16 @@ export function seamStatusFor(state) {
 /** True for the three terminal seam statuses. */
 function isTerminalStatus(status) {
   return TERMINAL_SEAM.has(status)
+}
+
+/** Safe integer or `null`. */
+function safeIntOrNull(value) {
+  return Number.isSafeInteger(value) ? value : null
+}
+
+/** Positive safe integer or `null` (a disarmed timer has no duration). */
+function positiveIntOrNull(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : null
 }
 
 /**
@@ -137,6 +176,24 @@ export const DEFAULT_CONFIG = Object.freeze({
   launchSidecar: null,
   /** Transport factory used for a launched sidecar; tests inject a stand-in. */
   transportForSidecar: null,
+  /** Default periodic check-in cadence forwarded as `check_every_ms`; `null` arms none. */
+  checkEveryMs: null,
+  /** Default estimated maximum duration forwarded as `expected_max_ms`; `null` arms none. */
+  expectedMaxMs: null,
+  /** Per-job check-in override hook: `(spec) => ({ checkEveryMs?, expectedMaxMs?, progressContract? }) | null`. */
+  checkinFor: null,
+  /** Per-job progress contract hook: `(spec) => ProgressContract | null`. */
+  progressContractFor: null,
+  /** Default startup grace forwarded as `startup_grace_ms`; `null` lets the daemon default apply. */
+  startupGraceMs: null,
+  /** Per-job startup grace hook: `(spec) => number | null`. */
+  startupGraceMsFor: null,
+  /** `wakeup` opens a turn on an idle owner; `quiet` always injects. */
+  checkinDelivery: CHECKIN_DELIVERY.WAKEUP,
+  /** Per-owner budget of idle wakes caused by `checkin_due` and `no_output_hint` notices. */
+  maxCheckinWakes: DEFAULT_MAX_CHECKIN_WAKES,
+  /** Optional user-message builder hook `({ content, source }) => message`; `null` uses the frozen local builder. */
+  createUserMessage: null,
 })
 
 /** One locally minted registry record. */
@@ -205,6 +262,16 @@ class JobRecord {
     this.logPath = init.logPath
     /** @type {string|undefined} failure class reported by a watchdog verdict. */
     this.failureClass = undefined
+    /** @type {number|null} periodic check-in cadence in milliseconds, when armed. */
+    this.checkEveryMs = null
+    /** @type {number|null} estimated maximum duration in milliseconds, when armed. */
+    this.expectedMaxMs = null
+    /** @type {number|null} next periodic check-in due time in Unix milliseconds. */
+    this.nextCheckDueAt = null
+    /** @type {number|null} deadline timer absolute time in Unix milliseconds. */
+    this.deadlineAt = null
+    /** @type {{ files: string[], log_patterns: string[] }|null} declared progress contract. */
+    this.progressContract = null
   }
 }
 
@@ -239,6 +306,12 @@ export class WinJobdRegistry extends JobRegistry {
   _drainFailures = 0
   /** @type {any} handle from `ensureSidecar`, when this registry launched the sidecar. */
   _sidecar = null
+  /** @type {Map<string, { record: JobRecord, notices: any[] }>} notices collected while applying an event batch. */
+  _pendingNotices = new Map()
+  /** @type {number} nesting depth of the notice batch being applied; flush happens at zero. */
+  _noticeBatchDepth = 0
+  /** @type {Map<string, number>} idle wakes already spent per owner by budgeted notices. */
+  _checkinWakes = new Map()
   /**
    * Pluggable reviewer called on a watchdog escalation.
    *
@@ -266,6 +339,7 @@ export class WinJobdRegistry extends JobRegistry {
   constructor(ctx, config = {}) {
     super(ctx)
     this._config = { ...DEFAULT_CONFIG, ...config }
+    this._validateConfig(this._config)
     this._log = typeof config.log === 'function' ? config.log : (message) => { ctx.logger?.warn?.(message) }
     const transport = config.transport ?? (typeof config.createTransport === 'function' ? config.createTransport() : null)
     if (transport !== null && transport !== undefined) {
@@ -276,6 +350,62 @@ export class WinJobdRegistry extends JobRegistry {
       })
     }
     ctx.effect(() => async () => { await this._dispose() }, 'sidecar jobs teardown')
+  }
+
+  /**
+   * Validate the check-in config additions before any job can be started.
+   * @param {Record<string, any>} config - merged configuration.
+   * @returns {void}
+   * @throws {Error} on an invalid delivery mode, budget, duration or hook.
+   */
+  _validateConfig(config) {
+    for (const key of ['checkinFor', 'progressContractFor', 'startupGraceMsFor', 'createUserMessage']) {
+      const hook = config[key]
+      if (hook !== null && hook !== undefined && typeof hook !== 'function') {
+        throw new Error(`invalid ${key}: expected a function or null, got ${JSON.stringify(hook)}`)
+      }
+    }
+    if (config.checkinDelivery !== CHECKIN_DELIVERY.WAKEUP && config.checkinDelivery !== CHECKIN_DELIVERY.QUIET) {
+      throw new Error(`invalid checkinDelivery: expected "wakeup" or "quiet", got ${JSON.stringify(config.checkinDelivery)}`)
+    }
+    if (!Number.isSafeInteger(config.maxCheckinWakes) || config.maxCheckinWakes < 0) {
+      throw new Error(`invalid maxCheckinWakes: expected a non-negative safe integer, got ${JSON.stringify(config.maxCheckinWakes)}`)
+    }
+    validateCheckinMs(config.checkEveryMs, 'checkEveryMs')
+    validateCheckinMs(config.expectedMaxMs, 'expectedMaxMs')
+    validateCheckinMs(config.startupGraceMs, 'startupGraceMs')
+  }
+
+  /**
+   * Resolve the per-job check-in parameters for one `start_job` call.
+   *
+   * Precedence is per-spec hook value, then config default, then `null` (unset;
+   * for `startupGraceMs` that lets the daemon default apply). Hooks may return
+   * `0` to disable a timer explicitly, and an empty progress contract means
+   * "no contract".
+   * @param {import('@deepseek-ai/dsh-jobs').JobSpec} spec - job being started.
+   * @returns {{ startupGraceMs: number|null, checkEveryMs: number|null,
+   *   expectedMaxMs: number|null, progressContract: { files: string[], log_patterns: string[] }|null }} resolved values.
+   */
+  _resolveCheckin(spec) {
+    const config = this._config
+    const fromHook = typeof config.checkinFor === 'function' ? config.checkinFor(spec) : null
+    if (fromHook !== null && fromHook !== undefined && (typeof fromHook !== 'object' || Array.isArray(fromHook))) {
+      throw new Error(`invalid checkinFor result: expected an object or null, got ${JSON.stringify(fromHook)}`)
+    }
+    const decision = fromHook ?? {}
+    const checkEveryMs = validateCheckinMs(decision.checkEveryMs ?? config.checkEveryMs ?? null, 'checkEveryMs')
+    const expectedMaxMs = validateCheckinMs(decision.expectedMaxMs ?? config.expectedMaxMs ?? null, 'expectedMaxMs')
+    let contractSource = decision.progressContract
+    if (contractSource === undefined || contractSource === null) {
+      contractSource = typeof config.progressContractFor === 'function' ? config.progressContractFor(spec) : null
+    }
+    let progressContract = normalizeProgressContract(contractSource, 'progressContract')
+    if (progressContract !== null && isEmptyProgressContract(progressContract)) progressContract = null
+    let startupSource = typeof config.startupGraceMsFor === 'function' ? config.startupGraceMsFor(spec) : null
+    startupSource = startupSource ?? config.startupGraceMs ?? null
+    const startupGraceMs = validateCheckinMs(startupSource, 'startupGraceMs')
+    return { startupGraceMs, checkEveryMs, expectedMaxMs, progressContract }
   }
 
   /** Configured log directory, resolved lazily so the config object stays plain. */
@@ -325,6 +455,7 @@ export class WinJobdRegistry extends JobRegistry {
       throw new Error(`invalid outputLimitBytes: expected a positive safe integer, got ${JSON.stringify(spec.outputLimitBytes)}`)
     }
     this._assertCapacity(owner)
+    const checkin = this._resolveCheckin(spec)
 
     const id = `${spec.kind}-${randomUUID().replaceAll('-', '').slice(0, 16)}`
     const logPath = this._config.logPathFor?.(spec, id) ?? join(this._logDir(), `${id}.log`)
@@ -338,6 +469,9 @@ export class WinJobdRegistry extends JobRegistry {
       startedAt: Date.now(),
       logPath,
     })
+    record.checkEveryMs = checkin.checkEveryMs !== null && checkin.checkEveryMs > 0 ? checkin.checkEveryMs : null
+    record.expectedMaxMs = checkin.expectedMaxMs !== null && checkin.expectedMaxMs > 0 ? checkin.expectedMaxMs : null
+    record.progressContract = checkin.progressContract
     this._store.set(id, record)
     this._recordSessionEvent(record, false)
     this._emit({ type: 'registered', job: this._view(record) }, owner)
@@ -357,6 +491,10 @@ export class WinJobdRegistry extends JobRegistry {
       if (spec.outputLimitBytes !== undefined) params.output_bytes_cap = spec.outputLimitBytes
       const env = this._config.envFor?.(spec)
       if (env !== undefined) params.env = env
+      if (checkin.startupGraceMs !== null) params.startup_grace_ms = checkin.startupGraceMs
+      if (checkin.checkEveryMs !== null) params.check_every_ms = checkin.checkEveryMs
+      if (checkin.expectedMaxMs !== null) params.expected_max_ms = checkin.expectedMaxMs
+      if (checkin.progressContract !== null) params.progress_contract = checkin.progressContract
       try {
         const result = await client.startJob(params)
         record.sidecarId = result.job_id
@@ -364,6 +502,7 @@ export class WinJobdRegistry extends JobRegistry {
         record.processSeq = result.process_seq
         record.fencingToken = result.fencing_token
         record.leaseExpiresAtMs = result.lease_expires_at_ms
+        this._adoptStartResultCheckin(record, result)
         this._applyWireState(record, result.state)
         // A stop or removal may have landed while start_job was in flight.
         if (isTerminalStatus(record.status)) {
@@ -519,6 +658,11 @@ export class WinJobdRegistry extends JobRegistry {
     if (!isTerminalStatus(record.status)) {
       throw new Error(`job ${id} is still ${record.status}; kill it and wait for settlement before removing it`)
     }
+    this._pendingNotices.delete(record.id)
+    record.checkEveryMs = null
+    record.expectedMaxMs = null
+    record.nextCheckDueAt = null
+    record.deadlineAt = null
     this._store.delete(record.id)
     this._emit({ type: 'removed', job: this._view(record) }, record.owner)
     this._enqueue(async () => {
@@ -646,6 +790,156 @@ export class WinJobdRegistry extends JobRegistry {
     }
     if (typeof result?.matched_line === 'string') out.matchedLine = result.matched_line
     return out
+  }
+
+  /**
+   * `set_checkin`: arm, replace or clear one job's check-in timers and contract.
+   *
+   * The call goes through the serialized outbox and retries a stale fencing CAS
+   * with the token from the `-32009` reply (up to {@link CHECKIN_ATTEMPTS}),
+   * exactly like the lease heartbeat. The result is the sidecar's
+   * `SetCheckinResult` (wire field names) and also refreshes the mirror fields.
+   * @param {string} jobId - registry-issued job id.
+   * @param {{ owner?: string, checkEveryMs?: number|null, expectedMaxMs?: number|null,
+   *   clear?: boolean, progressContract?: { files?: string[], log_patterns?: string[], logPatterns?: string[] }|null }} [options] - check-in changes.
+   * @returns {Promise<Record<string, any>>} the `set_checkin` result.
+   */
+  async watch(jobId, options = {}) {
+    const record = this._expectSpawned(jobId, 'set_checkin', options?.owner)
+    const params = {}
+    if (options?.checkEveryMs !== undefined && options?.checkEveryMs !== null) {
+      params.check_every_ms = validateCheckinMs(options.checkEveryMs, 'checkEveryMs')
+    }
+    if (options?.expectedMaxMs !== undefined && options?.expectedMaxMs !== null) {
+      params.expected_max_ms = validateCheckinMs(options.expectedMaxMs, 'expectedMaxMs')
+    }
+    if (options?.clear !== undefined) {
+      if (typeof options.clear !== 'boolean') {
+        throw new TypeError(`set_checkin: clear must be a boolean, got ${JSON.stringify(options.clear)}`)
+      }
+      if (options.clear) params.clear = true
+    }
+    if (params.clear === true && (params.check_every_ms !== undefined || params.expected_max_ms !== undefined)) {
+      throw new TypeError('set_checkin: clear requires check_every_ms and expected_max_ms to be absent')
+    }
+    if (options?.progressContract !== undefined && options?.progressContract !== null) {
+      params.progress_contract = normalizeProgressContract(options.progressContract, 'progressContract')
+    }
+    return await this._enqueueResult(async () => await this._setCheckin(record, params))
+  }
+
+  /**
+   * Clear both check-in timers of one job.
+   * @param {string} jobId - registry-issued job id.
+   * @param {{ owner?: string }} [options] - ownership fence.
+   * @returns {Promise<Record<string, any>>} the `set_checkin` result with no timers.
+   */
+  async unwatch(jobId, options = {}) {
+    return await this.watch(jobId, { ...(options?.owner === undefined ? {} : { owner: options.owner }), clear: true })
+  }
+
+  /**
+   * `query_health`: sample health, optionally with on-demand memory/file probes.
+   * @param {string} jobId - registry-issued job id.
+   * @param {{ owner?: string, probes?: { memory?: boolean, files?: string[] } }} [options] - ownership fence and probes.
+   * @returns {Promise<Record<string, any>>} the `query_health` result.
+   */
+  async health(jobId, options = {}) {
+    const record = this._expectSpawned(jobId, 'query_health', options?.owner)
+    const result = await this._requireClient('query_health').queryHealth(record.sidecarId, options?.probes)
+    if (result?.health !== null && typeof result?.health === 'object') {
+      record.health = result.health
+      const active = result.health.active_processes
+      if (Number.isInteger(active)) record.progress = `${active} process${active === 1 ? '' : 'es'}`
+      this._applyWireState(record, result.health.state)
+    }
+    return result
+  }
+
+  /**
+   * Send one `set_checkin` under fencing CAS, retrying stale tokens like `_renew`.
+   * @param {JobRecord} record - spawned job.
+   * @param {Record<string, any>} params - wire fields besides `job_id` and `expected_fencing_token`.
+   * @returns {Promise<Record<string, any>>} the `set_checkin` result.
+   */
+  async _setCheckin(record, params) {
+    const client = this._requireClient('set_checkin')
+    for (let attempt = 1; attempt <= CHECKIN_ATTEMPTS; attempt += 1) {
+      try {
+        const result = await client.setCheckin({
+          job_id: record.sidecarId,
+          expected_fencing_token: record.fencingToken,
+          ...params,
+        })
+        this._adoptCheckinState(record, result)
+        return result
+      } catch (failure) {
+        if (!isStaleFencingToken(failure)) throw failure
+        const data = failure.data
+        const current = data?.current_fencing_token
+        if (Number.isSafeInteger(current) && current > 0) {
+          record.fencingToken = Math.max(record.fencingToken, current)
+        }
+        // The row already settled: the daemon refuses timers; surface the refusal.
+        if (typeof data?.state === 'string' && TERMINAL_SIDECAR.has(data.state)) throw failure
+        if (!Number.isSafeInteger(current) || current <= 0) throw failure
+        if (this._closed || isTerminalStatus(record.status)) throw failure
+        if (attempt === CHECKIN_ATTEMPTS) {
+          this._log(`sidecar jobs: set_checkin for ${record.id} kept losing the CAS after ${attempt} attempts`)
+          throw failure
+        }
+        this._log(`sidecar jobs: set_checkin for ${record.id} lost the CAS; retrying with the current fencing token`)
+      }
+    }
+    /* c8 ignore next */
+    throw new Error(`set_checkin for ${record.id} exhausted its attempts`)
+  }
+
+  /**
+   * Adopt one `SetCheckinResult` into the mirror record.
+   *
+   * The result is the complete state in force, so absent optional fields mean
+   * "disarmed" / "no contract" and clear the mirrored values.
+   * @param {JobRecord} record - job to update.
+   * @param {Record<string, any>} result - `SetCheckinResult` wire reply.
+   * @returns {void}
+   */
+  _adoptCheckinState(record, result) {
+    if (result === null || typeof result !== 'object') return
+    if (Number.isSafeInteger(result.fencing_token)) {
+      record.fencingToken = Math.max(record.fencingToken, result.fencing_token)
+    }
+    record.checkEveryMs = positiveIntOrNull(result.check_every_ms)
+    record.expectedMaxMs = positiveIntOrNull(result.expected_max_ms)
+    record.nextCheckDueAt = safeIntOrNull(result.next_check_due_ms)
+    record.deadlineAt = safeIntOrNull(result.deadline_at_ms)
+    record.progressContract = this._contractFromWire(result.progress_contract)
+  }
+
+  /**
+   * Normalize one wire progress contract, mapping an empty contract to `null`.
+   * @param {unknown} value - `progress_contract` member from a wire reply or row.
+   * @returns {{ files: string[], log_patterns: string[] }|null} the contract in force, or `null`.
+   */
+  _contractFromWire(value) {
+    const contract = normalizeProgressContract(value, 'progress_contract')
+    return contract === null || isEmptyProgressContract(contract) ? null : contract
+  }
+
+  /**
+   * Adopt the check-in members of one `start_job` reply into the mirror.
+   * @param {JobRecord} record - freshly spawned job.
+   * @param {Record<string, any>} result - `StartJobResult` wire reply.
+   * @returns {void}
+   */
+  _adoptStartResultCheckin(record, result) {
+    record.nextCheckDueAt = safeIntOrNull(result?.next_check_due_ms)
+    record.deadlineAt = safeIntOrNull(result?.deadline_at_ms)
+    if (Number.isSafeInteger(result?.check_every_ms)) record.checkEveryMs = positiveIntOrNull(result.check_every_ms)
+    if (Number.isSafeInteger(result?.expected_max_ms)) record.expectedMaxMs = positiveIntOrNull(result.expected_max_ms)
+    if (result?.progress_contract !== undefined) {
+      record.progressContract = this._contractFromWire(result.progress_contract)
+    }
   }
 
   /**
@@ -781,6 +1075,21 @@ export class WinJobdRegistry extends JobRegistry {
     return run
   }
 
+  /**
+   * Enqueue one operation on the ordered outbox and surface its result or failure to the caller.
+   *
+   * Unlike {@link _enqueue}, a rejection is not swallowed: the caller of
+   * `watch`/`unwatch` needs the wire refusal, while the outbox chain itself
+   * always settles so later mutations still run.
+   * @param {() => Promise<any>} task - queued operation.
+   * @returns {Promise<any>} the operation result.
+   */
+  _enqueueResult(task) {
+    const run = this._outbox.then(task)
+    this._outbox = run.then(() => undefined, () => undefined)
+    return run
+  }
+
   /** Ensure a client exists, naming the method that needed it. */
   _requireClient(method) {
     if (this._client === null) {
@@ -859,8 +1168,8 @@ export class WinJobdRegistry extends JobRegistry {
    * @param {string} method - wire method the caller wants to use, for the message.
    * @returns {JobRecord} the record.
    */
-  _expectSpawned(id, method) {
-    const record = this._expect(id)
+  _expectSpawned(id, method, caller) {
+    const record = this._expect(id, caller)
     if (record.sidecarId === null) {
       throw new JobError(
         `sidecar jobs: ${method} needs a job the sidecar has accepted; ${record.id} is still registering`,
@@ -887,6 +1196,13 @@ export class WinJobdRegistry extends JobRegistry {
     if (record.exitCode !== undefined) view.exitCode = record.exitCode
     if (record.finishedAt !== undefined) view.finishedAt = record.finishedAt
     if (record.logPath !== undefined) view.logPath = record.logPath
+    view.checkEveryMs = record.checkEveryMs
+    view.expectedMaxMs = record.expectedMaxMs
+    view.nextCheckDueAt = record.nextCheckDueAt
+    view.deadlineAt = record.deadlineAt
+    view.progressContract = record.progressContract === null
+      ? null
+      : { files: [...record.progressContract.files], log_patterns: [...record.progressContract.log_patterns] }
     return view
   }
 
@@ -970,6 +1286,11 @@ export class WinJobdRegistry extends JobRegistry {
       record.detail = detail
     }
     record.progress = undefined
+    this._pendingNotices.delete(record.id)
+    record.checkEveryMs = null
+    record.expectedMaxMs = null
+    record.nextCheckDueAt = null
+    record.deadlineAt = null
     record.ring.trim(Math.max(this._config.settledRetainBytes, record.ring.total - record.modelCursor))
     const waiters = [...record.waiters]
     record.waiters.clear()
@@ -1124,7 +1445,13 @@ export class WinJobdRegistry extends JobRegistry {
     if (this._client === null) return
     const client = this._requireClient('attach_events')
     const replay = await client.attachEvents(this._eventSeq)
-    for (const event of replay.events ?? []) this._applyEvent(event)
+    this._noticeBatchDepth += 1
+    try {
+      for (const event of replay.events ?? []) this._applyEvent(event)
+    } finally {
+      this._noticeBatchDepth -= 1
+      if (this._noticeBatchDepth === 0) this._flushCheckinNotices()
+    }
   }
 
   /**
@@ -1138,6 +1465,21 @@ export class WinJobdRegistry extends JobRegistry {
    * @returns {void}
    */
   _applyEvent(event) {
+    this._noticeBatchDepth += 1
+    try {
+      this._applyOneEvent(event)
+    } finally {
+      this._noticeBatchDepth -= 1
+      if (this._noticeBatchDepth === 0) this._flushCheckinNotices()
+    }
+  }
+
+  /**
+   * Apply one event to the mirror and queue any model notice it produces.
+   * @param {{ seq?: number, job_id?: string, ts_ms?: number, fencing_token?: number, kind?: string, payload_json?: string }} event - one replayed event.
+   * @returns {void}
+   */
+  _applyOneEvent(event) {
     // The wire promises "after since_seq", but a replay that repeats is only
     // cheap if it is also skipped here: relaying one escalation twice would call
     // the reviewer twice for one stall.
@@ -1160,7 +1502,12 @@ export class WinJobdRegistry extends JobRegistry {
       this._settle(record, record.status === 'stopping' ? 'killed' : 'completed', record.detail, 'producer')
       return
     }
-    if (!isWatchdogEventKind(event.kind) || isTerminalStatus(record.status)) return
+    if (isTerminalStatus(record.status)) return
+    if (isCheckinEventKind(event.kind)) {
+      this._applyCheckinEvent(record, event.kind, event.payload_json)
+      return
+    }
+    if (!isWatchdogEventKind(event.kind)) return
     if (event.kind === 'input_required') {
       this._applyWireState(record, SIDECAR_JOB_STATE.INPUT_REQUIRED)
       this._emit({
@@ -1181,15 +1528,220 @@ export class WinJobdRegistry extends JobRegistry {
       }, record.owner)
       return
     }
+    const escalationTail = typeof payload.tail_excerpt === 'string' ? payload.tail_excerpt : this._tail(record)
     this._emit({
       type: 'watchdog_escalation',
       job: this._view(record),
       fencingToken: record.fencingToken,
       reason: payload.reason,
       health: payload.health ?? record.health,
-      tailExcerpt: typeof payload.tail_excerpt === 'string' ? payload.tail_excerpt : this._tail(record),
+      tailExcerpt: escalationTail,
     }, record.owner)
+    if (payload.reason === SUSPECTED_SPIN_REASON) {
+      this._queueCheckinNotice(record, {
+        kind: 'suspected_spin',
+        state: typeof payload.state === 'string' ? payload.state : record.wireState,
+        health: payload.health ?? record.health,
+        tailExcerpt: escalationTail,
+        progressContract: record.progressContract,
+      })
+    }
     this._enqueue(async () => this._reviewEscalation(record, payload))
+  }
+
+  /**
+   * Apply one check-in event to the mirror and queue its model notice.
+   * @param {JobRecord} record - job the event belongs to.
+   * @param {string} kind - one `checkin_due`/`checkin_deadline`/`startup_no_progress`/`no_output_hint`.
+   * @param {unknown} payloadJson - raw `payload_json`.
+   * @returns {void}
+   */
+  _applyCheckinEvent(record, kind, payloadJson) {
+    const parsed = parseCheckinPayload(kind, payloadJson)
+    if (parsed === null) return
+    if (parsed.state !== undefined) this._applyWireState(record, parsed.state)
+    if (isTerminalStatus(record.status)) return
+    const baseState = parsed.state ?? record.wireState
+    if (kind === 'checkin_due') {
+      if (parsed.checkEveryMs !== undefined) record.checkEveryMs = positiveIntOrNull(parsed.checkEveryMs)
+      if (parsed.nextCheckDueMs !== undefined) record.nextCheckDueAt = parsed.nextCheckDueMs
+      record.deadlineAt = parsed.deadlineAtMs ?? null
+      this._queueCheckinNotice(record, {
+        kind,
+        state: baseState,
+        dueAtMs: parsed.dueAtMs,
+        firedAtMs: parsed.firedAtMs,
+        checkEveryMs: parsed.checkEveryMs ?? record.checkEveryMs ?? undefined,
+        missedPeriods: parsed.missedPeriods,
+        nextCheckDueMs: parsed.nextCheckDueMs ?? record.nextCheckDueAt ?? undefined,
+        deadlineAtMs: parsed.deadlineAtMs ?? null,
+        health: record.health,
+      })
+      return
+    }
+    if (kind === 'checkin_deadline') {
+      if (parsed.expectedMaxMs !== undefined) record.expectedMaxMs = positiveIntOrNull(parsed.expectedMaxMs)
+      record.deadlineAt = null
+      this._queueCheckinNotice(record, {
+        kind,
+        state: baseState,
+        deadlineAtMs: parsed.deadlineAtMs,
+        firedAtMs: parsed.firedAtMs,
+        expectedMaxMs: parsed.expectedMaxMs,
+        checkEveryMs: parsed.checkEveryMs ?? record.checkEveryMs ?? undefined,
+        health: record.health,
+      })
+      return
+    }
+    if (kind === 'startup_no_progress') {
+      if (parsed.health !== undefined) record.health = parsed.health
+      this._applyWireState(record, SIDECAR_JOB_STATE.SUSPECTED_STALL)
+      if (isTerminalStatus(record.status)) return
+      this._queueCheckinNotice(record, {
+        kind,
+        state: SIDECAR_JOB_STATE.SUSPECTED_STALL,
+        startupGraceMs: parsed.startupGraceMs,
+        elapsedMs: parsed.elapsedMs,
+        health: parsed.health ?? record.health,
+        tailExcerpt: parsed.tailExcerpt,
+      })
+      return
+    }
+    // no_output_hint: busy CPU/IO without output progress and no declared contract.
+    if (parsed.health !== undefined) record.health = parsed.health
+    this._queueCheckinNotice(record, {
+      kind,
+      state: parsed.health?.state ?? baseState,
+      busyNoOutputWindows: parsed.busyNoOutputWindows,
+      threshold: parsed.threshold,
+      health: parsed.health ?? record.health,
+      tailExcerpt: parsed.tailExcerpt,
+    })
+  }
+
+  /**
+   * Collect one notice while an event batch is being applied.
+   *
+   * Repeated `checkin_due` events for the same job coalesce into one notice
+   * whose `missedPeriods` is the sum; every other kind keeps its own notice.
+   * @param {JobRecord} record - live job.
+   * @param {Record<string, any>} notice - notice descriptor.
+   * @returns {void}
+   */
+  _queueCheckinNotice(record, notice) {
+    if (isTerminalStatus(record.status) || !this._store.has(record.id)) return
+    let pending = this._pendingNotices.get(record.id)
+    if (pending === undefined) {
+      pending = { record, notices: [] }
+      this._pendingNotices.set(record.id, pending)
+    }
+    if (notice.kind === 'checkin_due') {
+      const existing = pending.notices.find(entry => entry.kind === 'checkin_due')
+      if (existing !== undefined) {
+        existing.missedPeriods = (existing.missedPeriods ?? 1) + (notice.missedPeriods ?? 1)
+        if (Number.isSafeInteger(notice.dueAtMs)) {
+          existing.dueAtMs = Number.isSafeInteger(existing.dueAtMs) ? Math.min(existing.dueAtMs, notice.dueAtMs) : notice.dueAtMs
+        }
+        existing.firedAtMs = notice.firedAtMs ?? existing.firedAtMs
+        existing.nextCheckDueMs = notice.nextCheckDueMs ?? existing.nextCheckDueMs
+        existing.deadlineAtMs = notice.deadlineAtMs ?? existing.deadlineAtMs
+        existing.checkEveryMs = notice.checkEveryMs ?? existing.checkEveryMs
+        existing.state = notice.state ?? existing.state
+        existing.health = notice.health ?? existing.health
+        return
+      }
+    }
+    pending.notices.push({ ...notice })
+  }
+
+  /**
+   * Deliver every notice collected during the applied batch.
+   *
+   * Notices for a job that is terminal or removed in the mirror by flush time
+   * are dropped: the completion notice from `tool-jobs` owns that job.
+   * @returns {void}
+   */
+  _flushCheckinNotices() {
+    if (this._pendingNotices.size === 0) return
+    const batches = [...this._pendingNotices.values()]
+    this._pendingNotices.clear()
+    for (const { record, notices } of batches) {
+      if (this._closed || isTerminalStatus(record.status) || !this._store.has(record.id)) continue
+      for (const notice of notices) {
+        if (isTerminalStatus(record.status) || !this._store.has(record.id)) break
+        this._deliverCheckinNotice(record, notice)
+      }
+    }
+  }
+
+  /**
+   * Deliver one check-in notice through the owner agent: `followup` on an idle
+   * owner when delivery is `wakeup`, otherwise `inject`.
+   *
+   * `checkin_due` and `no_output_hint` share the per-owner
+   * `maxCheckinWakes` idle-wake budget; once spent, or in `quiet` mode, the
+   * notice is injected instead. A job whose owner agent is missing is logged
+   * and dropped.
+   * @param {JobRecord} record - job the notice belongs to.
+   * @param {Record<string, any>} notice - notice descriptor.
+   * @returns {void}
+   */
+  _deliverCheckinNotice(record, notice) {
+    const owner = record.owner
+    const agent = owner === undefined ? undefined : this.ctx.get?.('agents')?.get?.(owner)
+    if (agent === undefined || agent === null) {
+      this._log(`sidecar jobs: dropped ${notice.kind} notice for ${record.id}: no live agent for owner ${owner === undefined ? '(unowned)' : JSON.stringify(owner)}`)
+      return
+    }
+    const health = notice.health ?? record.health ?? null
+    const job = {
+      id: record.id,
+      kind: record.kind,
+      label: record.label,
+      state: notice.state ?? record.wireState ?? record.status,
+    }
+    let message
+    try {
+      message = createCheckinUserMessage({
+        createUserMessage: this._config.createUserMessage,
+        text: buildCheckinNoticeText({ job, notice, health }),
+        summary: checkinNoticeSummary(notice.kind, job),
+      })
+    } catch (failure) {
+      this._log(`sidecar jobs: failed to build ${notice.kind} notice for ${record.id}: ${this._describe(failure)}`)
+      return
+    }
+    const wakeup = this._config.checkinDelivery === CHECKIN_DELIVERY.WAKEUP && agent.status === 'idle'
+    const budgeted = notice.kind === 'checkin_due' || notice.kind === 'no_output_hint'
+    if (wakeup && typeof agent.followup === 'function') {
+      if (!budgeted) {
+        try {
+          agent.followup(message)
+        } catch (failure) {
+          this._log(`sidecar jobs: failed to wake owner for ${notice.kind} notice of ${record.id}: ${this._describe(failure)}`)
+        }
+        return
+      }
+      const spent = this._checkinWakes.get(owner) ?? 0
+      if (spent < this._config.maxCheckinWakes) {
+        this._checkinWakes.set(owner, spent + 1)
+        try {
+          agent.followup(message)
+        } catch (failure) {
+          this._log(`sidecar jobs: failed to wake owner for ${notice.kind} notice of ${record.id}: ${this._describe(failure)}`)
+        }
+        return
+      }
+    }
+    if (typeof agent.inject !== 'function') {
+      this._log(`sidecar jobs: dropped ${notice.kind} notice for ${record.id}: owner agent exposes neither followup nor inject`)
+      return
+    }
+    try {
+      agent.inject(message)
+    } catch (failure) {
+      this._log(`sidecar jobs: failed to inject ${notice.kind} notice for ${record.id}: ${this._describe(failure)}`)
+    }
   }
 
   /**
@@ -1235,6 +1787,11 @@ export class WinJobdRegistry extends JobRegistry {
       }
       if (Number.isSafeInteger(row.fencing_token)) record.fencingToken = row.fencing_token
       if (Number.isSafeInteger(row.lease_expires_at_ms)) record.leaseExpiresAtMs = row.lease_expires_at_ms
+      record.checkEveryMs = positiveIntOrNull(row.check_every_ms)
+      record.expectedMaxMs = positiveIntOrNull(row.expected_max_ms)
+      record.nextCheckDueAt = safeIntOrNull(row.next_check_due_ms)
+      record.deadlineAt = safeIntOrNull(row.deadline_at_ms)
+      record.progressContract = this._contractFromWire(row.progress_contract)
       this._applyWireState(record, row.state, row.exit_code)
     }
   }
@@ -1275,6 +1832,8 @@ export class WinJobdRegistry extends JobRegistry {
     this._store.clear()
     this._subscribers = []
     this._controllers.clear()
+    this._pendingNotices.clear()
+    this._checkinWakes.clear()
   }
 }
 
