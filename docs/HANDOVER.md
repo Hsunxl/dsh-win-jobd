@@ -84,13 +84,14 @@ Two traps worth remembering:
 ## 6. State at handover (verified)
 
 - Repo: `https://github.com/Hsunxl/dsh-win-jobd` (public, `main`), local `D:/A_Whats_DSH/dsh-win-jobd`.
-- HEAD `29548b9`; remote `main` identical; working tree clean.
-- Rust 250 passed / 0 failed; adapter 104 pass / 0 fail.
+- HEAD `7705f90`; remote `main` identical; working tree clean.
+- Rust 251 passed / 0 failed; adapter 104 pass / 0 fail.
 - Release binary 1,201,664 B; G1–G9 9 pass / 0 fail on that binary.
 - Privacy: 0 hits in the tree (126 files), 0 hits in full history, 0 tracked build artefacts.
 - Wave history: `dd32600..39291d2` wave 1, `2ddc576..8930277` wave 2, `f4c07dc` rename + redlines +
   #9515 RFC, `eb95c0d` clean-build note, `cbbf8e0` `WinJobdRegistry` rename, `6d98c71` handover,
-  `7b4ad73` exit-code finding, `29548b9` exit-code handoff fix + gate G9.
+  `7b4ad73` exit-code finding, `29548b9` exit-code handoff fix + gate G9, `7705f90` bounded broker
+  round trip (5 s deadline + helper replacement).
 
 ## 7. Operations cheat-sheet
 
