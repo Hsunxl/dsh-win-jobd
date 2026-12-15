@@ -860,6 +860,7 @@ export class WinJobdRegistry extends JobRegistry {
   async health(jobId, options = {}) {
     const record = this._expectSpawned(jobId, 'query_health', options?.owner)
     const result = await this._requireClient('query_health').queryHealth(record.sidecarId, options?.probes)
+    this._adoptHealthToken(record, result)
     if (result?.health !== null && typeof result?.health === 'object') {
       record.health = result.health
       const active = result.health.active_processes
@@ -930,6 +931,23 @@ export class WinJobdRegistry extends JobRegistry {
   }
 
   /**
+   * Adopt the fencing token carried by a `query_health` reply.
+   *
+   * `fencing_token` is additive to the v1 wire (omitted by a sidecar that does not send it), so a
+   * mirror talking to an older daemon simply keeps its own value. Keeping it fresh is what lets
+   * the next renewal, check-in or verdict quote the token the daemon actually holds instead of
+   * earning `ERR_STALE_FENCING_TOKEN` first.
+   * @param {JobRecord} record - job whose health was sampled.
+   * @param {Record<string, any>} result - `query_health` result.
+   * @returns {void}
+   */
+  _adoptHealthToken(record, result) {
+    if (Number.isSafeInteger(result?.fencing_token)) {
+      record.fencingToken = Math.max(record.fencingToken, result.fencing_token)
+    }
+  }
+
+  /**
    * Normalize one wire progress contract, mapping an empty contract to `null`.
    * @param {unknown} value - `progress_contract` member from a wire reply or row.
    * @returns {{ files: string[], log_patterns: string[] }|null} the contract in force, or `null`.
@@ -978,10 +996,11 @@ export class WinJobdRegistry extends JobRegistry {
    * `apply_watchdog_verdict`: act on one verdict under fencing CAS.
    *
    * A verdict carries the token the caller believes it owns; the sidecar refuses
-   * the call with `ERR_STALE_FENCING_TOKEN` when that belief is wrong, and the
-   * refusal surfaces to the caller unchanged so it can re-read the state and
-   * decide again. Nothing is retried here: a retried verdict would be a second
-   * decision, not the same one.
+   * the call with `ERR_STALE_FENCING_TOKEN` when that belief is wrong. A caller
+   * that supplies its own `expectedFencingToken` gets that refusal back unchanged
+   * so it can re-read the state and decide again; a verdict built from the mirror's
+   * own token is retried with the token carried by the refusal (see
+   * {@link _applyVerdict}), because nothing was written and the decision is the same.
    * @param {string} jobId - registry-issued job id.
    * @param {{ expectedFencingToken?: number, verdict: string, extendMs?: number,
    *   promptExcerpt?: string, reason?: string }} options - verdict and its parameters.
@@ -999,7 +1018,7 @@ export class WinJobdRegistry extends JobRegistry {
     }
     if (options.extendMs !== undefined) params.extend_ms = options.extendMs
     if (options.promptExcerpt !== undefined) params.prompt_excerpt = options.promptExcerpt
-    return await this._applyVerdict(record, params)
+    return await this._applyVerdict(record, params, { retryOnStale: options.expectedFencingToken === undefined })
   }
 
   /**
@@ -1047,25 +1066,61 @@ export class WinJobdRegistry extends JobRegistry {
 
   /**
    * Send one verdict and adopt the sidecar's answer.
+   *
+   * A verdict refused with `ERR_STALE_FENCING_TOKEN` wrote nothing, so sending the same verdict
+   * again with the token carried by the refusal is the same decision, not a second one: the mirror
+   * lost the CAS only because the daemon's probe loop bumped the token after our last drain (the
+   * health drain now adopts `query_health.fencing_token`, but a bump can still land in between).
+   * Recovery matches `_setCheckin` / `_renew`, up to {@link CHECKIN_ATTEMPTS} attempts.
    * @param {JobRecord} record - target job.
    * @param {Record<string, any>} params - complete `apply_watchdog_verdict` request.
+   * @param {{ retryOnStale?: boolean }} [options] - `false` keeps the refusal for a caller that
+   *   supplied its own token: it asked to act under that token, and a silent retry would decide
+   *   under another one.
    * @returns {Promise<Record<string, any>>} the applied outcome.
    */
-  async _applyVerdict(record, params) {
-    const result = await this._requireClient('apply_watchdog_verdict').applyWatchdogVerdict(params)
-    if (Number.isSafeInteger(result?.fencing_token)) record.fencingToken = result.fencing_token
-    if (Number.isSafeInteger(result?.lease_expires_at_ms)) record.leaseExpiresAtMs = result.lease_expires_at_ms
-    if (typeof result?.failure_class === 'string') record.failureClass = result.failure_class
-    this._applyWireState(record, result?.state)
-    const out = {
-      verdict: result?.verdict,
-      state: result?.state,
-      fencingToken: result?.fencing_token,
-      stopped: result?.stopped === true,
+  async _applyVerdict(record, params, options = {}) {
+    const retryOnStale = options.retryOnStale !== false
+    const client = this._requireClient('apply_watchdog_verdict')
+    const attempts = retryOnStale ? CHECKIN_ATTEMPTS : 1
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      try {
+        const result = await client.applyWatchdogVerdict(
+          attempt === 1 ? params : { ...params, expected_fencing_token: record.fencingToken },
+        )
+        if (Number.isSafeInteger(result?.fencing_token)) record.fencingToken = result.fencing_token
+        if (Number.isSafeInteger(result?.lease_expires_at_ms)) record.leaseExpiresAtMs = result.lease_expires_at_ms
+        if (typeof result?.failure_class === 'string') record.failureClass = result.failure_class
+        this._applyWireState(record, result?.state)
+        const out = {
+          verdict: result?.verdict,
+          state: result?.state,
+          fencingToken: result?.fencing_token,
+          stopped: result?.stopped === true,
+        }
+        if (Number.isSafeInteger(result?.lease_expires_at_ms)) out.leaseExpiresAtMs = result.lease_expires_at_ms
+        if (typeof result?.failure_class === 'string') out.failureClass = result.failure_class
+        return out
+      } catch (failure) {
+        if (!retryOnStale || !isStaleFencingToken(failure)) throw failure
+        const data = failure.data
+        const current = data?.current_fencing_token
+        if (Number.isSafeInteger(current) && current > 0) {
+          record.fencingToken = Math.max(record.fencingToken, current)
+        }
+        // The row already settled: the verdict has nothing left to act on.
+        if (typeof data?.state === 'string' && TERMINAL_SIDECAR.has(data.state)) throw failure
+        if (!Number.isSafeInteger(current) || current <= 0) throw failure
+        if (this._closed || isTerminalStatus(record.status)) throw failure
+        if (attempt === attempts) {
+          this._log(`sidecar jobs: apply_watchdog_verdict for ${record.id} kept losing the CAS after ${attempt} attempts`)
+          throw failure
+        }
+        this._log(`sidecar jobs: apply_watchdog_verdict for ${record.id} lost the CAS; retrying with the current fencing token`)
+      }
     }
-    if (Number.isSafeInteger(result?.lease_expires_at_ms)) out.leaseExpiresAtMs = result.lease_expires_at_ms
-    if (typeof result?.failure_class === 'string') out.failureClass = result.failure_class
-    return out
+    /* c8 ignore next */
+    throw new Error(`apply_watchdog_verdict for ${record.id} exhausted its attempts`)
   }
 
   /**
@@ -1393,6 +1448,7 @@ export class WinJobdRegistry extends JobRegistry {
     }
     if (Number.isSafeInteger(read.next_offset)) record.readCursor = read.next_offset
     const health = await client.queryHealth(record.sidecarId)
+    this._adoptHealthToken(record, health)
     if (health?.health !== null && typeof health?.health === 'object') {
       record.health = health.health
       const active = health.health.active_processes

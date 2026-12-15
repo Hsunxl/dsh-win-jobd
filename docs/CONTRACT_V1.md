@@ -171,3 +171,14 @@ Additive to protocol version 1: old peers ignore the new optional fields and kee
   `exit_code` (`null` on this path) and `failure_class` (`reconcile_gone`, or
   `reconcile_never_started` for a `spawning` row). The persisted row state matches `state`.
   `settled` events are unchanged.
+
+## 10. Review-fix additive surface (health fencing token)
+
+Additive to protocol version 1: one optional response field, no renamed method, error code or state.
+
+- `query_health` result gains optional `fencing_token` (`u64`, omitted when unknown): the row's
+  current token at answer time. A caller that follows a job by polling health can therefore quote a
+  fresh token in `renew_lease`, `set_checkin`, `write_stdin`, `apply_watchdog_verdict` and
+  `stop_job` without a separate `list_jobs`, and stops losing the fencing CAS to the watchdog's own
+  renewals. A peer that ignores the field keeps working, and a daemon that omits it keeps being
+  readable by a new adapter.

@@ -343,6 +343,14 @@ pub fn query_health(
     Ok(QueryHealthResult {
         job_id: params.job_id,
         health: response,
+        // Read after the merge: a manual sample never bumps the token, but the row may have moved
+        // on since it was loaded, and the freshest value is what a caller CASes with next.
+        fencing_token: session
+            .registry()
+            .get_job(&row.job_id)
+            .map_err(registry_to_rpc)?
+            .map(|current| current.fencing_token)
+            .or(Some(row.fencing_token)),
     })
 }
 

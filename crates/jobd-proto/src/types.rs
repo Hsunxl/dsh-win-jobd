@@ -318,6 +318,14 @@ pub struct QueryHealthResult {
     /// can produce (`drain3_livelock`, `silent_windows`, the per-window deltas), so a caller sees
     /// the same record that is persisted in `health_json` instead of a probe-blind sample.
     pub health: serde_json::Value,
+    /// Current fencing token of the row, when known.
+    ///
+    /// Additive to the v1 wire (clients that ignore it keep working, and the key is omitted rather
+    /// than sent as `null`). A caller that follows a job by polling health can refresh the token
+    /// here instead of issuing a separate `list_jobs`, which is what keeps a verdict or a stop from
+    /// being refused with `ERR_STALE_FENCING_TOKEN` after a watchdog renewal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fencing_token: Option<u64>,
 }
 
 /// `renew_lease` request.
@@ -1014,6 +1022,27 @@ mod wave2_tests {
         assert!(!text.contains("stopped"), "{text}");
         assert!(!text.contains("failure_class"), "{text}");
         assert!(text.contains("\"lease_expires_at_ms\":1700000000000"), "{text}");
+    }
+
+    #[test]
+    fn query_health_fencing_token_is_additive_to_v1() {
+        // A v1 reply carries no token and still decodes; encoding an unknown token omits the key.
+        let v1: QueryHealthResult =
+            serde_json::from_str(r#"{"job_id":"j4","health":{"state":"working"}}"#).unwrap();
+        assert_eq!(v1.fencing_token, None);
+        let text = serde_json::to_string(&v1).unwrap();
+        assert!(!text.contains("fencing_token"), "{text}");
+
+        let with_token = QueryHealthResult {
+            job_id: "j4".to_string(),
+            health: serde_json::json!({"state": "working"}),
+            fencing_token: Some(7),
+        };
+        let text = serde_json::to_string(&with_token).unwrap();
+        assert!(text.contains("\"fencing_token\":7"), "{text}");
+        let back: QueryHealthResult = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.fencing_token, Some(7));
+        assert_eq!(back.job_id, "j4");
     }
 
     #[test]
