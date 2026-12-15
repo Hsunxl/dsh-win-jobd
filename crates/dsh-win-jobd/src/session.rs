@@ -617,6 +617,7 @@ fn expire_lease(session: &Session, row: &JobRow, now: i64) {
         event_kind: "lease_expired".to_string(),
         event_payload_json: payload,
         now_ms: now,
+        allow_terminal: false,
     }) {
         Ok(_) => eprintln!(
             "dsh-win-jobd: lease expired for job {} (deadline {}); no kill",
@@ -649,6 +650,7 @@ fn restore_lease(session: &Session, row: &JobRow, now: i64) {
         event_kind: "lease_restored".to_string(),
         event_payload_json: payload,
         now_ms: now,
+        allow_terminal: false,
     }) {
         Ok(_) => eprintln!(
             "dsh-win-jobd: lease renewed for job {}; back to working",
@@ -731,6 +733,7 @@ mod tests {
                 event_kind: "uncertain".to_string(),
                 event_payload_json: "{}".to_string(),
                 now_ms: now + 1,
+                allow_terminal: false,
             })
             .expect("uncertain");
 

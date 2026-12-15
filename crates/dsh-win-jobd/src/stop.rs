@@ -67,7 +67,7 @@ pub fn run_stop(
         .map_err(registry_to_rpc)?
         .ok_or_else(|| rpc_error(ErrorCode::JobNotFound, format!("no job {job_id}")))?;
 
-    // Idempotent: a settled row needs no teardown, and re-reporting is friendlier than failing.
+    // A stop never owns a row that already settled; re-reporting is friendlier than failing.
     if row.state.is_terminal() {
         return Ok(StopOutcome {
             state: row.state,
@@ -76,15 +76,65 @@ pub fn run_stop(
         });
     }
 
-    // Claim stop ownership before any write or signal: once the polite signal ends the tree the
-    // log monitor sees EOF and would otherwise settle the row `failed(exit_code: ...)` before
-    // stage 4 runs. Claiming before the `stopping` transition closes the window between the row
-    // write and the signal as well. A stop with no live runtime (row survived a restart) has
-    // nothing to claim.
     let runtime = session.runtime(&job_id);
-    if let Some(runtime) = runtime.as_ref() {
-        let _ = runtime.claim_stop();
-    }
+    let Some(runtime) = runtime else {
+        // No live Job handle: the row either survived a sidecar restart or `start_job` is still
+        // inside its spawn window. Nothing can be signalled, swept or gated here.
+        if matches!(row.state, JobState::Spawning | JobState::Working) {
+            // `start_job` owns a `spawning` row until `mark_working` commits, and a live `working`
+            // row always has a runtime. Writing `stopping` under either would make the spawner's
+            // own commit fail and settle the row `failed` after this call answered `cancelled`;
+            // `reconcile` is the component that decides whether the tree is gone (contract §6).
+            return Err(rpc_error(
+                ErrorCode::InvalidState,
+                format!(
+                    "job {job_id} is {} with no live runtime; run reconcile before stop",
+                    row.state.as_str()
+                ),
+            ));
+        }
+        // Contract §6: without the Job handle `ActiveProcesses == 0` cannot be proven, so the row
+        // is quarantined instead of being announced `cancelled`. No claim is taken: there is no
+        // signal to send and no monitor to race.
+        let settled = session
+            .registry()
+            .apply(Transition {
+                job_id: job_id.clone(),
+                // Keep the non-forced fencing CAS: a stale token must still be refused instead of
+                // quarantining a row some other writer already moved (contract §6).
+                expected_fencing_token: if request.forced {
+                    None
+                } else {
+                    request.expected_fencing_token
+                },
+                bump_fencing_token: true,
+                state: JobState::Uncertain,
+                exit_code: None,
+                failure_class: Some("runtime_missing".to_string()),
+                incident_receipt_path: None,
+                settle: false,
+                event_kind: "uncertain".to_string(),
+                event_payload_json: serde_json::json!({
+                    "active_processes_after": null,
+                    "runtime_missing": true,
+                    "cwd_norm_quarantined": true,
+                    "notes": "no live job handle after restart; run reconcile to prove the tree is gone",
+                })
+                .to_string(),
+                now_ms: crate::unix_ms_now(),
+                allow_terminal: false,
+            })
+            .map_err(registry_to_rpc)?;
+        return Ok(StopOutcome {
+            state: settled.state,
+            active_processes_after: 0,
+            stages: vec![StopStage {
+                stage: "runtime_missing".to_string(),
+                ok: false,
+                elapsed_ms: 0,
+            }],
+        });
+    };
 
     if let Some((kind, payload)) = request.pre_event.as_ref() {
         session
@@ -118,37 +168,15 @@ pub fn run_stop(
             event_kind: "stopping".to_string(),
             event_payload_json: payload,
             now_ms: crate::unix_ms_now(),
+            allow_terminal: request.forced,
         })
         .map_err(registry_to_rpc)?;
 
-    let Some(runtime) = runtime else {
-        // The row survived a sidecar restart: no Job handle exists, so the tree cannot be gated.
-        let settled = session
-            .registry()
-            .apply(Transition {
-                job_id: job_id.clone(),
-                expected_fencing_token: None,
-                bump_fencing_token: true,
-                state: JobState::Cancelled,
-                exit_code: None,
-                failure_class: Some("runtime_missing".to_string()),
-                incident_receipt_path: None,
-                settle: true,
-                event_kind: "settled".to_string(),
-                event_payload_json: serde_json::json!({
-                    "state": "cancelled",
-                    "notes": "no live job handle after restart; verify with reconcile",
-                })
-                .to_string(),
-                now_ms: crate::unix_ms_now(),
-            })
-            .map_err(registry_to_rpc)?;
-        return Ok(StopOutcome {
-            state: settled.state,
-            active_processes_after: 0,
-            stages: Vec::new(),
-        });
-    };
+    // Claim stop ownership only once `stopping` committed. From here the polite signal can end the
+    // tree and the log monitor must drop its EOF settle, but a transition that never happened (a
+    // stale fencing token) must not leave the claim behind: the monitor would see
+    // `is_stop_claimed()` and never settle a row this stop never owned.
+    let _ = runtime.claim_stop();
 
     let budget = Duration::from_millis(session.config().stop_budget_ms.max(1));
     let started = Instant::now();
@@ -214,7 +242,7 @@ pub fn run_stop(
                 stages,
             });
         }
-        // The stop already claimed ownership before signalling (`claim_stop`), so the log
+        // The stop claimed ownership as soon as `stopping` committed (`claim_stop`), so the log
         // monitor dropped its EOF settle; claiming settlement here keeps the stop the only
         // settler while stage 4 proves the handles were released.
         if !tree.is_empty() {
@@ -247,6 +275,7 @@ pub fn run_stop(
                 })
                 .to_string(),
                 now_ms: crate::unix_ms_now(),
+                allow_terminal: request.forced,
             })
             .map_err(registry_to_rpc)?;
         session.hub().unregister(runtime.notification_key);
@@ -281,6 +310,7 @@ pub fn run_stop(
             })
             .to_string(),
             now_ms: crate::unix_ms_now(),
+            allow_terminal: false,
         })
         .map_err(registry_to_rpc)?;
 
@@ -465,6 +495,7 @@ pub fn spawn_detached_disposer(
                     event_kind: "disposer_settled".to_string(),
                     event_payload_json: payload,
                     now_ms: now,
+                    allow_terminal: false,
                 });
                 hub.unregister(runtime.notification_key);
             }

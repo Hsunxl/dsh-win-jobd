@@ -274,6 +274,11 @@ pub struct NewJob {
 }
 
 /// One requested state change; the registry applies CAS, the update and the event atomically.
+///
+/// A row that already settled refuses the transition with [`RegistryError::InvalidState`] unless
+/// [`Transition::allow_terminal`] is set. Only `reconcile` settlements and forced user stops pass
+/// that flag: a stop that arrived after the row settled must not append a second `settled` event
+/// that contradicts the first one.
 #[derive(Debug, Clone)]
 pub struct Transition {
     /// Target job.
@@ -298,6 +303,11 @@ pub struct Transition {
     pub event_payload_json: String,
     /// Timestamp for both the row and the event.
     pub now_ms: i64,
+    /// Allow the transition to rewrite a row that already reached a terminal state.
+    ///
+    /// Reserved for `reconcile` settlements and forced user stops (contract §6); every other
+    /// caller leaves it `false` so a late writer cannot contradict the event that settled the row.
+    pub allow_terminal: bool,
 }
 
 /// One fencing-checked verdict transition (contract §2.2).
@@ -922,6 +932,14 @@ impl RegistryConn {
                 if expected != row.fencing_token {
                     return Err(RegistryError::StaleFencingToken);
                 }
+            }
+            // The CAS runs first so a stale token is still reported as such; only then does the
+            // terminal guard decide whether this writer may rewrite an already settled row.
+            if row.state.is_terminal() && !transition.allow_terminal {
+                return Err(RegistryError::InvalidState(format!(
+                    "{job_id} is {} and accepts no further transition",
+                    row.state.as_str()
+                )));
             }
             let next_token = if transition.bump_fencing_token {
                 row.fencing_token + 1
@@ -1942,6 +1960,7 @@ mod tests {
                 event_kind: "stopping".to_string(),
                 event_payload_json: "{\"reason\":\"user\"}".to_string(),
                 now_ms: now + 2,
+                allow_terminal: false,
             })
             .expect("stopping");
         assert_eq!(stopping.state, JobState::Stopping);
@@ -1960,6 +1979,7 @@ mod tests {
                 event_kind: "settled".to_string(),
                 event_payload_json: "{\"state\":\"cancelled\"}".to_string(),
                 now_ms: now + 3,
+                allow_terminal: false,
             })
             .expect("cancelled");
         assert_eq!(cancelled.state, JobState::Cancelled);
@@ -1978,6 +1998,101 @@ mod tests {
         assert_eq!(kinds, vec!["registered", "working", "stopping", "settled"]);
         assert!(events.iter().all(|event| event.job_id == "job-2"));
         assert_eq!(events.last().unwrap().fencing_token, 3);
+        registry.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_settled_row_refuses_a_plain_transition_except_a_reconcile_settlement() {
+        let (dir, registry) = open_registry("transition-terminal");
+        let now = crate::unix_ms_now();
+        registry
+            .insert_job(new_job("job-t", "session-1", "C:/Work/JobT", now))
+            .expect("insert");
+        let first = registry
+            .apply(Transition {
+                job_id: "job-t".to_string(),
+                expected_fencing_token: None,
+                bump_fencing_token: true,
+                state: JobState::Cancelled,
+                exit_code: None,
+                failure_class: Some("user_stop".to_string()),
+                incident_receipt_path: None,
+                settle: true,
+                event_kind: "settled".to_string(),
+                event_payload_json: "{\"state\":\"cancelled\"}".to_string(),
+                now_ms: now + 1,
+                allow_terminal: false,
+            })
+            .expect("first settle");
+        assert_eq!(first.fencing_token, 2);
+
+        // A stale token is still reported as a CAS failure on a terminal row, so the stop path can
+        // tell "you lost the fencing race" apart from "the row already settled".
+        assert!(matches!(
+            registry.apply(Transition {
+                job_id: "job-t".to_string(),
+                expected_fencing_token: Some(1),
+                bump_fencing_token: true,
+                state: JobState::Failed,
+                exit_code: Some(2),
+                failure_class: Some("exit_code:2".to_string()),
+                incident_receipt_path: None,
+                settle: true,
+                event_kind: "settled".to_string(),
+                event_payload_json: "{}".to_string(),
+                now_ms: now + 2,
+                allow_terminal: true,
+            }),
+            Err(RegistryError::StaleFencingToken)
+        ));
+
+        // A second plain settle (the log monitor after a stop already settled the row) is refused
+        // and writes nothing, so the event stream keeps exactly one `settled` row.
+        assert!(matches!(
+            registry.apply(Transition {
+                job_id: "job-t".to_string(),
+                expected_fencing_token: None,
+                bump_fencing_token: true,
+                state: JobState::Failed,
+                exit_code: Some(2),
+                failure_class: Some("exit_code:2".to_string()),
+                incident_receipt_path: None,
+                settle: true,
+                event_kind: "settled".to_string(),
+                event_payload_json: "{\"state\":\"failed\"}".to_string(),
+                now_ms: now + 3,
+                allow_terminal: false,
+            }),
+            Err(RegistryError::InvalidState(_))
+        ));
+        let row = registry.get_job("job-t").expect("select").expect("row");
+        assert_eq!(row.state, JobState::Cancelled);
+        assert_eq!(row.failure_class.as_deref(), Some("user_stop"));
+        assert_eq!(
+            registry.events_since(0, 100).expect("events").len(),
+            2,
+            "a refused transition must not append an event"
+        );
+
+        // `reconcile` keeps its explicit pass and may rewrite the settled row.
+        let reconciled = registry
+            .apply(Transition {
+                job_id: "job-t".to_string(),
+                expected_fencing_token: None,
+                bump_fencing_token: true,
+                state: JobState::Cancelled,
+                exit_code: None,
+                failure_class: Some("reconcile_gone".to_string()),
+                incident_receipt_path: None,
+                settle: true,
+                event_kind: "reconciled".to_string(),
+                event_payload_json: "{}".to_string(),
+                now_ms: now + 4,
+                allow_terminal: true,
+            })
+            .expect("reconcile settlement");
+        assert_eq!(reconciled.fencing_token, 3);
         registry.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2013,6 +2128,7 @@ mod tests {
                 event_kind: "stopping".to_string(),
                 event_payload_json: "{}".to_string(),
                 now_ms: now + 3,
+                allow_terminal: false,
             }),
             Err(RegistryError::StaleFencingToken)
         ));
@@ -2065,6 +2181,7 @@ mod tests {
                 event_kind: "uncertain".to_string(),
                 event_payload_json: "{}".to_string(),
                 now_ms: now + 1,
+                allow_terminal: false,
             })
             .expect("uncertain");
         let quarantined = registry.quarantined_cwd().expect("quarantine list");
@@ -2143,6 +2260,7 @@ mod tests {
                 event_kind: "settled".to_string(),
                 event_payload_json: "{}".to_string(),
                 now_ms: now + 2,
+                allow_terminal: false,
             })
             .expect("complete dead");
         let unsettled = registry.unsettled_jobs().expect("unsettled");
@@ -2323,6 +2441,7 @@ mod verdict_tests {
                 event_kind: "settled".to_string(),
                 event_payload_json: "{}".to_string(),
                 now_ms: now + 1,
+                allow_terminal: false,
             })
             .expect("settle");
         assert_eq!(settled.fencing_token, 2);

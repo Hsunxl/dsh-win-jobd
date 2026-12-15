@@ -710,6 +710,7 @@ mod tests {
                 event_kind: "settled".to_string(),
                 event_payload_json: "{}".to_string(),
                 now_ms: now + 1,
+                allow_terminal: false,
             })
             .expect("settle");
 
