@@ -413,3 +413,20 @@ test('registry: an uncertain row stays live and quarantined until the sidecar se
   assert.notEqual(registry.get(id).finishedAt, undefined)
   await stop()
 })
+
+test('registry: the mirror evicts the oldest settled records past maxRecords (L6)', async () => {
+  const { sidecar, registry, stop } = await compose(idleHandlers({
+    read_output: () => readOutputResult({ text: '', state: SIDECAR_JOB_STATE.CANCELLED }),
+  }), { maxRecords: 1 })
+  const first = await startedJob(registry, sidecar)
+  await until(() => registry.get(first).status === 'killed', { label: 'first settled' })
+
+  const second = registry.start({ kind: 'bash', label: 'second' })
+  await until(() => sidecar.count('start_job') === 2, { label: 'second start_job' })
+  await until(() => registry.get(second).status === 'killed', { label: 'second settled' })
+
+  assert.equal(registry._store.size, 1, 'only the ceiling worth of settled records survives')
+  assert.throws(() => registry.get(first), /unknown job/, 'the oldest settled record is gone')
+  assert.equal(registry.get(second).status, 'killed', 'the newest settlement is kept')
+  await stop()
+})

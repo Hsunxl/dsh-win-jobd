@@ -274,6 +274,7 @@ force-stopped it), and `read_output` keeps serving the capped log.
 | `leaseMs` | `60000` | requested lease |
 | `pollMs` | `150` | mirror drain cadence |
 | `retainBytes` / `settledRetainBytes` | `262144` / `16384` | ring retention |
+| `maxRecords` | `256` | settled records kept in the mirror; the oldest are evicted past it (`0` keeps every record, live work is never evicted) |
 | `maxConcurrentJobs` | `10` | per-owner active ceiling, `0` disables |
 | `clientName` | `dsh-win-jobd` | `hello` diagnostic name |
 | `checkEveryMs` | `null` | default `check_every_ms` for `start_job`; `null` arms no periodic timer |

@@ -178,6 +178,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   drainBytes: DEFAULT_DRAIN_BYTES,
   /** Active-job ceiling per owner bucket; `0` disables the check. */
   maxConcurrentJobs: 10,
+  /** Settled records kept in the mirror; the oldest are evicted past it, `0` keeps every record. */
+  maxRecords: 256,
   /** Transport reconnect policy. */
   reconnect: undefined,
   /** Per-call RPC timeout passed to the transport. */
@@ -386,6 +388,9 @@ export class WinJobdRegistry extends JobRegistry {
     }
     if (!Number.isSafeInteger(config.maxCheckinWakes) || config.maxCheckinWakes < 0) {
       throw new Error(`invalid maxCheckinWakes: expected a non-negative safe integer, got ${JSON.stringify(config.maxCheckinWakes)}`)
+    }
+    if (!Number.isSafeInteger(config.maxRecords) || config.maxRecords < 0) {
+      throw new Error(`invalid maxRecords: expected a non-negative safe integer, got ${JSON.stringify(config.maxRecords)}`)
     }
     validateCheckinMs(config.checkEveryMs, 'checkEveryMs')
     validateCheckinMs(config.expectedMaxMs, 'expectedMaxMs')
@@ -1376,6 +1381,30 @@ export class WinJobdRegistry extends JobRegistry {
     this._recordSessionEvent(record, true)
     this._emit({ type: 'settled', job: this._view(record), cause, awaited: waiters.length > 0 }, record.owner)
     this._emit({ type: 'output', id: record.id, ...(record.owner === undefined ? {} : { owner: record.owner }), total: record.ring.total }, record.owner)
+    this._evictSettledRecords()
+  }
+
+  /**
+   * Drop the oldest settled records once the mirror exceeds `maxRecords`.
+   *
+   * A settled record trims its ring (`settledRetainBytes`), but the record object with its pending
+   * notices and waiters was only released by `remove()`, so a long session grew the mirror without
+   * bound. Live work is never evicted: only terminal records are dropped, oldest insertion first,
+   * and `0` disables the ceiling. An evicted id reads as `unknown job` to `get`/`read`, exactly like
+   * a `remove()`d one.
+   * @returns {void}
+   */
+  _evictSettledRecords() {
+    const limit = this._config.maxRecords
+    if (!Number.isSafeInteger(limit) || limit <= 0) return
+    if (this._store.size <= limit) return
+    for (const record of [...this._store.values()]) {
+      if (this._store.size <= limit) return
+      if (!isTerminalStatus(record.status)) continue
+      this._pendingNotices.delete(record.id)
+      record.waiters.clear()
+      this._store.delete(record.id)
+    }
   }
 
   /** Start the mirror pump when live work or an event consumer exists. */
