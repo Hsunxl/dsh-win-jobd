@@ -411,6 +411,21 @@ pub fn handle_write_stdin(
             return Err(stale_fencing_error(row.fencing_token, row.state));
         }
     }
+    // Contract §3 gives a quota hit its own code, and the log monitor force-stops the job the moment
+    // the cap is crossed. It is checked before the terminal/state refusal below so the caller still
+    // learns *why* the job cannot take stdin instead of a generic `ERR_INVALID_STATE`; the quota
+    // event and the forced stop are unchanged.
+    if row.failure_class.as_deref() == Some("quota")
+        || (row.output_bytes_cap > 0 && row.output_bytes_written >= row.output_bytes_cap)
+    {
+        return Err(rpc_error(
+            ErrorCode::OutputQuotaExceeded,
+            format!(
+                "job {} hit its output cap ({} of {} bytes) and no longer accepts stdin",
+                row.job_id, row.output_bytes_written, row.output_bytes_cap
+            ),
+        ));
+    }
     if row.state.is_terminal() {
         return Err(rpc_error(
             ErrorCode::InvalidState,

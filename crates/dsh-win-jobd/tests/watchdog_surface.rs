@@ -789,6 +789,37 @@ fn write_stdin_without_a_stdin_pipe_is_an_invalid_state() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn write_stdin_on_a_quota_hit_job_reports_the_output_quota_code() {
+    // L3: the cap hit has its own code (contract §3). The log monitor force-stops the job when the
+    // cap is crossed, so this call can only be refused for that reason; reporting it keeps the
+    // visible cause from collapsing into a generic ERR_INVALID_STATE.
+    let dir = scratch("stdin-quota");
+    let backend = ScriptedBackend::new(0, false);
+    let session = session(&dir, Arc::clone(&backend), 600_000, 15_000);
+    let job_id = start_job(&session, &dir);
+    let before = row(&session, &job_id);
+    session
+        .registry()
+        .record_output(
+            &job_id,
+            before.output_bytes_cap,
+            false,
+            dsh_win_jobd::unix_ms_now(),
+        )
+        .expect("record output");
+
+    let (code, message, _) = error(rpc(
+        &session,
+        "write_stdin",
+        json!({"job_id": job_id, "data_b64": "aGk="}),
+    ));
+    assert_eq!(code, -32005, "the cap hit is reported as ERR_OUTPUT_QUOTA");
+    assert_eq!(message, "ERR_OUTPUT_QUOTA");
+    session.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ----------------------------------------------------------------- §2.3 ----
 
 #[test]

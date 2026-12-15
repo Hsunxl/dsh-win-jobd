@@ -238,6 +238,9 @@ original code stays reachable as `error.cause`:
 | -32004 `ERR_INVALID_STATE` | (plain state error) | -32009 `ERR_STALE_FENCING_TOKEN` | `JOB_OWNER_NOT_LIVE` |
 | -32005 `ERR_OUTPUT_QUOTA` | `JOB_LIMIT_REACHED` | -32010 `ERR_CWD_QUARANTINED` | `JOB_CONTROLLER_UNAVAILABLE` |
 
+`-32005` is what `write_stdin` answers for a job whose log cap was hit (the sidecar has already
+force-stopped it), and `read_output` keeps serving the capped log.
+
 ## Deviations from the seam, and why
 
 1. **`spec.run` is not called.** The producer is the sidecar; calling `run`
