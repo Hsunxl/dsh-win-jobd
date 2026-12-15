@@ -198,6 +198,7 @@ fn session(
         TimingConfig {
             probe_interval_ms,
             lease_ms,
+            ..TimingConfig::default()
         },
     )
     .expect("session")

@@ -1428,6 +1428,8 @@ mod tests {
         let timing = TimingConfig {
             probe_interval_ms: 600_000,
             lease_ms: 15_000,
+            startup_grace_ms: crate::session::DEFAULT_STARTUP_GRACE_MS,
+            sample_memory: false,
         };
         let session = Session::start(cfg, Arc::new(UnavailableBackend::default()), timing)
             .expect("session");

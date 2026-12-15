@@ -293,6 +293,8 @@ mod tests {
             crate::session::TimingConfig {
                 probe_interval_ms: 150,
                 lease_ms: 400,
+                startup_grace_ms: crate::session::DEFAULT_STARTUP_GRACE_MS,
+                sample_memory: false,
             }
         );
 

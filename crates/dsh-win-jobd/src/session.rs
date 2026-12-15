@@ -36,6 +36,9 @@ pub const DEFAULT_LEASE_MS: u64 = 15_000;
 /// Smallest accepted lease (contract §4).
 pub const MIN_LEASE_MS: u64 = 100;
 
+/// Default startup grace window in milliseconds (`--startup-grace-ms`, wave 4).
+pub const DEFAULT_STARTUP_GRACE_MS: u64 = 300_000;
+
 /// Idle cadence of the lease watchdog, in milliseconds.
 ///
 /// It is also the upper bound on how long a renewed lease takes to pull a `suspected_stall` row
@@ -85,6 +88,10 @@ pub struct TimingConfig {
     pub probe_interval_ms: u64,
     /// Lease handed to `start_job` when the request omits `lease_ms`, and extended by verdicts.
     pub lease_ms: u64,
+    /// Startup grace window in milliseconds; `0` disables the grace (wave 4).
+    pub startup_grace_ms: u64,
+    /// Include the working-set memory probe in every probe window (`--probe-memory`, wave 4).
+    pub sample_memory: bool,
 }
 
 impl Default for TimingConfig {
@@ -92,16 +99,19 @@ impl Default for TimingConfig {
         Self {
             probe_interval_ms: DEFAULT_PROBE_INTERVAL_MS,
             lease_ms: DEFAULT_LEASE_MS,
+            startup_grace_ms: DEFAULT_STARTUP_GRACE_MS,
+            sample_memory: false,
         }
     }
 }
 
 impl TimingConfig {
-    /// Clamp both values to their contract minimums.
+    /// Clamp both values to their contract minimums; wave 4 fields keep their defaults.
     pub fn clamped(probe_interval_ms: u64, lease_ms: u64) -> Self {
         Self {
             probe_interval_ms: probe_interval_ms.max(MIN_PROBE_INTERVAL_MS),
             lease_ms: lease_ms.max(MIN_LEASE_MS),
+            ..Self::default()
         }
     }
 }

@@ -190,6 +190,11 @@ impl JobRow {
             exit_code: self.exit_code,
             created_at_ms: self.created_at_ms,
             updated_at_ms: self.updated_at_ms,
+            check_every_ms: None,
+            expected_max_ms: None,
+            next_check_due_ms: None,
+            deadline_at_ms: None,
+            progress_contract: None,
         }
     }
 }

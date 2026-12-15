@@ -40,6 +40,8 @@ pub mod methods {
     pub const APPLY_WATCHDOG_VERDICT: &str = "apply_watchdog_verdict";
     /// Block until a regex matches new output or the job reaches a wake state.
     pub const MONITOR_JOB: &str = "monitor_job";
+    /// Set or clear per-job check-in timers and progress contract under fencing CAS.
+    pub const SET_CHECKIN: &str = "set_checkin";
 }
 
 /// Lifecycle state persisted in `jobs.state`.
@@ -148,6 +150,32 @@ pub struct StartJobParams {
     /// Extra environment variables layered over the sidecar environment.
     #[serde(default)]
     pub env: Option<std::collections::BTreeMap<String, String>>,
+    /// Startup grace window in milliseconds; `0` disables it and `None` uses the server default.
+    #[serde(default)]
+    pub startup_grace_ms: Option<u64>,
+    /// Periodic check-in cadence in milliseconds; `0` or `None` arms no periodic timer.
+    #[serde(default)]
+    pub check_every_ms: Option<u64>,
+    /// Estimated maximum duration in milliseconds (deadline timer); `0` or `None` arms no deadline.
+    #[serde(default)]
+    pub expected_max_ms: Option<u64>,
+    /// Progress contract declaring what counts as output progress for this job.
+    #[serde(default)]
+    pub progress_contract: Option<ProgressContract>,
+}
+
+/// What counts as output progress for one job (wave 4).
+///
+/// An empty contract (both lists empty) means "no contract": busy CPU/IO without output progress
+/// produces a hint only, never an escalation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressContract {
+    /// Absolute file paths whose `len` or `mtime` change counts as output progress.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Literal substrings; a match in bytes appended since the previous window counts as progress.
+    #[serde(default)]
+    pub log_patterns: Vec<String>,
 }
 
 /// `start_job` response.
@@ -167,6 +195,12 @@ pub struct StartJobResult {
     pub fencing_token: u64,
     /// Absolute lease deadline in Unix milliseconds.
     pub lease_expires_at_ms: i64,
+    /// First periodic check-in due time in Unix milliseconds, when a periodic timer was armed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_check_due_ms: Option<i64>,
+    /// Deadline timer absolute time in Unix milliseconds, when a deadline timer was armed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at_ms: Option<i64>,
 }
 
 /// `read_output` request.
@@ -210,6 +244,20 @@ pub struct ReadOutputResult {
 pub struct QueryHealthParams {
     /// Target job.
     pub job_id: String,
+    /// Optional on-demand probes; absent keeps the default sampled record only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probes: Option<HealthProbes>,
+}
+
+/// Optional probes that run only when requested (never on the default periodic path).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthProbes {
+    /// Sum working-set bytes of the live job tree, one process sample each.
+    #[serde(default)]
+    pub memory: bool,
+    /// Absolute file paths whose existence, size and modification time are reported.
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 /// Six-dimensional I/O counters from `JobObjectBasicAndIoAccountingInformation`.
@@ -292,6 +340,53 @@ pub struct RenewLeaseResult {
     pub lease_expires_at_ms: i64,
 }
 
+/// `set_checkin` request (wave 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetCheckinParams {
+    /// Target job.
+    pub job_id: String,
+    /// Fencing CAS: must equal the stored token.
+    pub expected_fencing_token: u64,
+    /// Periodic cadence in milliseconds: `Some(n>0)` arms/replaces at `now + n`, `Some(0)` removes,
+    /// `None` keeps the timer unchanged.
+    #[serde(default)]
+    pub check_every_ms: Option<u64>,
+    /// Estimated maximum duration in milliseconds: `Some(n>0)` arms/replaces the deadline at
+    /// `now + n`, `Some(0)` removes it, `None` keeps it unchanged.
+    #[serde(default)]
+    pub expected_max_ms: Option<u64>,
+    /// Remove both timers; both timer fields must be absent when true.
+    #[serde(default)]
+    pub clear: bool,
+    /// Replace the progress contract when present; an empty contract clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_contract: Option<ProgressContract>,
+}
+
+/// `set_checkin` response (wave 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetCheckinResult {
+    /// Target job.
+    pub job_id: String,
+    /// Fencing token after the call.
+    pub fencing_token: u64,
+    /// Periodic cadence in force after the call, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_every_ms: Option<u64>,
+    /// Estimated maximum duration in force after the call, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_max_ms: Option<u64>,
+    /// Next periodic check due time in Unix milliseconds, when a periodic timer is armed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_check_due_ms: Option<i64>,
+    /// Deadline timer in Unix milliseconds, when a deadline timer is armed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at_ms: Option<i64>,
+    /// Progress contract in force after the call, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_contract: Option<ProgressContract>,
+}
+
 /// `stop_job` request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StopJobParams {
@@ -361,6 +456,21 @@ pub struct JobView {
     pub created_at_ms: i64,
     /// Last update timestamp in Unix milliseconds.
     pub updated_at_ms: i64,
+    /// Periodic check-in cadence in milliseconds, when armed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_every_ms: Option<u64>,
+    /// Estimated maximum duration in milliseconds, when armed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_max_ms: Option<u64>,
+    /// Next periodic check due time in Unix milliseconds, when armed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_check_due_ms: Option<i64>,
+    /// Deadline timer in Unix milliseconds, when armed and not yet fired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at_ms: Option<i64>,
+    /// Progress contract in force, when one was declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_contract: Option<ProgressContract>,
 }
 
 /// `list_jobs` request.
@@ -655,6 +765,14 @@ pub const EVENT_INPUT_REQUIRED: &str = "input_required";
 pub const EVENT_WATCHDOG_ESCALATION: &str = "watchdog_escalation";
 /// `attach_events` kind: the host was asked to foreground the job (contract §2.4).
 pub const EVENT_FOREGROUND_NUDGE: &str = "foreground_nudge";
+/// `attach_events` kind: a periodic check-in timer is due (wave 4).
+pub const EVENT_CHECKIN_DUE: &str = "checkin_due";
+/// `attach_events` kind: the estimated-max-duration deadline fired (wave 4).
+pub const EVENT_CHECKIN_DEADLINE: &str = "checkin_deadline";
+/// `attach_events` kind: the startup grace window expired without output progress (wave 4).
+pub const EVENT_STARTUP_NO_PROGRESS: &str = "startup_no_progress";
+/// `attach_events` kind: busy CPU/IO without output progress and no declared contract (wave 4).
+pub const EVENT_NO_OUTPUT_HINT: &str = "no_output_hint";
 
 /// Payload of [`EVENT_INPUT_REQUIRED`] (contract §2.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -693,6 +811,84 @@ pub struct ForegroundNudgeEvent {
     pub fencing_token: u64,
     /// Why the host should foreground the job.
     pub reason: String,
+}
+
+/// Payload of [`EVENT_CHECKIN_DUE`] (wave 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckinDueEvent {
+    /// Target job.
+    pub job_id: String,
+    /// Fencing token at emission time.
+    pub fencing_token: u64,
+    /// Absolute due time this event accounts for (the first overdue due time).
+    pub due_at_ms: i64,
+    /// When the daemon emitted the event.
+    pub fired_at_ms: i64,
+    /// Periodic cadence in force.
+    pub check_every_ms: u64,
+    /// Number of due periods coalesced into this event (`>= 1`; `1` means on time).
+    pub missed_periods: u64,
+    /// Next periodic due time strictly after `fired_at_ms`.
+    pub next_check_due_ms: i64,
+    /// Deadline timer in force at emission time, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at_ms: Option<i64>,
+    /// Job state at emission time.
+    pub state: JobState,
+}
+
+/// Payload of [`EVENT_CHECKIN_DEADLINE`] (wave 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckinDeadlineEvent {
+    /// Target job.
+    pub job_id: String,
+    /// Fencing token at emission time.
+    pub fencing_token: u64,
+    /// The deadline that just elapsed, in Unix milliseconds.
+    pub deadline_at_ms: i64,
+    /// When the daemon emitted the event.
+    pub fired_at_ms: i64,
+    /// The estimated maximum duration that armed this deadline.
+    pub expected_max_ms: u64,
+    /// Periodic cadence still in force at emission time, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_every_ms: Option<u64>,
+    /// Job state at emission time.
+    pub state: JobState,
+}
+
+/// Payload of [`EVENT_STARTUP_NO_PROGRESS`] (wave 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupNoProgressEvent {
+    /// Target job.
+    pub job_id: String,
+    /// Fencing token at emission time.
+    pub fencing_token: u64,
+    /// Startup grace window that just elapsed, in milliseconds.
+    pub startup_grace_ms: u64,
+    /// Age of the job at emission, in milliseconds.
+    pub elapsed_ms: u64,
+    /// Health record of the window that ended the grace.
+    pub health: serde_json::Value,
+    /// Bounded tail excerpt of the job log.
+    pub tail_excerpt: String,
+}
+
+/// Payload of [`EVENT_NO_OUTPUT_HINT`] (wave 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoOutputHintEvent {
+    /// Target job.
+    pub job_id: String,
+    /// Fencing token at emission time.
+    pub fencing_token: u64,
+    /// Consecutive windows with resource activity and no output progress.
+    pub busy_no_output_windows: u32,
+    /// Threshold that triggered the hint.
+    pub threshold: u32,
+    /// Health record of the triggering window.
+    pub health: serde_json::Value,
+    /// Bounded tail excerpt of the job log.
+    pub tail_excerpt: String,
 }
 
 #[cfg(test)]

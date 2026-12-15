@@ -220,6 +220,8 @@ pub fn start_job(
         creation_time_100ns: identity.creation_time_100ns,
         fencing_token: working.fencing_token,
         lease_expires_at_ms: working.lease_expires_at_ms,
+        next_check_due_ms: None,
+        deadline_at_ms: None,
     })
 }
 
@@ -578,6 +580,8 @@ mod tests {
     const SLOW_PROBE: TimingConfig = TimingConfig {
         probe_interval_ms: 600_000,
         lease_ms: 15_000,
+        startup_grace_ms: crate::session::DEFAULT_STARTUP_GRACE_MS,
+        sample_memory: false,
     };
 
     fn real_session(tag: &str) -> (PathBuf, Arc<Session>) {
@@ -606,6 +610,10 @@ mod tests {
             output_bytes_cap: Some(1 << 20),
             lease_ms: Some(30_000),
             env: None,
+            startup_grace_ms: None,
+            check_every_ms: None,
+            expected_max_ms: None,
+            progress_contract: None,
         }
     }
 
@@ -956,6 +964,8 @@ mod reconcile_tests {
         let timing = TimingConfig {
             probe_interval_ms: 600_000,
             lease_ms: 15_000,
+            startup_grace_ms: crate::session::DEFAULT_STARTUP_GRACE_MS,
+            sample_memory: false,
         };
         let session = Session::start(cfg, Arc::new(WindowsBackend), timing).expect("session");
         (dir, session)
@@ -1008,6 +1018,10 @@ mod reconcile_tests {
                 output_bytes_cap: Some(1 << 20),
                 lease_ms: Some(60_000),
                 env: None,
+                startup_grace_ms: None,
+                check_every_ms: None,
+                expected_max_ms: None,
+                progress_contract: None,
             },
         )
         .expect("start_job");
