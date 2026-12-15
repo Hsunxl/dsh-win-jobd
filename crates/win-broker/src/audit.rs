@@ -291,12 +291,14 @@ fn the_broker_guards_hold_in_the_plans_it_builds() {
     );
     assert_eq!(crate::broker::job_list_for(42).expect("job").len(), 1);
 
+    let (read_a, write_a) = win_ffi::pipe::create_pipe(0, false).expect("pipe a");
+    let (read_b, _write_b) = win_ffi::pipe::create_pipe(0, false).expect("pipe b");
     let request = crate::broker::BrokerRequest {
         command: "cmd /c exit 0".to_string(),
         cwd: None,
         env: None,
         job_handle: 0,
-        stdio: [4, 5, 6],
+        stdio: [read_a.raw(), write_a.raw(), read_b.raw()],
         flags: 0,
     };
     let plan = crate::broker::plan_request(&request).expect("plan");
@@ -307,6 +309,13 @@ fn the_broker_guards_hold_in_the_plans_it_builds() {
     );
     assert_eq!(plan.stdio.len(), 3);
     assert!(plan.job_list.is_empty(), "no Job was named");
+
+    // 待确认3: the request carries integers, so a value that is not an open handle must be refused
+    // here rather than inside `CreateProcessW`.
+    let mut forged = request.clone();
+    forged.stdio = [1, 2, 3];
+    let error = crate::broker::plan_request(&forged).expect_err("forged stdio must be refused");
+    assert!(error.is_invalid_request(), "{error}");
 
     let mut suspended = request.clone();
     suspended.flags = sys::CREATE_SUSPENDED;

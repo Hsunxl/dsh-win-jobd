@@ -43,6 +43,13 @@ use win_ffi::sys::{self, Handle, OwnedHandle, WaitOutcome};
 use crate::error::BrokerError;
 use crate::spawn::{cwd_string, environment_block};
 
+/// SDDL of the helper's control pipe: owner and LocalSystem get full access.
+///
+/// Deliberately the same string the server's main pipe uses (`dsh_win_jobd::PIPE_SDDL`), so the
+/// helper's control channel is no more open than the transport it exists to serve; leaving the
+/// descriptor unset gave the pipe the creator's default DACL, which is not the same thing.
+const CONTROL_PIPE_SDDL: &str = "D:P(A;;GA;;;OW)(A;;GA;;;SY)";
+
 /// `PROCESS_CREATE_PROCESS` (0x0080): the access `PARENT_PROCESS` requires and `win-ffi` does not
 /// re-export. Measured in `win-ffi/PROBES.md` P2: a query-only handle makes `CreateProcessW` fail
 /// with `ERROR_ACCESS_DENIED`.
@@ -222,6 +229,25 @@ pub fn plan_request(request: &BrokerRequest) -> Result<BrokerSpawnPlan, BrokerEr
         return Err(BrokerError::InvalidRequest(format!(
             "stdio must carry three distinct live handles, kept {}",
             survivors.len()
+        )));
+    }
+    // The wire carries plain integers, so a stale or forged value would reach `HANDLE_LIST` and only
+    // fail later inside `CreateProcessW` with an unrelated error. Every non-sentinel value must name
+    // an open handle of this process.
+    for (index, value) in request.stdio.iter().enumerate() {
+        if *value <= 0 {
+            continue;
+        }
+        if !sys::handle_is_open(Handle::new(*value as isize)) {
+            return Err(BrokerError::InvalidRequest(format!(
+                "stdio[{index}] = {value} is not an open handle of the broker"
+            )));
+        }
+    }
+    if request.job_handle != 0 && !sys::handle_is_open(Handle::new(request.job_handle as isize)) {
+        return Err(BrokerError::InvalidRequest(format!(
+            "job_handle {} is not an open handle of the broker",
+            request.job_handle
         )));
     }
     Ok(BrokerSpawnPlan {
@@ -578,7 +604,11 @@ pub fn serve_control_pipe(name: &str) -> Result<(), BrokerError> {
         overlapped: false,
         ..NamedPipeOptions::default()
     };
-    let pipe = create_named_pipe(name, &options, None)?;
+    let security = win_ffi::pipe::SecurityDescriptor::from_sddl(CONTROL_PIPE_SDDL).map_err(
+        |error| BrokerError::InvalidRequest(format!("control pipe SDDL: {error}")),
+    )?;
+    let attributes = security.attributes(false);
+    let pipe = create_named_pipe(name, &options, Some(&attributes))?;
     match connect_named_pipe(pipe.handle(), None)? {
         ConnectOutcome::Connected | ConnectOutcome::AlreadyConnected => {}
         ConnectOutcome::Pending => {
@@ -1079,7 +1109,17 @@ mod tests {
         closer.stdio = [4, 5, 4];
         assert!(plan_request(&closer).is_err());
 
-        let good = plan_request(&request("cmd.exe /c exit 0")).expect("plan");
+        // A value that is not an open handle of this process is refused before it can reach
+        // `HANDLE_LIST`, instead of failing later inside `CreateProcessW` with an unrelated error.
+        let mut forged = request("cmd.exe /c exit 0");
+        forged.stdio = [1, 2, 3];
+        assert!(plan_request(&forged).is_err());
+
+        let (read_a, write_a) = win_ffi::pipe::create_pipe(0, false).expect("pipe a");
+        let (read_b, _write_b) = win_ffi::pipe::create_pipe(0, false).expect("pipe b");
+        let mut live = request("cmd.exe /c exit 0");
+        live.stdio = [read_a.raw(), write_a.raw(), read_b.raw()];
+        let good = plan_request(&live).expect("plan");
         assert_eq!(good.stdio.len(), 3);
         assert_eq!(
             good.flags & sys::EXTENDED_STARTUPINFO_PRESENT,

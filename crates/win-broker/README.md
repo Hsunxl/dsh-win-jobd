@@ -54,6 +54,16 @@ Windows 11 26300 is that the console host is itself a Job member. Therefore
 `spawn_with_flags(request, DETACHED_PROCESS)` gives a conhost-free Job when a test needs a
 deterministic zero.
 
+### Control pipe ACL and handle validation
+
+The helper's control pipe is created with the same SDDL the server's main pipe uses,
+`D:P(A;;GA;;;OW)(A;;GA;;;SY)` (owner and LocalSystem, full access). Without it the pipe would take
+the creator's default DACL, which is not the same grant.
+
+Spawn requests arrive as plain integers, so `plan_request` asks `GetHandleInformation` about every
+non-sentinel stdio value and about a non-zero `job_handle`. A closed, forged or foreign value is
+`ERR_INVALID_REQUEST` before it can reach `HANDLE_LIST` or `AssignProcessToJobObject`.
+
 ## Log quota
 
 `LogSink::start(reader, log_path, cap, tx)` spawns one thread that loops on a blocking `ReadFile`:
