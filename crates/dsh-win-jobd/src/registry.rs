@@ -770,10 +770,17 @@ impl RegistryConn {
     {
         self.db.exec("BEGIN IMMEDIATE;").map_err(RegistryError::from)?;
         match body(&self.db) {
-            Ok(value) => {
-                self.db.exec("COMMIT;").map_err(RegistryError::from)?;
-                Ok(value)
-            }
+            Ok(value) => match self.db.exec("COMMIT;") {
+                Ok(()) => Ok(value),
+                Err(error) => {
+                    // SQLite keeps the transaction open when COMMIT fails (busy, I/O error), so
+                    // the next BEGIN would fail with "cannot start a transaction within a
+                    // transaction". Roll back explicitly before reporting the failure; the write
+                    // is dropped either way, and a later mutation must be able to start clean.
+                    let _ = self.db.exec("ROLLBACK;");
+                    Err(RegistryError::from(error))
+                }
+            },
             Err(error) => {
                 let _ = self.db.exec("ROLLBACK;");
                 Err(error)
