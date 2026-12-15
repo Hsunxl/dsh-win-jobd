@@ -313,7 +313,10 @@ fresh evidence.
   drains every live record first, then calls `_replayEvents()` once per tick; it stops only when
   `_closed` is set, or when there are no live jobs and no controller and no subscriber. A
   controller or subscriber alone keeps `attach_events` polling alive with zero jobs in the
-  mirror. Timers stay `unref()`'d as before.
+  mirror. Only the pump's poll-interval timer is `unref()`'d (the pump is a background relay, not
+  a reason to keep the process alive). Bounds a caller is awaiting stay referenced: the RPC
+  timeout in `transport.mjs`, the `wait()` timeout in `registry.mjs` and the graceful stop window
+  in `launch.mjs`.
 - `_replayEvents` applies every returned event (`_applyEvent` skips `seq <= _eventSeq`, so a
   jump such as `0 -> 10` is accepted and duplicates are ignored). When `truncated === true`,
   `_warnRetentionGap` logs one warning naming the skipped range

@@ -647,8 +647,10 @@ export class WinJobdRegistry extends JobRegistry {
         resolve()
       }
       const onAbort = () => finish()
+      // Stay referenced: while a caller awaits `wait()`, the wait bound is the only thing that
+      // guarantees the projection is returned (or the timeout error thrown) instead of the
+      // process exiting underneath the promise.
       const timer = setTimeout(finish, timeoutMs)
-      timer.unref?.()
       record.waiters.add(finish)
       signal?.addEventListener('abort', onAbort, { once: true })
     })
