@@ -115,6 +115,9 @@ events:   input_required | watchdog_escalation | foreground_nudge | auto_renewed
 - `attach_events` is a replay tail; live push delivery of non-monitor events is not independently
   tested outside the gates.
 - Broker request/response reads have **no timeout**: a wedged helper stalls one spawn until it dies.
+- A fast child can **lose its exit code**: see `docs/FINDING_EXIT_CODE_OBSERVABILITY.md`. Confirmed on
+  `main`, not fixed; the daemon reports such a job `failed` with `exit_code: null` although the child
+  ran and exited 0. G1 passes only because the daemon usually wins the race.
 - `broker_is_job_free()` is a self-check, not a guard: if the daemon itself runs inside a Job, the
   broker joins it and a child would sit in two jobs.
 - Every number above is from Windows 11 `10.0.26300.10251`, `x86_64-pc-windows-gnu`, release profile.
@@ -128,8 +131,11 @@ events:   input_required | watchdog_escalation | foreground_nudge | auto_renewed
 
 ## 10. Backlog (wave 3 candidates)
 
+0. **Fix the exit-code race first** (`docs/FINDING_EXIT_CODE_OBSERVABILITY.md`): it makes the daemon
+   report a successful job as failed, and it is the reason a broker timeout alone is unsafe today.
 1. Broker RPC timeout + auto-restart: bound `request_line` (today: indefinite), kill and respawn a
-   helper that misses the deadline, and prove it with a deliberately silent fake helper.
+   helper that misses the deadline, and prove it with a deliberately silent fake helper. Do this
+   *after* item 0: adding round-trip latency is what surfaced the race.
 2. WCT thread-id plumbing: sample `GetThreadId` for the tree (or let `win-probes` walk threads) so
    `wct_is_cycle` can actually become true; today the whole rule is dead weight at runtime.
 3. Job-nesting guard: refuse to serve (or warn loudly) when the daemon itself is inside a Job, and
