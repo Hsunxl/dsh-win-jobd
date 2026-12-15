@@ -251,6 +251,9 @@ foreign event log as an empty page) and omitting it keeps the unscoped operator 
 replays `attach_events` unscoped and filters by its own mirror, because one mirror can serve
 several sessions.
 
+Every job needs its own `logPath`: the sidecar refuses a path another row already owns
+(`ERR_INVALID_REQUEST`), because `read_output` positions itself from the file length.
+
 ## Deviations from the seam, and why
 
 1. **`spec.run` is not called.** The producer is the sidecar; calling `run`

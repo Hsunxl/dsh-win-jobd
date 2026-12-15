@@ -825,6 +825,28 @@ impl RegistryConn {
         let mode = mode_str(job.mode);
         let retention = self.event_retention_max;
         self.in_transaction(|db| {
+            // One log file belongs to one job: `read_output` derives the tail position from
+            // `file_len.max(output_bytes_written)`, so a shared path would let two jobs read each
+            // other's bytes. The probe and the insert share the transaction, so two concurrent
+            // starts cannot both pass it.
+            let duplicate = {
+                let mut probe = db
+                    .prepare("SELECT job_id FROM jobs WHERE log_path = ? LIMIT 1")
+                    .map_err(RegistryError::from)?;
+                probe
+                    .bind_text(1, &job.log_path)
+                    .map_err(RegistryError::from)?;
+                match probe.step().map_err(RegistryError::from)? {
+                    Step::Row => Some(column_text(&probe, 0)),
+                    Step::Done => None,
+                }
+            };
+            if let Some(owner) = duplicate {
+                return Err(RegistryError::InvalidRequest(format!(
+                    "log_path {} already belongs to job {owner}; every job needs its own log file",
+                    job.log_path
+                )));
+            }
             let mut stmt = db.prepare(&sql).map_err(RegistryError::from)?;
             {
                 let mut binder = Binder::new(&mut stmt);
@@ -2532,6 +2554,49 @@ mod verdict_tests {
         assert_eq!(applied.fencing_token, inserted.fencing_token + 1);
         let events = registry.events_since(0, 10).expect("events");
         assert_eq!(events.last().unwrap().fencing_token, applied.fencing_token);
+        registry.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_job_cannot_reuse_a_log_path() {
+        // Two rows behind one log file would cross-read through
+        // `file_len.max(output_bytes_written)` in `read_output`, so the registry refuses the second
+        // row instead of letting the sidecar disambiguate later.
+        let dir = temp_dir("duplicate-log-path");
+        let registry = Registry::open_in(&dir).expect("registry");
+        let now = crate::unix_ms_now();
+        insert(&registry, "job-first", now);
+        let error = registry
+            .insert_job(NewJob {
+                job_id: "job-second".to_string(),
+                session_id: "s1".to_string(),
+                workspace_id: None,
+                command: "cmd /c exit 0".to_string(),
+                cwd: "C:/Work/Job".to_string(),
+                cwd_norm: normalize_cwd("C:/Work/Job"),
+                done_condition: "exit_code == 0".to_string(),
+                mode: JobMode::Pipe,
+                log_path: "C:/Work/Job/job.log".to_string(),
+                output_bytes_cap: 1_048_576,
+                lease_expires_at_ms: now + 60_000,
+                created_at_ms: now,
+                startup_grace_ms: 0,
+                check_every_ms: None,
+                expected_max_ms: None,
+                next_check_due_ms: None,
+                deadline_at_ms: None,
+                progress_contract: None,
+            })
+            .expect_err("a second job must not share the log file");
+        match error {
+            RegistryError::InvalidRequest(detail) => {
+                assert!(detail.contains("log_path"), "{detail}");
+                assert!(detail.contains("job-first"), "{detail}");
+            }
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+        assert!(registry.get_job("job-second").expect("select").is_none());
         registry.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
