@@ -85,6 +85,11 @@ registry open/migrate failed; startup failures print one JSON line on stderr.
 
 ## Notes and deliberate limits
 
+- `Ctrl-C`/`Ctrl-Break` on the sidecar console sets the shutdown flag and runs the clean shutdown;
+  the handler answers `FALSE` to close/logoff/shutdown so those keep their default action. Windows
+  runs handlers last-in first-out, so the sidecar installs *only* this handler: the swallowing
+  handler (`stop::install_ctrl_handler`) belongs to the helper broker child, which must survive a
+  stray console event.
 - `start_job.lease_ms` defaults to five minutes; the lease deadline is advisory bookkeeping
   (`renew_lease`), because contract R1 forbids a job-time limit.
 - Pipe mode logs stdout authoritatively (quota + EOF settle) and merges stderr into the same

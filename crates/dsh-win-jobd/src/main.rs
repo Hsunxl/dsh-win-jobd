@@ -195,11 +195,13 @@ fn serve_sidecar(serve: ServeArgs) -> ExitCode {
     );
 
     SHUTDOWN.set(Arc::clone(&shutdown)).ok();
+    // Only the graceful handler is installed here. `stop::install_ctrl_handler` swallows
+    // CTRL_C/CTRL_BREAK and returns TRUE, and Windows runs handlers last-in first-out: installing it
+    // after this one would run *before* `console_ctrl_handler`, mark the event handled and leave the
+    // flag unset, so Ctrl-C would neither shut the sidecar down nor reach the default action. The
+    // swallowing handler belongs to the helper broker child (`run_helper_broker`), which must
+    // outlive a stray console event; the sidecar converts that event into a clean shutdown instead.
     install_ctrl_handler();
-    // Second handler, registered after the local one on purpose: Windows runs handlers last-in
-    // first-out, so the shutdown flag is set before `stop` swallows the event. Without it a stray
-    // CTRL_C/CTRL_BREAK in a shared console would kill the server mid-job.
-    let _ = dsh_win_jobd::stop::install_ctrl_handler();
     while !shutdown.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -220,7 +222,15 @@ fn startup_failure(code: ExitCode, error: &str, message: &str) -> ExitCode {
     code
 }
 
-unsafe extern "system" fn console_ctrl_handler(_event: u32) -> sys::BOOL {
+/// Console control handler that turns Ctrl-C / Ctrl-Break into the clean shutdown below.
+///
+/// `TRUE` marks the two keyboard events handled so the default action cannot kill the sidecar mid
+/// transaction, and the wait loop then calls `begin_shutdown`. Every other event returns `FALSE` so
+/// console close, logoff and shutdown keep their default action instead of being swallowed.
+unsafe extern "system" fn console_ctrl_handler(event: u32) -> sys::BOOL {
+    if event != sys::CTRL_C_EVENT && event != sys::CTRL_BREAK_EVENT {
+        return sys::FALSE;
+    }
     if let Some(flag) = SHUTDOWN.get() {
         flag.store(true, Ordering::SeqCst);
     }

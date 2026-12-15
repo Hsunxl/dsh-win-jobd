@@ -521,9 +521,10 @@ pub fn request_shutdown(flag: &AtomicBool) {
 /// suppresses the default action (terminating the process). Every other event returns `FALSE`, so
 /// console close, logoff and shutdown still reach the default handler.
 ///
-/// One process may install several handlers and the most recently installed one runs first, so this
-/// can sit on top of a graceful-shutdown handler: a stray keyboard event is absorbed here while the
-/// shutdown path keeps seeing its own events.
+/// Handler order matters: Windows runs handlers last-in first-out and stops at the first `TRUE`, so a
+/// process that wants the event for itself must register *after* this one. The sidecar server does
+/// exactly that (its own handler sets the shutdown flag and is never installed behind a swallowing
+/// one); this handler is for processes that must simply survive, such as the helper broker child.
 unsafe extern "system" fn ignore_ctrl_handler(event: u32) -> sys::BOOL {
     if event == sys::CTRL_C_EVENT || event == sys::CTRL_BREAK_EVENT {
         sys::TRUE
@@ -536,8 +537,9 @@ unsafe extern "system" fn ignore_ctrl_handler(event: u32) -> sys::BOOL {
 ///
 /// Returns `false` when `SetConsoleCtrlHandler` rejects the handler (a process without a console
 /// still accepts a handler; the failure is reported instead of being hidden). Call it once during
-/// startup of any process that must survive a console control event aimed at its console: the
-/// sidecar itself and the helper broker child.
+/// startup of a process that must survive a console control event aimed at its console: the helper
+/// broker child. The `--serve` sidecar does not call it: its own handler turns Ctrl-C into the clean
+/// shutdown path, and a swallow handler registered on top of that would truncate the chain.
 pub fn install_ctrl_handler() -> bool {
     unsafe {
         sys::kernel32::SetConsoleCtrlHandler(Some(ignore_ctrl_handler), sys::TRUE) != sys::FALSE
