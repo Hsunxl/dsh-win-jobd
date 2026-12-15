@@ -26,19 +26,21 @@ use win_ffi::sys::{self, OwnedHandle};
 
 use crate::error::BrokerError;
 
-/// Measured consequence of `CREATE_NO_WINDOW`, kept next to the flags that cause it.
+/// Measured consequence of `CREATE_NO_WINDOW`, kept next to the flags a caller would have to add.
 ///
-/// Pipe mode needs a console (only a console-hosted process can receive `CTRL_BREAK_EVENT`), so the
-/// default flag set is `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT`.
-/// The side effect, measured on Windows 11 26300 (see `win-ffi/PROBES.md`): the console host
-/// (`conhost.exe`) is itself a member of the Job. Therefore
+/// [`default_creation_flags`] does **not** set `CREATE_NO_WINDOW`: pipe mode shares the sidecar
+/// console, because a private console swallows `CTRL_BREAK_EVENT` (see that function). The note
+/// therefore applies only if a caller opts in through [`spawn_with_flags`], for example
+/// `CREATE_NO_WINDOW | DETACHED_PROCESS`. With the flag enabled, measured on Windows 11 26300
+/// (see `win-ffi/PROBES.md`): the console host (`conhost.exe`) is itself a member of the Job.
+/// Therefore
 ///
 /// - `JobObjectBasicAccountingInformation.ActiveProcesses` counts it, and
 /// - `ActiveProcesses` reaches zero a variable delay after the root process exits.
 ///
-/// The disposer must poll for zero instead of treating the root exit as the tree exit. Callers that
-/// want a conhost-free Job can pass `DETACHED_PROCESS` through [`spawn_with_flags`].
-pub const CONHOST_IN_JOB_NOTE: &str = "CREATE_NO_WINDOW puts conhost.exe inside the Job: ActiveProcesses counts it and reaches zero after a variable delay, so poll for zero";
+/// The disposer polls for zero instead of treating the root exit as the tree exit, so the default
+/// flag set never depends on this note.
+pub const CONHOST_IN_JOB_NOTE: &str = "if CREATE_NO_WINDOW is enabled, conhost.exe joins the Job: ActiveProcesses counts it and reaches zero after a variable delay, so poll for zero (the default pipe flags do not set that flag)";
 
 /// One spawn request: the command, where it runs, and the Job it must be born into.
 ///
@@ -328,8 +330,16 @@ mod tests {
     }
 
     #[test]
-    fn conhost_note_states_the_measured_consequence() {
+    fn conhost_note_states_the_measured_consequence_and_its_opt_in_status() {
         assert!(CONHOST_IN_JOB_NOTE.contains("ActiveProcesses"));
         assert!(CONHOST_IN_JOB_NOTE.contains("poll for zero"));
+        // L1: the note must not read as if the default pipe flags set `CREATE_NO_WINDOW`.
+        assert!(CONHOST_IN_JOB_NOTE.contains("if CREATE_NO_WINDOW is enabled"));
+        assert!(CONHOST_IN_JOB_NOTE.contains("do not set that flag"));
+        assert_eq!(
+            default_creation_flags(JobMode::Pipe) & sys::CREATE_NO_WINDOW,
+            0,
+            "the note describes an opt-in flag, so the default must not set it"
+        );
     }
 }
