@@ -304,7 +304,11 @@ pub fn run_stop(
             event_kind: "uncertain".to_string(),
             event_payload_json: serde_json::json!({
                 "active_processes_after": active_after,
-                "fencing_token": stopping.fencing_token,
+                // The row this event belongs to bumps the token in the same transaction
+                // (`bump_fencing_token: true` adds exactly one), so the payload must advertise the
+                // post-bump value: a consumer that CASes with the pre-bump `stopping` token would
+                // be refused with `ERR_STALE_FENCING_TOKEN` for a row it just acted on.
+                "fencing_token": stopping.fencing_token + 1,
                 "cwd_norm_quarantined": true,
                 "reason": request.reason,
             })

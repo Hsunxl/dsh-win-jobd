@@ -2406,6 +2406,37 @@ mod verdict_tests {
     }
 
     #[test]
+    fn a_transition_bump_is_exactly_one_and_the_event_advertises_it() {
+        // L4: `stop.rs` writes `stopping.fencing_token + 1` into the `uncertain` payload, so the
+        // "a bump adds exactly one" rule is pinned here instead of being assumed.
+        let dir = temp_dir("transition-bump");
+        let registry = Registry::open_in(&dir).expect("registry");
+        let now = crate::unix_ms_now();
+        let inserted = insert(&registry, "job-u", now);
+        let applied = registry
+            .apply(Transition {
+                job_id: "job-u".to_string(),
+                expected_fencing_token: None,
+                bump_fencing_token: true,
+                state: JobState::Uncertain,
+                exit_code: None,
+                failure_class: None,
+                incident_receipt_path: None,
+                settle: false,
+                event_kind: "uncertain".to_string(),
+                event_payload_json: "{}".to_string(),
+                now_ms: now + 5,
+                allow_terminal: false,
+            })
+            .expect("transition");
+        assert_eq!(applied.fencing_token, inserted.fencing_token + 1);
+        let events = registry.events_since(0, 10).expect("events");
+        assert_eq!(events.last().unwrap().fencing_token, applied.fencing_token);
+        registry.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_stale_verdict_token_changes_nothing() {
         let dir = temp_dir("verdict-stale");
         let registry = Registry::open_in(&dir).expect("registry");
