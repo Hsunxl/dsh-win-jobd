@@ -38,6 +38,7 @@ double death, or proves quiescence. That is the gap this repo fills.
 | Launch/terminate fence | `crates/win-broker/src/fence.rs` (`LAUNCH_GATE`) | a spawn must not straddle `TerminateJobObject` |
 | Terminate proof | member pids from `JobObjectBasicProcessIdList`, opened `PROCESS_SYNCHRONIZE`, waited | `ActiveProcesses == 0` arrives before member `EPROCESS` rundown; IOCP is a hint, handles are proof |
 | Identity triple | `(pid, process_seq, creation_time)` verified before any signal/sweep | class 92 still answers `STATUS_SUCCESS` on a post-exit open handle, and pids are reused |
+| Exit-code custody | the spawn reply carries a process handle the helper duplicated into the caller | the helper drops its own handle when the reply is written, so a fast child would otherwise take the process object (and its exit code) with it |
 | Durable custody | SQLite WAL registry, `fencing_token`, lease rows (`crates/dsh-win-jobd/src/registry.rs`) | reconcile after a crash needs state that outlives the host |
 | Quota | 16 MiB log cap enforced while draining | a flooding job must not eat the disk |
 | ConPTY shape | `HPCON` passed **by value** (`cbSize=8`), `STARTF_USESTDHANDLES` with three NULL handles, no `CREATE_NEW_PROCESS_GROUP`/`CREATE_NO_WINDOW` | `&hpc` gives `0xC0000142`; missing null std handles gives a live shell writing to dead handles |
@@ -63,9 +64,9 @@ tools/                run-gates.mjs, gate-client.mjs (G1..G8), mock-sidecar.mjs
 
 ```powershell
 cd D:/A_Whats_DSH/dsh-win-jobd
-cargo test --workspace --offline          # 248 tests, ~40 s
+cargo test --workspace --offline          # 250 tests, ~40 s
 cargo build --release --offline           # target/release/dsh-win-jobd.exe
-node tools/run-gates.mjs --exe target/release/dsh-win-jobd.exe   # G1..G8, ~60 s
+node tools/run-gates.mjs --exe target/release/dsh-win-jobd.exe   # G1..G9, ~60 s
 cd packages/dsh-win-jobd; node --test     # 104 tests
 cd ../..; node scripts/privacy-audit.mjs  # must print 0 hits
 node scripts/check-upstream-redlines.mjs  # stop-work redlines vs the local upstream tree
@@ -84,8 +85,8 @@ Two traps worth remembering:
 
 - Repo: `https://github.com/Hsunxl/dsh-win-jobd` (public, `main`), local `D:/A_Whats_DSH/dsh-win-jobd`.
 - HEAD `cbbf8e0`; remote `main` identical; working tree clean.
-- Rust 248 passed / 0 failed; adapter 104 pass / 0 fail.
-- Release binary 1,199,616 B; G1–G8 8 pass / 0 fail on that binary.
+- Rust 250 passed / 0 failed; adapter 104 pass / 0 fail.
+- Release binary 1,201,664 B; G1–G9 9 pass / 0 fail on that binary.
 - Privacy: 0 hits in the tree (124 files), 0 hits in full history, 0 tracked build artefacts.
 - Wave history: `dd32600..39291d2` wave 1, `2ddc576..8930277` wave 2, `f4c07dc` rename + redlines +
   #9515 RFC, `eb95c0d` clean-build note, `cbbf8e0` `WinJobdRegistry` rename.
@@ -115,9 +116,13 @@ events:   input_required | watchdog_escalation | foreground_nudge | auto_renewed
 - `attach_events` is a replay tail; live push delivery of non-monitor events is not independently
   tested outside the gates.
 - Broker request/response reads have **no timeout**: a wedged helper stalls one spawn until it dies.
-- A fast child can **lose its exit code**: see `docs/FINDING_EXIT_CODE_OBSERVABILITY.md`. Confirmed on
-  `main`, not fixed; the daemon reports such a job `failed` with `exit_code: null` although the child
-  ran and exited 0. G1 passes only because the daemon usually wins the race.
+- **Fixed** in wave 3: a fast child used to lose its exit code (job settled `failed` with
+  `exit_code: null` although the child exited 0). The spawn reply now hands the caller a duplicated
+  process handle, so the code stays readable; `docs/FINDING_EXIT_CODE_OBSERVABILITY.md` records the
+  failure mode, the fix and the evidence (180/180 immediate-exit jobs, 2x50/50 concurrent ones). Gate
+  G9 keeps it fixed: 120 immediate exits must all report exit 0, and the gate fails 0/120 the moment
+  the handoff is disabled, because it launches the daemon with `DSH_JOBD_TEST_OPEN_DELAY_MS=120` so
+  the pid fallback always runs too late.
 - `broker_is_job_free()` is a self-check, not a guard: if the daemon itself runs inside a Job, the
   broker joins it and a child would sit in two jobs.
 - Every number above is from Windows 11 `10.0.26300.10251`, `x86_64-pc-windows-gnu`, release profile.
@@ -131,11 +136,9 @@ events:   input_required | watchdog_escalation | foreground_nudge | auto_renewed
 
 ## 10. Backlog (wave 3 candidates)
 
-0. **Fix the exit-code race first** (`docs/FINDING_EXIT_CODE_OBSERVABILITY.md`): it makes the daemon
-   report a successful job as failed, and it is the reason a broker timeout alone is unsafe today.
 1. Broker RPC timeout + auto-restart: bound `request_line` (today: indefinite), kill and respawn a
-   helper that misses the deadline, and prove it with a deliberately silent fake helper. Do this
-   *after* item 0: adding round-trip latency is what surfaced the race.
+   helper that misses the deadline, and prove it with a deliberately silent fake helper. The latency
+   this adds is safe now: the exit-code handoff no longer depends on how fast the caller reacts.
 2. WCT thread-id plumbing: sample `GetThreadId` for the tree (or let `win-probes` walk threads) so
    `wct_is_cycle` can actually become true; today the whole rule is dead weight at runtime.
 3. Job-nesting guard: refuse to serve (or warn loudly) when the daemon itself is inside a Job, and

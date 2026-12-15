@@ -24,7 +24,7 @@ Cordis composition (`disabled: true` + `insert`); zero edits to DSH core or `dsh
 | W1 | `packages/dsh-win-jobd` | `JobRegistry` subclass over the pipe + upstream issue draft |
 | W2 | hardening + P1-B | 8 live gates on Win11 real processes, broker in serve, winsqlite3 System32 pin |
 
-## Acceptance gates (G1-G8, real Win11 processes)
+## Acceptance gates (G1-G9, real Win11 processes)
 
 1. `G1_50_CONCURRENT_EOF` — 50 parallel short `git status` + 2 long jobs, 50/50 exit 0, no EOF hang.
 2. `G2_CRASH_RECONCILE_STOP` — kill the client, reattach, `reconcile` matches `process_seq`, `stop_job` reaches `ActiveProcesses == 0`.
@@ -90,7 +90,7 @@ the Job. Inheritance stays off, and the pseudo console is not combined with `PAR
 | Monitor | `monitor_job` wakes on a condvar push: measured 0.90-1.04 ms, G8 watches it beat a competing reader |
 | Adapter | `monitor()`, `writeStdin()`, `applyWatchdogVerdict()`, `watchdogReviewer`; spawns with `windowsHide`, never `detached` |
 
-## Eight gates on the release binary
+## Nine gates on the release binary
 
 `node tools/run-gates.mjs --exe target/release/dsh-win-jobd.exe` on Windows `10.0.26300.10251`:
 
@@ -104,8 +104,18 @@ the Job. Inheritance stays off, and the pseudo console is not combined with `PAR
 | G6_QUIET_CPU_AUTO_RENEW | PASS 1.9 s | `max_token=6`, `working>suspected_stall>completed` |
 | G7_STALL_WATCHDOG_FENCING_CAS | PASS 1.7 s | stale verdict `-32009`, valid terminate sets `watchdog_terminated` |
 | G8_LIVELOCK_AND_PUSH_MONITOR | PASS 2.5 s | Drain3 livelock escalated, monitor won by 1 ms |
+| G9_EXIT_CODE_CUSTODY | PASS 2.6 s | 2x60 immediate exits, 120/120 exit 0 from the handed handle (fails 0/120 with the handoff disabled) |
 
-Test totals on this tree: 248 Rust (`RUST_TEST_THREADS=2`, see `.cargo/config.toml`), 104 Node.
+Test totals on this tree: 250 Rust (`RUST_TEST_THREADS=2`, see `.cargo/config.toml`), 104 Node.
+
+Wave 3 (in progress). The first item was a real defect found while adding a broker RPC timeout: a
+child that exits before the daemon can open its pid lost its exit code, and the job settled `failed`
+with `exit_code: null` although the child exited 0. The spawn reply now carries a process handle the
+helper duplicated into the caller, which closes the race; `docs/FINDING_EXIT_CODE_OBSERVABILITY.md`
+has the failure mode, the fix and the evidence. Gate G9 (`G9_EXIT_CODE_CUSTODY`) guards it: it sets
+`DSH_JOBD_TEST_OPEN_DELAY_MS=120` so the daemon's pid fallback always runs after a fast child exits —
+120/120 pass with the handoff, 0/120 without it. Next: the broker RPC timeout itself, and the rest of
+the known-limitation list below.
 
 ## Known limitations (measured, not assumed)
 

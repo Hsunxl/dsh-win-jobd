@@ -77,6 +77,7 @@ impl Backend for WindowsBackend {
                     pid: spawned.pid,
                     identity: spawned.identity,
                     job: spawned.job,
+                    process: Some(spawned.process),
                     stdout: Some(spawned.output),
                     stderr: None,
                     conpty_input: Some(spawned.input),
@@ -196,17 +197,18 @@ fn spawn_pipe_through_broker(spec: SpawnSpec, job: JobObject) -> Result<SpawnedC
         ],
         flags: win_broker::default_creation_flags(JobMode::Pipe),
     };
-    let reply = with_broker(|client| client.spawn_pipe(request));
+    let spawned = with_broker(|client| client.spawn_pipe(request));
     // The child owns its ends now, and the handoff duplicates are gone either way.
     drop(stdin_read);
     drop(stdin_write);
     drop(stdout_write);
     drop(stderr_write);
-    let reply = reply?;
+    let spawned = spawned?;
+    let reply = &spawned.reply;
     if !reply.ok {
-        return Err(reply
-            .error
-            .unwrap_or_else(|| format!("helper broker rejected the spawn (error {})", reply.last_error)));
+        return Err(reply.error.clone().unwrap_or_else(|| {
+            format!("helper broker rejected the spawn (error {})", reply.last_error)
+        }));
     }
     let identity = ProcessIdentity {
         pid: reply.pid,
@@ -225,6 +227,7 @@ fn spawn_pipe_through_broker(spec: SpawnSpec, job: JobObject) -> Result<SpawnedC
         pid: reply.pid,
         identity,
         job,
+        process: spawned.process,
         stdout: Some(stdout_read),
         stderr: Some(stderr_read),
         conpty_input: None,
@@ -246,6 +249,7 @@ fn spawn_pipe_in_process(spec: SpawnSpec, job: JobObject) -> Result<SpawnedChild
         pid: spawned.pid,
         identity: spawned.identity,
         job: spawned.job,
+        process: Some(spawned.process),
         stdout: Some(spawned.stdout),
         stderr: Some(spawned.stderr),
         conpty_input: None,

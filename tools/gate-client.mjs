@@ -46,6 +46,7 @@ export const GATES = [
   'G6_QUIET_CPU_AUTO_RENEW',
   'G7_STALL_WATCHDOG_FENCING_CAS',
   'G8_LIVELOCK_AND_PUSH_MONITOR',
+  'G9_EXIT_CODE_CUSTODY',
 ];
 /**
  * Per-gate start-up flags, exactly as docs/WAVE2_CONTRACT.md section 4 spells them.
@@ -60,6 +61,17 @@ export const GATE_LAUNCH_ARGS = {
   G8_LIVELOCK_AND_PUSH_MONITOR: ['--probe-interval-ms', '150'],
 };
 
+/**
+ * Extra environment for gates that have to force a timing window instead of waiting for it.
+ *
+ * G9 sets `DSH_JOBD_TEST_OPEN_DELAY_MS` so the daemon's pid fallback runs after a fast child has
+ * already gone: without the handed-over process handle that is exactly the failure mode recorded in
+ * `docs/FINDING_EXIT_CODE_OBSERVABILITY.md`.
+ */
+export const GATE_ENV = {
+  G9_EXIT_CODE_CUSTODY: { DSH_JOBD_TEST_OPEN_DELAY_MS: '120' },
+};
+
 export const GATE_BUDGET_MS = {
   G1_50_CONCURRENT_EOF_BROKER: 120000,
   G2_CRASH_RECONCILE_STOP: 120000,
@@ -69,6 +81,7 @@ export const GATE_BUDGET_MS = {
   G6_QUIET_CPU_AUTO_RENEW: 90000,
   G7_STALL_WATCHDOG_FENCING_CAS: 120000,
   G8_LIVELOCK_AND_PUSH_MONITOR: 150000,
+  G9_EXIT_CODE_CUSTODY: 120000,
 };
 
 // ---------------------------------------------------------------- errors ---
@@ -1600,6 +1613,71 @@ async function gateG8(ctx) {
   return resultOf(checks, 'spam=' + spamId + ' monitor=' + String(wakeLatencyMs) + 'ms', samples);
 }
 
+/**
+ * G9: a child that exits immediately still reports its exit code.
+ *
+ * The helper used to drop its process handle as soon as the spawn reply was written, so a child that
+ * exited first took the process object with it: `OpenProcess` by pid then failed with
+ * `ERROR_INVALID_PARAMETER` and the job settled `failed` with `exit_code: null` although it had
+ * exited 0 (`docs/FINDING_EXIT_CODE_OBSERVABILITY.md`). The reply now carries a handle duplicated
+ * into the caller, so two waves of sixty immediate exits must every one land as `completed`/0.
+ */
+async function gateG9(ctx) {
+  const checks = [];
+  const samples = [];
+  const cwd = path.join(ctx.tmpRoot, 'g9-cwd');
+  fs.mkdirSync(cwd, { recursive: true });
+  const waves = 2;
+  const perWave = 60;
+  const total = waves * perWave;
+  const bad = [];
+  let exit0Total = 0;
+  for (let wave = 0; wave < waves; wave += 1) {
+    const started = await Promise.all(Array.from({ length: perWave }, async (_unused, index) => {
+      try {
+        const job = await ctx.client.startJob(jobParams(ctx, {
+          command: 'cmd /c exit 0',
+          cwd,
+          done_condition: 'process.exit==0',
+          log_path: path.join(ctx.logsDir, 'g9-w' + wave + '-' + index + '.log'),
+          lease_ms: 60000,
+          output_bytes_cap: 65536,
+        }), { timeoutMs: 25000 });
+        return { ok: true, job };
+      } catch (err) {
+        return { ok: false, error: describeError(err) };
+      }
+    }));
+    const accepted = started.filter((s) => s.ok);
+    const rejected = started.filter((s) => !s.ok);
+    if (rejected.length !== 0) {
+      bad.push({ wave, stage: 'start', errors: rejected.slice(0, 3).map((s) => s.error) });
+    }
+    const deadline = Date.now() + 40000;
+    const drains = await Promise.all(accepted.map((s) => drainJob(ctx, s.job.job_id, deadline)));
+    const settled = drains.filter((d) => d.state !== null).length;
+    const exit0 = drains.filter((d) => d.state === 'completed' && d.exit_code === 0).length;
+    exit0Total += exit0;
+    if (exit0 !== perWave || settled !== perWave) {
+      bad.push({
+        wave,
+        stage: 'settle',
+        settled,
+        exit0,
+        sample: drains
+          .filter((d) => !(d.state === 'completed' && d.exit_code === 0))
+          .slice(0, 3)
+          .map((d) => ({ state: d.state, exit_code: d.exit_code, reads: d.reads, error: d.error })),
+      });
+    }
+    samples.push({ step: 'wave', wave, accepted: accepted.length, settled, exit0 });
+  }
+  pushCheck(checks, 'every_immediate_exit_reported_zero', exit0Total === total, exit0Total + '/' + total + ' exit 0');
+  pushCheck(checks, 'no_job_lost_its_exit_code', bad.length === 0,
+    bad.length === 0 ? 'no rejected starts, no unattributed exits' : bad.slice(0, 3));
+  return resultOf(checks, exit0Total + '/' + total + ' immediate exits reported exit 0', samples);
+}
+
 const IMPLS = {
   G1_50_CONCURRENT_EOF_BROKER: gateG1,
   G2_CRASH_RECONCILE_STOP: gateG2,
@@ -1609,6 +1687,7 @@ const IMPLS = {
   G6_QUIET_CPU_AUTO_RENEW: gateG6,
   G7_STALL_WATCHDOG_FENCING_CAS: gateG7,
   G8_LIVELOCK_AND_PUSH_MONITOR: gateG8,
+  G9_EXIT_CODE_CUSTODY: gateG9,
 };
 
 /** Keep the temp root out of the report so the harness output carries no user path. */
@@ -1666,6 +1745,7 @@ export async function runGate(name, opts = {}) {
       startupTimeoutMs: opts.startupTimeoutMs,
       logLevel: opts.logLevel,
       extraArgs: GATE_LAUNCH_ARGS[name],
+      env: GATE_ENV[name],
       clientName: 'dsh-gates/' + name,
     });
     handle = opened.handle;

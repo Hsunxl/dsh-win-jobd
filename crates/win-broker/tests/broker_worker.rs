@@ -21,6 +21,7 @@ fn fake_reply() -> BrokerReply {
         error: None,
         process_seq: Some(7),
         creation_time_100ns: Some(11),
+        process_handle: None,
     }
 }
 

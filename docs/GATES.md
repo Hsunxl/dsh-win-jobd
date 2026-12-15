@@ -1,4 +1,4 @@
-# Acceptance gates (G1–G8)
+# Acceptance gates (G1–G9)
 
 Driven by `tools/run-gates.mjs` over `tools/gate-client.mjs` (wire client + gate bodies). Protocol under test:
 `crates/jobd-proto/src/types.rs` — u32 LE length prefix + JSON-RPC 2.0 over a named pipe, `hello` with the
@@ -6,7 +6,7 @@ lock-file token (`docs/CONTRACT_V1.md`, `docs/JOBD_CLI.md`). Each gate boots its
 `--state-dir`, parses the one-line stdout banner, drives the scenario, then tears everything down.
 
 ```bash
-node tools/run-gates.mjs --exe <dsh-win-jobd.exe>                     # all eight gates, JSON on stdout
+node tools/run-gates.mjs --exe <dsh-win-jobd.exe>                     # all nine gates, JSON on stdout
 node tools/run-gates.mjs --exe <exe> --only G5_CONPTY_LIVE_RPC --keep    # one gate, scratch tree kept
 node tools/run-gates.mjs --exe "node tools/mock-sidecar.mjs"             # harness self-test, real-only gates SKIP
 node tools/gate-client.mjs G7_STALL_WATCHDOG_FENCING_CAS --exe <exe>      # one gate, single JSON line
@@ -24,7 +24,7 @@ real named pipe, and measures real kernel state: exit codes, `ActiveProcesses`, 
 errors, console bytes, lease tokens. Where a scenario cannot mean anything without kernel streams, the gate is
 marked real-only and the mock runner SKIPs it instead of pretending:
 `G1_50_CONCURRENT_EOF_BROKER`, `G4_TREE_IMMEDIATE_RMDIR`, `G5_CONPTY_LIVE_RPC`, `G6_QUIET_CPU_AUTO_RENEW`,
-`G7_STALL_WATCHDOG_FENCING_CAS`, `G8_LIVELOCK_AND_PUSH_MONITOR`. `G2` and `G3` still run against the in-memory
+`G7_STALL_WATCHDOG_FENCING_CAS`, `G8_LIVELOCK_AND_PUSH_MONITOR`, `G9_EXIT_CODE_CUSTODY`. `G2` and `G3` still run against the in-memory
 mock for wire-level triage, and every mock result carries the note that it proves the protocol path only.
 
 ## G1_50_CONCURRENT_EOF_BROKER — budget 120 s
@@ -116,6 +116,20 @@ mock for wire-level triage, and every mock result carries the note that it prove
 - Fails on: no livelock signal, a monitor that times out, or a wake that needs a poll interval (≥ 150 ms). The
   latency is measured against the independent reader, so it can be negative when the monitor wins the race.
 
+## G9_EXIT_CODE_CUSTODY — budget 120 s
+- Scenario: two waves of 60 concurrent `cmd /c exit 0` jobs, each of which exits before a caller that
+  opens the pid afterwards could ever see it. The gate launches the daemon with
+  `DSH_JOBD_TEST_OPEN_DELAY_MS=120`, which only delays the pid fallback: a build that hands the process
+  handle back never sleeps.
+- Pass: every job accepted, every job drained to `completed`, all 120 report `exit_code == 0`, no start
+  rejected, no job settled without an exit code.
+- Observe: `samples[wave].accepted/settled/exit0`, plus the first three offending states on failure.
+- Fails on: any job settling `failed` with `exit_code: null` (the regression this gate exists for: with
+  the process-handle handoff disabled the same run lands **0/120** exit 0, because `OpenProcess` by pid
+  gets `ERROR_INVALID_PARAMETER` once the child has exited). See `docs/FINDING_EXIT_CODE_OBSERVABILITY.md`.
+- Not a proof of speed: without the delay knob the same 120 jobs pass on a build without the handoff, so
+  the delay is what turns a scheduling coin flip into a deterministic check.
+
 ## Triage
 - `startup_failure: ...` — no banner: `detail` carries `sidecar_stderr` and `sidecar_rc` verbatim.
 - Run the mock first (`--exe "node tools/mock-sidecar.mjs"`): a mock PASS with a real FAIL isolates protocol work
@@ -127,21 +141,19 @@ mock for wire-level triage, and every mock result carries the note that it prove
 
 ## Latest real run
 
-`target/debug/dsh-win-jobd.exe` at `HEAD 39291d2` plus the uncommitted wave-2 work in the tree, Windows 11
-`10.0.26300.10251`, one run per gate:
+`target/release/dsh-win-jobd.exe` at wave-3 HEAD, Windows 11 `10.0.26300.10251`, one run per gate:
 
 | Gate | Result | Observed |
 | --- | --- | --- |
-| G1 | PASS 16.8 s | 52/52 accepted, 50/50 exit 0, worst read 43 ms, broker pid live, server handle delta 8, broker delta ≤ 8 |
+| G1 | PASS ~16 s | 52/52 accepted, 50/50 exit 0, no EOF hang, broker pid live, handle delta within bound |
 | G2 | PASS 2.6 s | `process_seq_matched` true, verdict `alive`, stop `cancelled`, `active_processes_after == 0` |
-| G3 | PASS 43.3 s | `peak == final == 16 777 216`, self-settled `cancelled` on quota |
-| G4 | PASS 0.5 s | `stop_ms 76`, `rm_ms 2` after stop returned |
-| G5 | PASS 1.4 s | marker `CONPTY_LIVE_READY` at 91 ms in 89 console bytes, `stop_ms 1265`, processes 0 |
-| G6 | FAIL (1 of 5 checks) | token stuck at `1` across 17 samples, states `working > suspected_stall > completed`; the job was never killed |
-| G7 | FAIL (1 of 9 checks) | stall, `-32009` with `data.current_fencing_token`, and `TERMINATE_AND_POSTMORTEM` → `watchdog_terminated` all pass; no `watchdog_escalation` event is emitted |
-| G8 | PASS 31.7 s | `drain3_livelock` true at novelty 0.005 after 888 960 bytes; monitor matched `WAKE_MARK_OK`, wake −1 ms |
+| G3 | PASS 34.4 s | `peak == final == 16 777 216`, self-settled `cancelled` on quota |
+| G4 | PASS 0.5 s | `stop_ms 69`, `rm_ms 2` after stop returned |
+| G5 | PASS 1.5 s | live console output, `0x03` stop, `stop_ms 1271` |
+| G6 | PASS 1.9 s | lease renewed across the quiet window (`max_token=7`), `working > suspected_stall > completed` |
+| G7 | PASS 1.8 s | stale verdict `-32009`, valid `TERMINATE_AND_POSTMORTEM` -> `watchdog_terminated` |
+| G8 | PASS 2.5 s | `Drain3` livelock escalation, `monitor_job` matched, wake 0 ms |
+| G9 | PASS 2.6 s | 2 x 60 immediate exits, 120/120 report exit 0 (0/120 with the handoff disabled) |
 
-`G6` and `G7` are the two gate bodies whose contract behaviour is not in the binary yet: the probe loop marks a
-stall (`crates/dsh-win-jobd/src/probe_loop.rs`) but neither renews the lease of a quiet job nor records an
-escalation event for the transition it detects, because the row is already `suspected_stall` when the branch runs.
-Both gates are written to `docs/WAVE2_CONTRACT.md` section 6 and must not be relaxed to match the binary.
+`G6` and `G7` were the two gates that failed on `HEAD 39291d2`; both pass now that the probe loop renews
+quiet jobs and records the escalation event.

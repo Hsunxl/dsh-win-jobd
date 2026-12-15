@@ -170,12 +170,25 @@ pub fn start_job(
     if let Some(console) = child.conpty_console.take() {
         runtime.set_conpty_console(console);
     }
-    // A query-only handle keeps the exit code readable after the stdout pipe reaches EOF.
-    if let Ok(process) = win_ffi::process::open_process(
-        win_ffi::sys::PROCESS_QUERY_LIMITED_INFORMATION,
-        root_pid,
-    ) {
-        runtime.set_process_handle(process);
+    // Prefer the handle the broker handed back: it was duplicated before the helper released its
+    // own, so a child that already exited still reports its code. Opening the pid is only a
+    // fallback for ConPTY and for helpers that predate the handoff.
+    match child.process.take() {
+        Some(process) => runtime.set_process_handle(process),
+        None => {
+            // Test-only knob: the exit-code race needs the caller to be slower than the child.
+            // Nothing sets it in production; G9 sets it so that a regression back to "open the pid
+            // after the fact" fails deterministically instead of flaking on a fast machine.
+            if let Some(delay_ms) = test_open_delay_ms() {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            if let Ok(process) = win_ffi::process::open_process(
+                win_ffi::sys::PROCESS_QUERY_LIMITED_INFORMATION,
+                root_pid,
+            ) {
+                runtime.set_process_handle(process);
+            }
+        }
     }
     session.insert_runtime(Arc::clone(&runtime));
 
@@ -356,6 +369,16 @@ fn settle_gone(session: &Arc<Session>, row: &crate::registry::JobRow, seq_mismat
     if let Some(runtime) = session.remove_runtime(&row.job_id) {
         session.hub().unregister(runtime.notification_key);
     }
+}
+
+/// Test-only delay before the pid fallback opens the root process.
+///
+/// Reads `DSH_JOBD_TEST_OPEN_DELAY_MS`, which only the exit-code gate sets. A build that hands the
+/// process handle back never reaches this code.
+fn test_open_delay_ms() -> Option<u64> {
+    std::env::var("DSH_JOBD_TEST_OPEN_DELAY_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
 }
 
 /// Settle the pre-spawn row after a failed spawn or a failed state transition.

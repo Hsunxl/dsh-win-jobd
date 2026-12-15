@@ -28,6 +28,8 @@ pub struct SpawnedProcess {
     pub pid: u32,
     pub identity: win_ffi::process::ProcessIdentity,
     pub job: win_ffi::job::JobObject,
+    /// Handle to the child, so the exit code survives a child that exits immediately.
+    pub process: win_ffi::sys::OwnedHandle,
     pub stdout: win_ffi::sys::OwnedHandle,
     pub stderr: win_ffi::sys::OwnedHandle,
 }
@@ -50,6 +52,10 @@ pub fn run_broker_worker(
     requests: impl std::io::BufRead + Send,
     replies: impl std::io::Write + Send,
 ) -> Result<(), BrokerError>;
+
+/// Spawn reply: the helper duplicates the child into the caller's handle table before dropping its
+/// own, and returns that caller-side value as `BrokerReply.process_handle`.
+pub struct PipeSpawned { pub reply: BrokerReply, pub process: Option<win_ffi::sys::OwnedHandle> }
 ```
 
 ## win_probes (W2 owns)

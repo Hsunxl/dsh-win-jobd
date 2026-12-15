@@ -1,8 +1,8 @@
 # Finding: a fast child can lose its exit code
 
-Status: confirmed on `main` (`6d98c71`), not fixed. Found while adding a broker RPC timeout; the
-timeout change was reverted because it widened the window enough to make this visible, and the gate
-then failed. The race exists without the timeout too — it is a scheduling coin flip.
+Status: **fixed**. Found on `main` (`6d98c71`) while adding a broker RPC timeout; that change was
+reverted then because it widened the window enough to make the gate fail. The fix is the handoff
+described under "Recommended fix" below, implemented as written.
 
 ## Symptom
 
@@ -70,3 +70,27 @@ direction:
 - G1 stays green, and the burst becomes insensitive to how fast the child exits: include at least a
   few jobs that exit immediately (`cmd /c exit 0`) so the race cannot hide behind `git status`'s
   runtime.
+
+## What was done
+
+- `BrokerReply` gained `process_handle`; the helper duplicates the child into the owner's handle table
+  (`hand_process_to_owner`: `PROCESS_DUP_HANDLE` + `DUPLICATE_SAME_ACCESS`) *before* its own handle is
+  dropped, and returns the caller-side value.
+- `BrokerClient::spawn_pipe` returns `PipeSpawned { reply, process }`, adopting that value as its own;
+  `SpawnedProcess` and `SpawnedConpty` carry `process: OwnedHandle`, `SpawnedChild.process` carries it to
+  the daemon.
+- `lifecycle.rs` prefers the handed handle; `open_process(pid)` remains only as a fallback for a helper
+  that predates the field. `DSH_JOBD_TEST_OPEN_DELAY_MS` delays *only* that fallback so a regression back
+  to opening the pid fails deterministically instead of flaking.
+- New regression test `a_child_that_exits_immediately_still_reports_its_exit_code` (40 rounds of
+  `cmd.exe /c exit 0` through the real helper, code read off the handed handle) and new gate
+  `G9_EXIT_CODE_CUSTODY` (2 x 60 immediate exits).
+
+## Verification
+
+- Rust unit/integration: 40/40 rounds read exit 0 from the handed handle; workspace 250 passed / 0 failed.
+- 3 x 60 immediate-exit jobs through a real `--serve` daemon: **180/180 exit 0**, no stderr diagnostics.
+- 2 x 50 concurrent `git status` jobs (the shape that failed before): **50/50 and 50/50 exit 0**.
+- Negative control: with the handoff disabled and `DSH_JOBD_TEST_OPEN_DELAY_MS=120`, G9 lands **0/120**
+  exit 0 and FAILs, which is the pre-fix failure reproduced on demand.
+- Gates: 9/9 PASS; adapter: 104 pass.

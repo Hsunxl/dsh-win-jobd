@@ -37,6 +37,11 @@ pub struct SpawnedChild {
     pub identity: ProcessIdentity,
     /// The job the broker created the process inside.
     pub job: JobObject,
+    /// Query handle to the root process, handed over at spawn time.
+    ///
+    /// Kept because the pid alone is not durable: a child that exits before anyone opens the pid
+    /// leaves no process object to query, and its exit code is then unobtainable.
+    pub process: Option<OwnedHandle>,
     /// stdout reader end.
     pub stdout: Option<OwnedHandle>,
     /// stderr reader end; None when the broker merged it into stdout.

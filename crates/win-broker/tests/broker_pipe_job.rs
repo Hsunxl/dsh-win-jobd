@@ -13,11 +13,11 @@ mod common;
 use std::time::{Duration, Instant};
 
 use jobd_proto::JobMode;
-use win_broker::broker::{BrokerClient, PipeSpawn};
+use win_broker::broker::{BrokerClient, PipeSpawn, PipeSpawned};
 use win_broker::{default_creation_flags, managed_job};
 use win_ffi::job::JobObject;
 use win_ffi::pipe::{create_pipe, read, IoStatus};
-use win_ffi::process::{exit_code, open_process};
+use win_ffi::process::exit_code;
 use win_ffi::sys::{self, OwnedHandle};
 
 /// How long the helper child sleeps before exiting, long enough to be observed.
@@ -40,7 +40,7 @@ fn a_pipe_job_through_the_broker_joins_its_job_and_reaches_the_caller() {
     let (stdout_read, stdout_write) = create_pipe(0, false).expect("stdout pipe");
     let (stderr_read, stderr_write) = create_pipe(0, false).expect("stderr pipe");
     let command = sleeper_command();
-    let reply = client
+    let PipeSpawned { reply, process } = client
         .spawn_pipe(PipeSpawn {
             command: &command,
             cwd: &cwd,
@@ -70,9 +70,8 @@ fn a_pipe_job_through_the_broker_joins_its_job_and_reaches_the_caller() {
         reply.pid
     );
 
-    // Keep a query handle on the root: after it exits the pid is gone, this handle is not.
-    let process =
-        open_process(sys::PROCESS_QUERY_LIMITED_INFORMATION, reply.pid).expect("open the child");
+    // The handle the helper handed back: after the child exits the pid is gone, this handle is not.
+    let process = process.expect("the helper must hand the process handle back");
     assert!(
         job.is_in_job(process.handle()).expect("membership"),
         "the child must be a Job member"
@@ -158,4 +157,56 @@ fn drain(handle: &OwnedHandle) -> String {
         }
     }
     String::from_utf8_lossy(&bytes).into_owned()
+}
+/// Regression: a child that exits before the caller would open its pid must still report its code.
+///
+/// The helper used to drop its process handle once the reply was written, so a fast child took the
+/// process object with it and a later `OpenProcess` by pid failed with
+/// `ERROR_INVALID_PARAMETER`; the job then settled `failed` with no exit code although it exited 0
+/// (`docs/FINDING_EXIT_CODE_OBSERVABILITY.md`). The helper now duplicates a handle into this process
+/// before that drop, and this test asks for it forty times in a row with a child that exits at once.
+#[test]
+fn a_child_that_exits_immediately_still_reports_its_exit_code() {
+    let mut client = BrokerClient::start(common::worker_spec()).expect("start the helper broker");
+    let job = managed_job().expect("managed job");
+    let cwd = std::env::temp_dir();
+    for round in 0..40 {
+        let (stdin_read, stdin_write) = create_pipe(0, false).expect("stdin pipe");
+        let (stdout_read, stdout_write) = create_pipe(0, false).expect("stdout pipe");
+        let (stderr_read, stderr_write) = create_pipe(0, false).expect("stderr pipe");
+        let spawned = client
+            .spawn_pipe(PipeSpawn {
+                command: "cmd.exe /c exit 0",
+                cwd: &cwd,
+                env: &[],
+                job: job.handle(),
+                stdio: [
+                    stdin_read.handle(),
+                    stdout_write.handle(),
+                    stderr_write.handle(),
+                ],
+                flags: default_creation_flags(JobMode::Pipe),
+            })
+            .expect("spawn through the broker");
+        assert!(spawned.reply.ok, "round {round}: {:?}", spawned.reply);
+        let process = match spawned.process {
+            Some(process) => process,
+            None => panic!("round {round}: the helper handed no process handle back"),
+        };
+        // The child owns its ends; keeping one here would also hide the EOF this test drains.
+        drop((stdin_read, stdin_write, stdout_write, stderr_write));
+        let deadline = Instant::now() + Duration::from_millis(10_000);
+        let mut code = sys::STILL_ACTIVE;
+        while Instant::now() < deadline {
+            code = exit_code(process.handle()).expect("read the handed handle");
+            if code != sys::STILL_ACTIVE {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(code, 0, "round {round}: the handed handle must report exit 0");
+        let _ = drain(&stdout_read);
+        let _ = drain(&stderr_read);
+    }
+    assert!(client.is_alive(), "the helper must survive the burst");
 }

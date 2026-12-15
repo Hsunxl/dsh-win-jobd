@@ -36,7 +36,7 @@ scripts/
   privacy-audit.mjs              tracked-tree privacy scan (0 hits required)
   check-upstream-redlines.mjs    scans a local deepseek-harness checkout for 4 stop-work redlines
 tools/
-  run-gates.mjs                  eight real-Win11-process acceptance gates (G1–G8)
+  run-gates.mjs                  nine real-Win11-process acceptance gates (G1–G9)
   gate-client.mjs / mock-sidecar.mjs
 docs/
   ARCHITECTURE.md, CONTRACT_V1.md, GATES.md, JOBD_CLI.md, UPSTREAM_DISCUSSION_9515_RFC.md, ...
@@ -94,10 +94,13 @@ See `packages/dsh-win-jobd/README.md` for the adapter contract and error project
 
 ## Measured results (Windows 11 `10.0.26300.10251`, release binary)
 
-- Rust tests: **248 passed / 0 failed** (`cargo test --workspace --offline`)
+- Rust tests: **250 passed / 0 failed** (`cargo test --workspace --offline`)
 - Adapter Node tests: **104 passed / 0 failed**
 - Privacy audit: **0 hits** across tracked files; commit authors neutral
-- Acceptance gates (`node tools/run-gates.mjs --exe target/release/dsh-win-jobd.exe`): **8/8 PASS**
+- Acceptance gates (`node tools/run-gates.mjs --exe target/release/dsh-win-jobd.exe`): **9/9 PASS**
+- Exit-code custody: the spawn reply hands the caller a duplicated process handle, so a child that
+  exits before its pid could be opened still reports its code. Verified with 180/180 immediate-exit
+  jobs and 2x50/50 concurrent `git status` jobs (`docs/FINDING_EXIT_CODE_OBSERVABILITY.md`).
 
 | Gate | Result | Observed |
 | --- | --- | --- |
@@ -109,6 +112,7 @@ See `packages/dsh-win-jobd/README.md` for the adapter contract and error project
 | `G6_QUIET_CPU_AUTO_RENEW` | PASS 1.9 s | silent CPU worker renewed lease (token 6), completed — proves R8 |
 | `G7_STALL_WATCHDOG_FENCING_CAS` | PASS 1.5 s | stale verdict `-32009`; valid `TERMINATE_AND_POSTMORTEM` sets `watchdog_terminated` |
 | `G8_LIVELOCK_AND_PUSH_MONITOR` | PASS 2.6 s | `Drain3` livelock escalation; `monitor_job` regex wakeup < 5 ms |
+| `G9_EXIT_CODE_CUSTODY` | PASS 2.6 s | 2 × 60 immediate exits, 120/120 report exit 0 from the handed process handle |
 
 ## Upstream positioning
 

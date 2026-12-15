@@ -64,10 +64,13 @@ fn a_conpty_child_joins_the_job_and_the_console_closes_on_its_own_thread() {
         pid,
         identity,
         job,
+        process: handed,
         console,
         input,
         output,
     } = spawn_conpty(request, ConsoleSize::new(80, 25)).expect("conpty spawn");
+    // The spawn hands a handle back, so the exit code survives a child that exits immediately.
+    assert!(handed.handle().raw() != 0, "the conpty spawn must hand its process handle over");
 
     assert_eq!(pid, identity.pid);
     assert!(identity.process_seq > 0, "process sequence number");

@@ -42,6 +42,8 @@ pub struct SpawnedConpty {
     pub identity: ProcessIdentity,
     /// The Job the child joined atomically.
     pub job: win_ffi::job::JobObject,
+    /// Handle to the child, so the exit code stays readable after a fast exit.
+    pub process: OwnedHandle,
     /// The pseudo console; hand it to [`close_conpty_on_thread`] at teardown.
     pub console: PseudoConsole,
     /// Host write end: bytes written here become console input.
@@ -115,12 +117,13 @@ pub fn spawn_conpty(req: SpawnRequest, size: ConsoleSize) -> Result<SpawnedConpt
     let child = spawn_with_attributes(&options)?;
     let pid = child.pid;
     let identity = identity_from_handle(child.process_handle(), pid)?;
-    drop(child);
+    let process = child.take_process();
 
     Ok(SpawnedConpty {
         pid,
         identity,
         job: req.job,
+        process,
         console,
         input: host_input,
         output: host_output,

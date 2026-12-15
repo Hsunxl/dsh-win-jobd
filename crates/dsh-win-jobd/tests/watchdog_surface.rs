@@ -77,6 +77,8 @@ impl Backend for ScriptedBackend {
                 creation_time_100ns: 1,
             },
             job,
+            // A scripted job has no real process, so no handle can be handed over.
+            process: None,
             stdout: None,
             stderr: None,
             conpty_input: stdin,

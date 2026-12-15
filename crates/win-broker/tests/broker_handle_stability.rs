@@ -73,7 +73,7 @@ fn run_cycle(client: &mut BrokerClient, cwd: &Path) {
     let (stdout_read, stdout_write) = create_pipe(0, false).expect("stdout pipe");
     let (stderr_read, stderr_write) = create_pipe(0, false).expect("stderr pipe");
 
-    let reply = client
+    let spawned = client
         .spawn_pipe(PipeSpawn {
             command: "cmd.exe /c exit 0",
             cwd,
@@ -87,7 +87,15 @@ fn run_cycle(client: &mut BrokerClient, cwd: &Path) {
             flags: default_creation_flags(JobMode::Pipe),
         })
         .expect("spawn through the broker");
-    assert!(reply.ok, "the helper refused the spawn: {reply:?}");
+    assert!(
+        spawned.reply.ok,
+        "the helper refused the spawn: {:?}",
+        spawned.reply
+    );
+    // Dropped with the cycle: the handle count assertions below must stay net zero.
+    let handed = spawned.process;
+    assert!(handed.is_some(), "the helper must hand the process handle back");
+    drop(handed);
 
     // The child owns its ends; the caller must not keep one, or the readers never see EOF.
     drop(stdin_read);

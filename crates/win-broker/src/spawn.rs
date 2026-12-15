@@ -78,6 +78,8 @@ pub struct SpawnedProcess {
     pub identity: ProcessIdentity,
     /// The Job the child joined atomically; ownership moves to the caller.
     pub job: JobObject,
+    /// Handle to the child, so the exit code stays readable after a fast exit.
+    pub process: OwnedHandle,
     /// Parent read end of the child's stdout pipe.
     pub stdout: OwnedHandle,
     /// Parent read end of the child's stderr pipe.
@@ -211,12 +213,13 @@ pub fn spawn_with_flags(req: SpawnRequest, extra_flags: u32) -> Result<SpawnedPr
 
     let pid = child.pid;
     let identity = identity_from_handle(child.process_handle(), pid)?;
-    drop(child);
+    let process = child.take_process();
 
     Ok(SpawnedProcess {
         pid,
         identity,
         job: req.job,
+        process,
         stdout: stdout_read,
         stderr: stderr_read,
     })

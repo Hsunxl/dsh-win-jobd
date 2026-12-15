@@ -94,6 +94,14 @@ pub struct BrokerReply {
     /// `GetProcessTimes` creation time in 100ns units, read from the same handle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creation_time_100ns: Option<u64>,
+    /// Handle to the new process, duplicated into the **caller's** handle table.
+    ///
+    /// The helper drops its own process handle once the reply is written, so a child that exits
+    /// before the caller opens it by pid destroys the process object and its exit code becomes
+    /// unobtainable (`docs/FINDING_EXIT_CODE_OBSERVABILITY.md`). Handing the handle back closes that
+    /// window; the value belongs to the caller and is never released through the helper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_handle: Option<u64>,
 }
 
 impl BrokerReply {
@@ -367,7 +375,10 @@ fn spawn_plan(plan: &BrokerSpawnPlan) -> Result<BrokerReply, BrokerError> {
     let created = spawn_with_attributes(&options).map(|child| {
         let pid = child.pid;
         let identity: Option<ProcessIdentity> = child.identity().ok();
-        (pid, identity)
+        // Hand the caller a handle to *its* child before this one closes: the process object has to
+        // outlive the reply, or a child that exits first takes its exit code with it.
+        let process_handle = hand_process_to_owner(child.process_handle());
+        (pid, identity, process_handle)
     });
     // Immediate `DUPLICATE_CLOSE_SOURCE`, and always *before* the mutex is released so the next
     // spawn cannot see these values.
@@ -375,7 +386,7 @@ fn spawn_plan(plan: &BrokerSpawnPlan) -> Result<BrokerReply, BrokerError> {
     drop(parent);
     drop(guard);
 
-    let (pid, identity) = created?;
+    let (pid, identity, process_handle) = created?;
     Ok(BrokerReply {
         ok: true,
         pid,
@@ -383,7 +394,24 @@ fn spawn_plan(plan: &BrokerSpawnPlan) -> Result<BrokerReply, BrokerError> {
         error: None,
         process_seq: identity.map(|value| value.process_seq),
         creation_time_100ns: identity.map(|value| value.creation_time_100ns),
+        process_handle,
     })
+}
+
+/// Duplicate a process handle into the calling owner's handle table.
+///
+/// Best effort by design: a helper whose owner cannot be resolved still spawns, and the caller then
+/// falls back to opening the pid, which is what every build before the handoff did.
+fn hand_process_to_owner(process: Handle) -> Option<u64> {
+    let owner_pid = win_ffi::ntdll::parent_pid(sys::current_process()).ok()?;
+    if owner_pid == 0 {
+        return None;
+    }
+    let owner = open_process(sys::PROCESS_DUP_HANDLE, owner_pid).ok()?;
+    let handed =
+        win_ffi::process::duplicate_handle_into(process, owner.handle(), false, sys::DUPLICATE_SAME_ACCESS)
+            .ok()?;
+    Some(handed.raw() as u64)
 }
 
 /// One process-wide lock around duplicate + create + close.
@@ -642,6 +670,18 @@ impl Drop for HandedOff {
     }
 }
 
+/// One pipe spawn: the helper's reply plus the handle it handed to this process.
+#[derive(Debug)]
+pub struct PipeSpawned {
+    /// The helper's reply line.
+    pub reply: BrokerReply,
+    /// Query handle to the new child, owned by this process, when the helper could hand it over.
+    ///
+    /// Holding it is what keeps the exit code readable for a child that exits before this process
+    /// would otherwise have opened the pid.
+    pub process: Option<OwnedHandle>,
+}
+
 /// The helper broker child, owned by one client.
 ///
 /// One instance per client and one request/reply pair at a time (`&mut self`), so the handle handoff
@@ -726,7 +766,7 @@ impl BrokerClient {
     /// spawn, then drop the duplicates. The drop cannot happen earlier: the helper duplicates them
     /// itself while `CreateProcessW` runs, and this process must stop holding the child write ends of
     /// the stdout/stderr pipes right after, or the reader ends would never see end-of-file.
-    pub fn spawn_pipe(&mut self, spec: PipeSpawn<'_>) -> Result<BrokerReply, BrokerError> {
+    pub fn spawn_pipe(&mut self, spec: PipeSpawn<'_>) -> Result<PipeSpawned, BrokerError> {
         if !self.is_alive() {
             return Err(BrokerError::InvalidRequest(
                 "the helper broker is not running".to_string(),
@@ -756,7 +796,14 @@ impl BrokerClient {
         let reply = self.request_line(&line);
         // Success or failure, the helper is done with the handoff: release the duplicates now.
         drop(handed);
-        reply
+        let reply = reply?;
+        // The helper created this value inside *this* process, so it is adopted as is; releasing it
+        // through the helper would be a use-after-close.
+        let process = reply
+            .process_handle
+            .filter(|value| *value != 0)
+            .map(|value| OwnedHandle::adopt(Handle::new(value as isize)));
+        Ok(PipeSpawned { reply, process })
     }
 
     /// Send one line and read exactly one reply line.
