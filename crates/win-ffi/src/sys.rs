@@ -1306,6 +1306,14 @@ pub mod kernel32 {
         pub fn DisconnectNamedPipe(hNamedPipe: Handle) -> BOOL;
         /// Read bytes, optionally overlapped.
         pub fn ReadFile(hFile: Handle, lpBuffer: *mut c_void, nNumberOfBytesToRead: u32, lpNumberOfBytesRead: *mut u32, lpOverlapped: *mut OVERLAPPED) -> BOOL;
+        pub fn PeekNamedPipe(
+            hNamedPipe: Handle,
+            lpBuffer: *mut c_void,
+            nBufferSize: u32,
+            lpBytesRead: *mut u32,
+            lpTotalBytesAvail: *mut u32,
+            lpBytesLeftThisMessage: *mut u32,
+        ) -> BOOL;
         /// Write bytes, optionally overlapped.
         pub fn WriteFile(hFile: Handle, lpBuffer: *const c_void, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *mut u32, lpOverlapped: *mut OVERLAPPED) -> BOOL;
         /// Create or open a file, pipe or device.

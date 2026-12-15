@@ -128,7 +128,8 @@ the known-limitation list below.
 - `cargo test --workspace` needs a bounded harness (`RUST_TEST_THREADS=2` is pinned in
   `.cargo/config.toml`): concurrent real-process tests otherwise steal each other's console events
   and one of them hangs past 60 s.
-- Broker request/response reads have no timeout; a wedged helper stalls one spawn until the helper
-  dies.
+- Broker request/response reads are bounded at 5 s; a missed deadline stops the helper and the next
+  spawn starts a fresh one. The wedged-helper path is unit-tested against a silent pipe peer only: no
+  test wedges a real helper end to end.
 - `broker_is_job_free()` is a self-check, not a guard: if the sidecar itself runs inside a Job the
   broker joins it and a spawned child would sit in two jobs.

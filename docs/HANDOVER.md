@@ -84,12 +84,13 @@ Two traps worth remembering:
 ## 6. State at handover (verified)
 
 - Repo: `https://github.com/Hsunxl/dsh-win-jobd` (public, `main`), local `D:/A_Whats_DSH/dsh-win-jobd`.
-- HEAD `cbbf8e0`; remote `main` identical; working tree clean.
+- HEAD `29548b9`; remote `main` identical; working tree clean.
 - Rust 250 passed / 0 failed; adapter 104 pass / 0 fail.
 - Release binary 1,201,664 B; G1–G9 9 pass / 0 fail on that binary.
-- Privacy: 0 hits in the tree (124 files), 0 hits in full history, 0 tracked build artefacts.
+- Privacy: 0 hits in the tree (126 files), 0 hits in full history, 0 tracked build artefacts.
 - Wave history: `dd32600..39291d2` wave 1, `2ddc576..8930277` wave 2, `f4c07dc` rename + redlines +
-  #9515 RFC, `eb95c0d` clean-build note, `cbbf8e0` `WinJobdRegistry` rename.
+  #9515 RFC, `eb95c0d` clean-build note, `cbbf8e0` `WinJobdRegistry` rename, `6d98c71` handover,
+  `7b4ad73` exit-code finding, `29548b9` exit-code handoff fix + gate G9.
 
 ## 7. Operations cheat-sheet
 
@@ -115,7 +116,10 @@ events:   input_required | watchdog_escalation | foreground_nudge | auto_renewed
 - `SILENT_RENEW_LIMIT = 4` windows is a reasoned default, not a contract constant.
 - `attach_events` is a replay tail; live push delivery of non-monitor events is not independently
   tested outside the gates.
-- Broker request/response reads have **no timeout**: a wedged helper stalls one spawn until it dies.
+- Broker request/response reads are bounded at 5 s (`REPLY_BUDGET_MS`): a helper that misses the
+  deadline is terminated and `with_broker` starts a fresh one on the next spawn. Unit-tested against a
+  silent pipe peer (`a_silent_peer_times_out_and_a_late_line_still_arrives`); no test yet wedges a real
+  helper end to end.
 - **Fixed** in wave 3: a fast child used to lose its exit code (job settled `failed` with
   `exit_code: null` although the child exited 0). The spawn reply now hands the caller a duplicated
   process handle, so the code stays readable; `docs/FINDING_EXIT_CODE_OBSERVABILITY.md` records the
@@ -136,14 +140,11 @@ events:   input_required | watchdog_escalation | foreground_nudge | auto_renewed
 
 ## 10. Backlog (wave 3 candidates)
 
-1. Broker RPC timeout + auto-restart: bound `request_line` (today: indefinite), kill and respawn a
-   helper that misses the deadline, and prove it with a deliberately silent fake helper. The latency
-   this adds is safe now: the exit-code handoff no longer depends on how fast the caller reacts.
-2. WCT thread-id plumbing: sample `GetThreadId` for the tree (or let `win-probes` walk threads) so
+1. WCT thread-id plumbing: sample `GetThreadId` for the tree (or let `win-probes` walk threads) so
    `wct_is_cycle` can actually become true; today the whole rule is dead weight at runtime.
-3. Job-nesting guard: refuse to serve (or warn loudly) when the daemon itself is inside a Job, and
+2. Job-nesting guard: refuse to serve (or warn loudly) when the daemon itself is inside a Job, and
    document the two-job consequence.
-4. Live push-event test: assert `input_required` / `watchdog_escalation` arrive as pushes rather than
+3. Live push-event test: assert `input_required` / `watchdog_escalation` arrive as pushes rather than
    only in the replay tail.
 
 ## 11. Where the rationale lives

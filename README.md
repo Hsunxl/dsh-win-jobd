@@ -123,6 +123,8 @@ See `docs/UPSTREAM_DISCUSSION_9515_RFC.md` for a reply-ready RFC grounded in Dis
 - WCT is unit-tested and wired, but runtime thread IDs are not yet plumbed through the probe loop, so `health.wct_is_cycle` is currently always `false` (`health.wct_note` says so).
 - `SILENT_RENEW_LIMIT = 4` windows is an engineering default, not a frozen contract constant.
 - `attach_events` is currently a replay tail; live push delivery of non-monitor events has not been independently tested outside the gates.
-- Helper Broker RPC reads have no timeout; a wedged broker stalls one spawn until it dies.
+- Helper broker RPC reads are bounded (5 s, `REPLY_BUDGET_MS`); a helper that misses the deadline is
+  killed and replaced on the next spawn. The bound is unit-tested against a silent pipe peer, not yet
+  exercised against a deliberately wedged real helper (see `docs/HANDOVER.md` §9).
 - `broker_is_job_free()` is a self-check, not a guard: if the daemon itself runs inside a Job, the broker joins it.
 - All measurements above are on Windows 11 `10.0.26300.10251`; other Windows builds are unverified.

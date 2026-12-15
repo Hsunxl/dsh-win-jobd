@@ -325,6 +325,28 @@ pub fn create_pipe(buffer_size: u32, inherit: bool) -> Win32Result<(OwnedHandle,
     Ok((OwnedHandle::adopt(read), OwnedHandle::adopt(write)))
 }
 
+/// Bytes a pipe already holds, without consuming them.
+///
+/// A synchronous pipe read blocks until the peer writes, so a caller that must not block has to peek
+/// first. A broken pipe (the peer is gone) is an error, not "no data".
+pub fn available(handle: Handle) -> Win32Result<u32> {
+    let mut available: u32 = 0;
+    let ok = unsafe {
+        sys::kernel32::PeekNamedPipe(
+            handle,
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+            &mut available,
+            core::ptr::null_mut(),
+        )
+    };
+    if ok == sys::FALSE {
+        return Err(Win32Error::last_error());
+    }
+    Ok(available)
+}
+
 /// A self-relative security descriptor built from SDDL.
 pub struct SecurityDescriptor {
     raw: *mut c_void,

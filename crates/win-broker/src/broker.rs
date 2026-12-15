@@ -518,6 +518,11 @@ impl PipeHalf {
             handle: Arc::new(handle),
         }
     }
+
+    /// Raw handle, for the peek that keeps a read bounded.
+    fn handle(&self) -> Handle {
+        self.handle.handle()
+    }
 }
 
 impl Read for PipeHalf {
@@ -670,6 +675,50 @@ impl Drop for HandedOff {
     }
 }
 
+/// How long one control round trip may take before the helper is treated as wedged.
+///
+/// A healthy helper only duplicates handles and calls `CreateProcessW`, so its answer is
+/// sub-millisecond; five seconds leaves room for a loaded machine without letting a dead helper hold
+/// a spawn forever.
+const REPLY_BUDGET_MS: u32 = 5_000;
+
+/// Read one newline-terminated line, giving up once `budget` elapses.
+///
+/// The control channel is a synchronous byte pipe: a plain read blocks until the peer writes, so the
+/// loop peeks first. Bytes that arrive without a newline keep the loop going without spending the
+/// budget, because progress is visible; only a silent peer times out.
+fn read_line_within(handle: Handle, budget: Duration) -> Result<String, BrokerError> {
+    let deadline = Instant::now() + budget;
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        let available = win_ffi::pipe::available(handle)?;
+        if available > 0 {
+            let mut chunk = vec![0u8; available as usize];
+            match win_ffi::pipe::read(handle, &mut chunk, None)? {
+                IoStatus::Complete(0) | IoStatus::Eof => {
+                    return Err(BrokerError::InvalidRequest(
+                        "the helper closed the control pipe".to_string(),
+                    ));
+                }
+                IoStatus::Complete(read) => line.extend_from_slice(&chunk[..read]),
+                IoStatus::Pending | IoStatus::Aborted => continue,
+            }
+            if let Some(position) = line.iter().position(|byte| *byte == b'\n') {
+                line.truncate(position);
+                return Ok(String::from_utf8_lossy(&line).into_owned());
+            }
+            continue;
+        }
+        if Instant::now() >= deadline {
+            return Err(BrokerError::InvalidRequest(format!(
+                "the helper did not answer within {} ms",
+                budget.as_millis()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// One pipe spawn: the helper's reply plus the handle it handed to this process.
 #[derive(Debug)]
 pub struct PipeSpawned {
@@ -689,8 +738,9 @@ pub struct PipeSpawned {
 pub struct BrokerClient {
     /// Helper child process; a `Drop` that cannot reach it is stopped outright.
     child: ChildProcess,
-    /// Reply side of the control pipe, buffered by line.
-    replies: BufReader<PipeHalf>,
+    /// Reply side of the control pipe. Unbuffered on purpose: a byte-level peek is the only way to
+    /// bound a read, and a buffer would hide arriving bytes from that peek.
+    replies: PipeHalf,
     /// Request side of the same duplex handle.
     stream: PipeHalf,
 }
@@ -723,7 +773,7 @@ impl BrokerClient {
         let stream = PipeHalf::new(connected);
         let mut client = Self {
             child,
-            replies: BufReader::new(stream.clone()),
+            replies: stream.clone(),
             stream,
         };
         // A helper that cannot answer is not usable; `Drop` stops it on the way out.
@@ -806,19 +856,23 @@ impl BrokerClient {
         Ok(PipeSpawned { reply, process })
     }
 
-    /// Send one line and read exactly one reply line.
+    /// Send one line and read exactly one reply line, bounded by [`REPLY_BUDGET_MS`].
     fn request_line(&mut self, line: &str) -> Result<BrokerReply, BrokerError> {
         self.stream.write_all(line.as_bytes())?;
         self.stream.write_all(b"\n")?;
         self.stream.flush()?;
-        let mut reply = String::new();
-        let read = self.replies.read_line(&mut reply)?;
-        if read == 0 {
-            return Err(BrokerError::InvalidRequest(
-                "the helper closed the control pipe".to_string(),
-            ));
+        match read_line_within(
+            self.replies.handle(),
+            Duration::from_millis(u64::from(REPLY_BUDGET_MS)),
+        ) {
+            Ok(reply) => Ok(serde_json::from_str(reply.trim())?),
+            Err(error) => {
+                // A helper that missed the deadline is wedged, not slow: stop it now so the owner
+                // starts a fresh one instead of queueing behind a corpse.
+                let _ = win_ffi::process::terminate_process(self.child.process_handle(), 1);
+                Err(error)
+            }
         }
-        Ok(serde_json::from_str(reply.trim())?)
     }
 }
 
@@ -986,5 +1040,23 @@ mod tests {
         assert!(lines[0].contains("\"pid\":4242"));
         assert!(lines[1].contains("\"ok\":false"));
         assert!(lines[1].contains("\"last_error\":87"));
+    }
+
+    #[test]
+    fn a_silent_peer_times_out_and_a_late_line_still_arrives() {
+        let (read_end, write_end) = win_ffi::pipe::create_pipe(4096, false).expect("pipe");
+        // The write end stays open on purpose: the reader must see silence, not EOF.
+        let started = Instant::now();
+        let error = read_line_within(read_end.handle(), Duration::from_millis(120))
+            .expect_err("a silent peer must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the deadline must bound the read, took {:?}",
+            started.elapsed()
+        );
+        assert!(error.to_string().contains("did not answer"), "{error}");
+        win_ffi::pipe::write(write_end.handle(), b"{\"ok\":true}\n", None).expect("write reply");
+        let line = read_line_within(read_end.handle(), Duration::from_secs(2)).expect("reply line");
+        assert_eq!(line, "{\"ok\":true}");
     }
 }
