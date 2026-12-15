@@ -309,9 +309,11 @@ fresh evidence.
 
 ### 7.3 Pump lifetime and retention gap handling
 
-- `attachController(name)` and `events.subscribe(...)` call `_ensurePump()`. `_pumpLoop`
-  drains every live record first, then calls `_replayEvents()` once per tick; it stops only when
-  `_closed` is set, or when there are no live jobs and no controller and no subscriber. A
+- `attachController(name)` and `events.subscribe(...)` call `_ensurePump()`. `_pumpLoop` takes one
+  owner-scoped `list_jobs` per tick to learn which logs advanced, reads `read_output` only for the
+  jobs whose `output_bytes_written` moved (a failed listing falls back to reading every live job),
+  samples `query_health` for every live job, then calls `_replayEvents()` once per tick; it stops
+  only when `_closed` is set, or when there are no live jobs and no controller and no subscriber. A
   controller or subscriber alone keeps `attach_events` polling alive with zero jobs in the
   mirror. Only the pump's poll-interval timer is `unref()`'d (the pump is a background relay, not
   a reason to keep the process alive). Bounds a caller is awaiting stay referenced: the RPC

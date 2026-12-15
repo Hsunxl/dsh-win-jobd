@@ -304,6 +304,8 @@ export class WinJobdRegistry extends JobRegistry {
   // `dsh-jobs-local` uses compile-time `private` for the same reason.
   /** @type {Map<string, JobRecord>} */
   _store = new Map()
+  /** `sidecarId -> record` index, so a replayed event or listing row is an O(1) lookup. */
+  _bySidecarId = new Map()
   /** @type {Set<symbol>} attached controllers; every one serves every owner. */
   _controllers = new Set()
   /** @type {Array<{ filter: any, listener: (event: any) => void }>} */
@@ -520,6 +522,7 @@ export class WinJobdRegistry extends JobRegistry {
       try {
         const result = await client.startJob(params)
         record.sidecarId = result.job_id
+        this._bySidecarId.set(result.job_id, record)
         record.rootPid = result.root_pid
         record.processSeq = result.process_seq
         record.fencingToken = result.fencing_token
@@ -688,6 +691,7 @@ export class WinJobdRegistry extends JobRegistry {
     record.nextCheckDueAt = null
     record.deadlineAt = null
     this._store.delete(record.id)
+    if (record.sidecarId !== null) this._bySidecarId.delete(record.sidecarId)
     this._emit({ type: 'removed', job: this._view(record) }, record.owner)
     this._enqueue(async () => {
       if (record.sidecarId === null) return
@@ -1404,6 +1408,7 @@ export class WinJobdRegistry extends JobRegistry {
       this._pendingNotices.delete(record.id)
       record.waiters.clear()
       this._store.delete(record.id)
+      if (record.sidecarId !== null) this._bySidecarId.delete(record.sidecarId)
     }
   }
 
@@ -1434,9 +1439,13 @@ export class WinJobdRegistry extends JobRegistry {
         this._pumping = false
         return
       }
+      // One listing per owner bucket per tick tells the pump which logs actually advanced, so a
+      // quiet job costs a `list_jobs` row instead of a `read_output` round trip. A failed listing
+      // yields `null` and every live job is read, which is the pre-existing behaviour.
+      const written = await this._wireBytesBySidecar()
       for (const record of live) {
         try {
-          await this._drain(record)
+          await this._drain(record, written === null ? undefined : written.get(record.sidecarId))
           this._drainFailures = 0
         } catch (failure) {
           this._drainFailures += 1
@@ -1462,9 +1471,41 @@ export class WinJobdRegistry extends JobRegistry {
     this._pumping = false
   }
 
-  /** Pull new log bytes and refresh one job's health and state. */
-  async _drain(record) {
-    const client = this._requireClient('read_output')
+  /**
+   * `sidecarId -> output_bytes_written` for every job of every owner bucket, or `null` when the
+   * listing failed.
+   *
+   * Owner-scoped on purpose: `list_jobs` is a session view, so one call per distinct owner is the
+   * only correct form while the mirror serves several sessions.
+   * @returns {Promise<Map<string, number>|null>} the byte counters keyed by sidecar id.
+   */
+  async _wireBytesBySidecar() {
+    if (this._client === null) return null
+    const owners = new Set()
+    for (const record of this._store.values()) {
+      if (record.sidecarId === null || isTerminalStatus(record.status)) continue
+      owners.add(record.owner)
+    }
+    if (owners.size === 0) return new Map()
+    const written = new Map()
+    try {
+      for (const owner of owners) {
+        const page = await this._requireClient('list_jobs').listJobs(owner)
+        for (const row of page?.jobs ?? []) {
+          if (typeof row?.job_id === 'string' && typeof row.output_bytes_written === 'number') {
+            written.set(row.job_id, row.output_bytes_written)
+          }
+        }
+      }
+    } catch (failure) {
+      this._log(`sidecar jobs: listing for the pump failed, reading every live job: ${this._describe(failure)}`)
+      return null
+    }
+    return written
+  }
+
+  /** Append the bytes the sidecar wrote since the cursor, adopting its state and offsets. */
+  async _readNewOutput(record, client) {
     const read = await client.readOutput({
       job_id: record.sidecarId,
       offset_bytes: record.readCursor,
@@ -1486,14 +1527,26 @@ export class WinJobdRegistry extends JobRegistry {
       }
     }
     if (Number.isSafeInteger(read.next_offset)) record.readCursor = read.next_offset
+    this._applyWireState(record, read.state, read.exit_code)
+  }
+
+  /** Pull new log bytes and refresh one job's health and state. */
+  async _drain(record, wireBytes) {
+    const client = this._requireClient('read_output')
+    // `undefined` means "unknown" (no listing this tick, or the row was absent), which keeps the
+    // old read-every-tick behaviour; a number at or below the cursor means the log did not move.
+    // Health is always sampled: it feeds the progress line, the fencing token and the lease renewal.
+    if (wireBytes === undefined || wireBytes > record.readCursor || record.gapPending) {
+      await this._readNewOutput(record, client)
+    }
     const health = await client.queryHealth(record.sidecarId)
     this._adoptHealthToken(record, health)
     if (health?.health !== null && typeof health?.health === 'object') {
       record.health = health.health
       const active = health.health.active_processes
       record.progress = Number.isInteger(active) ? `${active} process${active === 1 ? '' : 'es'}` : record.progress
+      this._applyWireState(record, health.health.state)
     }
-    this._applyWireState(record, read.state, read.exit_code)
     // A row that just settled has no lease to extend; renewing it would only earn an
     // `ERR_STALE_FENCING_TOKEN` or `ERR_INVALID_STATE` for a job that is already done.
     if (!isTerminalStatus(record.status) && this._leaseExpired(record)) await this._renew(record)
@@ -1649,7 +1702,7 @@ export class WinJobdRegistry extends JobRegistry {
       if (event.seq <= this._eventSeq) return
       this._eventSeq = event.seq
     }
-    const record = [...this._store.values()].find(candidate => candidate.sidecarId === event?.job_id)
+    const record = this._bySidecarId.get(event?.job_id)
     if (record === undefined) return
     const payload = parseEventPayload(event.payload_json)
     // `RegistryEvent.fencing_token` is the token at emission time; only some payloads
@@ -1980,7 +2033,7 @@ export class WinJobdRegistry extends JobRegistry {
   /** Adopt one `list_jobs` projection into the mirror. */
   _applyListing(rows) {
     for (const row of rows) {
-      const record = [...this._store.values()].find(candidate => candidate.sidecarId === row.job_id)
+      const record = this._bySidecarId.get(row.job_id)
       if (record === undefined) continue
       if (typeof row.output_bytes_written === 'number' && row.output_bytes_written > record.readCursor) {
         this._ensurePump()
