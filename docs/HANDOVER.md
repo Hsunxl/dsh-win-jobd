@@ -89,15 +89,18 @@ Two traps worth remembering:
 ## 6. State at handover (verified)
 
 - Repo: `https://github.com/Hsunxl/dsh-win-jobd` (public, `main`), local `D:/A_Whats_DSH/dsh-win-jobd`.
-- HEAD `e523cfd`; remote `main` identical; working tree clean.
-- Rust 279 passed / 0 failed; adapter 109 pass / 0 fail.
-- Release binary 1,241,600 B; G1–G10 10 pass / 0 fail on that binary.
-- Privacy: 0 hits in the tree (139 files), 0 hits in full history, 0 tracked build artefacts.
+- HEAD `d542944` wave 4; the handover refresh this section lives in is the docs-only commit right after
+  it; remote `main` identical; working tree clean.
+- Rust 322 passed / 0 failed (42 test binaries); adapter 146 pass / 0 fail.
+- Release binary 1,362,944 B; G1–G11 11 pass / 0 fail on that binary; host-context `verify-wake.mjs` 4/4.
+- Privacy: 0 hits in the tree (154 files), 0 hits in full history, 0 tracked build artefacts; upstream
+  redlines CLEAR.
 - Wave history: `dd32600..39291d2` wave 1, `2ddc576..8930277` wave 2, `f4c07dc` rename + redlines +
   #9515 RFC, `eb95c0d` clean-build note, `cbbf8e0` `WinJobdRegistry` rename, `6d98c71` handover,
   `7b4ad73` exit-code finding, `29548b9` exit-code handoff fix + gate G9, `7705f90` bounded broker
-  round trip, `c3f59d8` handover refresh, `e523cfd` wave 3 (WCT walk, job nesting, event stream + G10,
-  bounded broker write path).
+  round trip, `c3f59d8` handover refresh, `28b8da0` wave 3 (WCT walk, job nesting, event stream + G10,
+  bounded broker write path), `b0e61a5` wave 4 contract, `d542944` wave 4 (supervision timers, startup
+  grace, output-only progress + contract, WCT rotation, optional probes, G11, host-context verification).
 
 ## 7. Operations cheat-sheet
 
