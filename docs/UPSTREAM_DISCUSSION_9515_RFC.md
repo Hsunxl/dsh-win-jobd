@@ -7,15 +7,18 @@
 
 ## 1. The gap that is still open
 
-Three adjacent Windows/process problems already have community solutions, and we do **not** propose to duplicate them:
+Four adjacent Windows/process problems already have community solutions, and we do **not** propose to duplicate them:
 
 | Problem | Existing ecosystem work |
 | --- | --- |
 | Declaring a hung tool call over | `@argszero/cordis-plugin-tool-deadline-guard` (non-cooperative deadline cutoff in `tools/execute` / `tools/pre-execute` -> `TOOL_DEADLINE_EXCEEDED`) |
 | Remembering what processes were started + port UI | `dsh-agent-processes` (Discussion #8718: persistent vault, start/stop/list/logs/wait-ready, port cleanup; no Windows Job custody) |
 | Boot-time recovery / self-healing | `dsh-recovery` (Discussion #5555: out-of-process boot gate and intent reconciliation) |
+| Running work after the host exits | [`bgjobs`](https://github.com/bitsmug/dsh-bgjobs) (Windows Task Scheduler-hosted commands, panel/CLI, restart re-tracking) and [`dsh-service-console`](https://github.com/XX-Q/dsh-service-console) (WMI `Win32_Process.Create` outside the host Job) |
 
 The deadline guard's own author writes the remaining gap plainly: *"Ending the hang does not make the child go away… still needs reaping"* and *"The wedged phase is abandoned, not cancelled."* A wedged promise can be abandoned in-process, but only an external owner can actually reap the process tree and **prove** that it is gone.
+
+**Why not `schtasks` or WMI?** The two "survives the host" plugins are the obvious alternatives, so the difference is deliberate. `bgjobs` hands the command to Task Scheduler: `schtasks /End` only ends the registered task root, not the descendants it started, and its fallback is `taskkill /PID /T /F` plus WMI command-line matching and polling. It does not create the process, so it holds no process handle; on the kill path it cannot recover the task's real exit code (it writes a synthetic `killed` code) ([source](https://github.com/bitsmug/dsh-bgjobs/blob/master/lib/kill-tree.js#L100-L112)), and its own docs warn that a failed probe can leave "invisible orphan processes". `dsh-service-console` starts services through WMI `Win32_Process.Create` specifically to leave the host Job; it is a service registry with start/stop/probe, not a custody layer. Neither exposes `ActiveProcesses == 0` plus retained member handles, class-8 I/O accounting, WCT, a durable `fencing_token` registry, or the `JobRegistry` contract. A deployment can use either for "keep my dev server alive after DSH exits" and still need this daemon for "prove the agent's process tree is gone". (`bgjobs` lists compatibility through `0.3.0-rc.1` and `dsh-service-console` was tested on `0.2.1-rc.2`; rc.2 compatibility is not assumed here.)
 
 Discussion **#9515** (2026-10-12) records the exact Windows symptom: the runner is forked, IPC is connected, the `start` request is lost; `WindowsJobRunner` has no start timeout and `pendingCalls` has no watchdog (12 incidents, longest hang > 2 h). That is still present on `master`:
 

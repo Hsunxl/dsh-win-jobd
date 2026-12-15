@@ -10,10 +10,12 @@ the agent host. It exists for one sentence from upstream Discussion #9515:
 
 > "Ending the hang does not make the child go away… still needs reaping."
 
-Three neighbouring plugins already cover their own seams: `@argszero/cordis-plugin-tool-deadline-guard`
-(declares the hang over), `dsh-agent-processes` (process/port vault, #8718), `dsh-recovery` (boot
-gate + in-process watchdog, #5555). None of them takes custody of the child, survives a host+runner
-double death, or proves quiescence. That is the gap this repo fills.
+The closest community plugins cover their own seams: `bgjobs` (Task Scheduler-hosted commands
+that survive DSH exit; no Job handle or proof), `dsh-service-console` (WMI-started services outside
+the host Job), `@argszero/cordis-plugin-tool-deadline-guard` (declares the hang over),
+`dsh-agent-processes` (process/port vault, #8718), and `dsh-recovery` (boot gate + in-process
+watchdog, #5555). None of them takes custody of the child, survives a host+runner double death and
+proves the tree empty, or implements the `ctx.jobs` backend. That is the gap this repo fills.
 
 ## 2. Non-negotiable constraints
 

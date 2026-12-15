@@ -18,7 +18,16 @@ DSH 0.3.0-rc.2 ships two experimental features that sit next to this project but
 
 The official terminal bundle is explicit that its sessions are process-local: *"Sessions are process-local: they do not survive a harness restart."* (`dsh-terminal/README.md:12`, `:32`, `:134`). It covers the user-facing *"keep a command alive across tool calls and read/signal it"* scenario; it does not provide out-of-process custody, post-crash reaping, kernel attribution, or a proven-empty proof. The two layers fit together: the terminal tools' background sends are ordinary `ctx.jobs` jobs (`dsh-tool-terminal/lib/index.js:407-413`), so a deployment can keep the official terminal for interaction and run this daemon as the `ctx.jobs` backend for supervision and custody.
 
-The ecosystem already has plugins that *declare a hang over* (`@argszero/cordis-plugin-tool-deadline-guard`), keep a process/port vault (`dsh-agent-processes`), or run a boot gate (`dsh-recovery`). `dsh-win-jobd` occupies the remaining seam explicitly named in [Discussion #9515](https://github.com/deepseek-ai/deepseek-harness/discussions/9515):
+Two community plugins already cover the broader *user-facing* "keep a process running after DSH exits" workflow on Windows. They are useful neighbours, not this seam:
+
+| Adjacent plugin | What it does | Why it is not `ctx.jobs` custody |
+| --- | --- | --- |
+| [`bgjobs`](https://github.com/bitsmug/dsh-bgjobs) | Submits a command to Windows Task Scheduler (`schtasks`), so it keeps running after DSH exits; live web panel, offline CLI/GUI, wait/notify, restart re-tracking | The Task Scheduler service owns the process. `schtasks /End` does not reach descendants; it falls back to `taskkill /PID /T /F` plus WMI command-line matching and polling. It holds no process handle, on the kill path cannot recover the task's real exit code (it writes a synthetic `killed` code), and its own docs warn that a failed probe can leave "invisible orphan processes". It is not a `ctx.jobs` backend. |
+| [`dsh-service-console`](https://github.com/XX-Q/dsh-service-console) | Registers long-lived services and starts them through WMI `Win32_Process.Create`, deliberately outside the host Job; start/stop/list/probe | A service registry, not a job registry: no Job handle, no `JobRegistry` seam, no kernel attribution or proven-empty proof. |
+
+If the requirement is only "run this command after DSH exits and show me the log", `bgjobs` is the smaller fit. This daemon is for deployments that need the official `ctx.jobs` contract plus kernel custody and a proven-empty proof; they are complementary, but neither plugin is a drop-in backend.
+
+Other plugins cover narrower seams: they *declare a hang over* (`@argszero/cordis-plugin-tool-deadline-guard`), keep a process/port vault (`dsh-agent-processes`), or run a boot gate (`dsh-recovery`). `dsh-win-jobd` occupies the remaining seam explicitly named in [Discussion #9515](https://github.com/deepseek-ai/deepseek-harness/discussions/9515):
 
 > *"Ending the hang does not make the child go away… still needs reaping."*
 
