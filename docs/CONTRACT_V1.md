@@ -203,3 +203,6 @@ Additive to protocol version 1: one optional response field, no renamed method, 
   owner). `read_output` derives the tail position from `file_len.max(output_bytes_written)`, so a
   shared log file let two jobs read each other's bytes; each job needs its own file. This is an
   additional refusal, not a new code or state.
+- `record_output` / `record_health` are internal bookkeeping, not wire methods, and now run inside
+  one transaction with a terminal-state guard: a settled row keeps the samples it settled with, so a
+  late monitor observation cannot rewrite its counters or health record.

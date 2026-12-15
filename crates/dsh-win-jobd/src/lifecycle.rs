@@ -333,10 +333,15 @@ pub fn query_health(
     let response = serde_json::Value::Object(answer);
     let json = serde_json::to_string(&merged)
         .map_err(|error| rpc_error(ErrorCode::DbError, format!("serialize health: {error}")))?;
-    session
-        .registry()
-        .record_health(&params.job_id, &json, now)
-        .map_err(registry_to_rpc)?;
+    // A settled row keeps the sample it settled with: writing a later one would rewrite evidence
+    // (the guard in `record_health` refuses it, so skip the write instead of surfacing an error for
+    // a read-only question).
+    if !row.state.is_terminal() {
+        session
+            .registry()
+            .record_health(&params.job_id, &json, now)
+            .map_err(registry_to_rpc)?;
+    }
     // Answer with the merged record: the probe verdicts (`drain3_livelock`, `silent_windows`)
     // belong to the contract health record, and a caller must not need the state dir to read
     // them (contract §3).

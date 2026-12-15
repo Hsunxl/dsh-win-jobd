@@ -1110,6 +1110,10 @@ impl RegistryConn {
         })
     }
     /// Record log progress without touching the event log.
+    ///
+    /// Runs inside one transaction with a terminal-state guard: a settled row's counters are
+    /// evidence, so a late observation (a monitor that outlived the settlement, or a duplicate
+    /// report) is refused instead of rewriting the record.
     pub fn record_output(
         &mut self,
         job_id: &str,
@@ -1117,22 +1121,31 @@ impl RegistryConn {
         rotated: bool,
         now_ms: i64,
     ) -> Result<(), RegistryError> {
-        let mut stmt = self
-            .db
-            .prepare(
-                "UPDATE jobs SET output_bytes_written = ?, output_rotated = ?, updated_at_ms = ? \
-                 WHERE job_id = ?",
-            )
-            .map_err(RegistryError::from)?;
-        {
-            let mut binder = Binder::new(&mut stmt);
-            binder.int(total_bytes as i64)?;
-            binder.int(i64::from(rotated))?;
-            binder.int(now_ms)?;
-            binder.text(job_id)?;
-            binder.finish()?;
-        }
-        Ok(())
+        self.in_transaction(|db| {
+            let row = fetch_job(db, job_id)?
+                .ok_or_else(|| RegistryError::NotFound(job_id.to_string()))?;
+            if row.state.is_terminal() {
+                return Err(RegistryError::InvalidState(format!(
+                    "{job_id} is {} and takes no more output accounting",
+                    row.state.as_str()
+                )));
+            }
+            let mut stmt = db
+                .prepare(
+                    "UPDATE jobs SET output_bytes_written = ?, output_rotated = ?, updated_at_ms = ? \
+                     WHERE job_id = ?",
+                )
+                .map_err(RegistryError::from)?;
+            {
+                let mut binder = Binder::new(&mut stmt);
+                binder.int(total_bytes as i64)?;
+                binder.int(i64::from(rotated))?;
+                binder.int(now_ms)?;
+                binder.text(job_id)?;
+                binder.finish()?;
+            }
+            Ok(())
+        })
     }
 
     /// Append one event using the row's current fencing token.
@@ -1159,25 +1172,34 @@ impl RegistryConn {
         })
     }
 
-    /// Persist the latest health sample.
+    /// Persist the latest health sample, refusing to rewrite a settled row's record.
     pub fn record_health(
         &mut self,
         job_id: &str,
         health_json: &str,
         now_ms: i64,
     ) -> Result<(), RegistryError> {
-        let mut stmt = self
-            .db
-            .prepare("UPDATE jobs SET health_json = ?, updated_at_ms = ? WHERE job_id = ?")
-            .map_err(RegistryError::from)?;
-        {
-            let mut binder = Binder::new(&mut stmt);
-            binder.text(health_json)?;
-            binder.int(now_ms)?;
-            binder.text(job_id)?;
-            binder.finish()?;
-        }
-        Ok(())
+        self.in_transaction(|db| {
+            let row = fetch_job(db, job_id)?
+                .ok_or_else(|| RegistryError::NotFound(job_id.to_string()))?;
+            if row.state.is_terminal() {
+                return Err(RegistryError::InvalidState(format!(
+                    "{job_id} is {} and keeps its settled health record",
+                    row.state.as_str()
+                )));
+            }
+            let mut stmt = db
+                .prepare("UPDATE jobs SET health_json = ?, updated_at_ms = ? WHERE job_id = ?")
+                .map_err(RegistryError::from)?;
+            {
+                let mut binder = Binder::new(&mut stmt);
+                binder.text(health_json)?;
+                binder.int(now_ms)?;
+                binder.text(job_id)?;
+                binder.finish()?;
+            }
+            Ok(())
+        })
     }
 
     /// Fencing CAS plus a new lease deadline; increments the token.
@@ -2554,6 +2576,42 @@ mod verdict_tests {
         assert_eq!(applied.fencing_token, inserted.fencing_token + 1);
         let events = registry.events_since(0, 10).expect("events");
         assert_eq!(events.last().unwrap().fencing_token, applied.fencing_token);
+        registry.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_settled_row_refuses_late_output_and_health_records() {
+        let dir = temp_dir("terminal-record-guard");
+        let registry = Registry::open_in(&dir).expect("registry");
+        let now = crate::unix_ms_now();
+        insert(&registry, "job-done", now);
+        registry
+            .apply(Transition {
+                job_id: "job-done".to_string(),
+                expected_fencing_token: None,
+                bump_fencing_token: true,
+                state: JobState::Cancelled,
+                exit_code: Some(1),
+                failure_class: None,
+                incident_receipt_path: None,
+                settle: true,
+                event_kind: "settled".to_string(),
+                event_payload_json: "{}".to_string(),
+                now_ms: now + 1,
+                allow_terminal: false,
+            })
+            .expect("settle");
+        let error = registry
+            .record_output("job-done", 999, false, now + 2)
+            .expect_err("a settled row takes no more output accounting");
+        assert!(matches!(error, RegistryError::InvalidState(_)), "{error:?}");
+        let error = registry
+            .record_health("job-done", "{}", now + 2)
+            .expect_err("a settled row keeps its health record");
+        assert!(matches!(error, RegistryError::InvalidState(_)), "{error:?}");
+        let row = registry.get_job("job-done").expect("select").expect("row");
+        assert_eq!(row.output_bytes_written, 0, "the counter was not rewritten");
         registry.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
