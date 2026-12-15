@@ -58,6 +58,12 @@ pub const LIVELOCK_MAX_NOVELTY: f64 = 0.05;
 /// Longest excerpt persisted for a prompt or a log tail.
 pub const MAX_EXCERPT_CHARS: usize = 400;
 
+/// Upper bound accepted for `monitor_job.timeout_ms` (24 hours).
+///
+/// The wait is bounded by a deadline computed from this value; an unbounded or overflowing input
+/// must be refused as a bad request instead of arming a deadline that can never be reached.
+pub const MAX_MONITOR_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
+
 /// Bytes of the log tail read for an escalation or a postmortem receipt.
 pub const TAIL_BYTES: u64 = 2_048;
 
@@ -910,6 +916,28 @@ pub fn handle_monitor_job(
             "monitor_job needs regex_pattern or wake_states",
         ));
     }
+    // Refuse an out-of-range bound before touching the registry: an unchecked
+    // `Instant::now() + Duration` panics on overflow, and a deadline beyond the representable
+    // range can never be waited on anyway.
+    if params.timeout_ms > MAX_MONITOR_TIMEOUT_MS {
+        return Err(rpc_error(
+            ErrorCode::InvalidRequest,
+            format!(
+                "timeout_ms {} exceeds the {}ms cap",
+                params.timeout_ms, MAX_MONITOR_TIMEOUT_MS
+            ),
+        ));
+    }
+    let timeout = Duration::from_millis(params.timeout_ms);
+    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+        rpc_error(
+            ErrorCode::InvalidRequest,
+            format!(
+                "timeout_ms {} is not representable on this host",
+                params.timeout_ms
+            ),
+        )
+    })?;
     let matcher = match pattern_text {
         Some(text) => Some(
             pattern::Pattern::compile(text)
@@ -921,7 +949,6 @@ pub fn handle_monitor_job(
     let log_path = PathBuf::from(&row.log_path);
     let wake = session.registry().wake();
     let mut cursor = params.from_offset.unwrap_or(0);
-    let deadline = Instant::now() + Duration::from_millis(params.timeout_ms);
     loop {
         let generation = wake.generation();
         let current = load_row(session, &params.job_id)?;

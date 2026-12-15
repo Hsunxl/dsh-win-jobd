@@ -896,6 +896,13 @@ fn monitor_job_rejects_a_missing_condition_a_bad_pattern_and_an_unknown_job() {
     let (code, _, _) = error(rpc(
         &session,
         "monitor_job",
+        json!({"job_id": job_id, "regex_pattern": "x", "timeout_ms": u64::MAX}),
+    ));
+    assert_eq!(code, -32600, "a timeout past the 24h cap");
+
+    let (code, _, _) = error(rpc(
+        &session,
+        "monitor_job",
         json!({"job_id": "no-such-job", "regex_pattern": "x", "timeout_ms": 50}),
     ));
     assert_eq!(code, -32003);
