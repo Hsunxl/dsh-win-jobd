@@ -1,8 +1,9 @@
 # Wait-chain (WCT) tree walk
 
-Status: wave 3 walk plus wave 4 rotation/non-blocking worker, implemented and measured on Windows
-11 `10.0.26300.10251`, `x86_64-pc-windows-gnu`, rustc `1.100.1`. Everything below marked
-*measured* was observed on this host; the unproven parts are listed in §8.
+Status: wave 3 walk plus wave 4 rotation/non-blocking worker and wave 5 `Backend` seam. The walk
+itself was measured on Windows 11 `10.0.26300.10251`, `x86_64-pc-windows-gnu`, rustc `1.100.1`;
+wave 5 only moves the same walk behind `Backend::walk_wct` (see §9). Everything
+below marked *measured* was observed on this host; the unproven parts are listed in §8.
 
 ## 1. The gap this closes
 
@@ -45,9 +46,17 @@ Per window, after the decision is applied:
   is skipped until the worker finishes.
 - The request carries the job's current rotation `cursor` (0 until a walk completes).
 
-`dsh-wct-worker` (one dedicated thread per session): `rx.recv()` → `wct_tree_walk(&job, root_pid,
-cursor)` → store `WctCompletion { cycle, scanned, total, cursor, batch, note }` in
-`WctState.completed[job_id]` and clear `in_flight`. No probe window ever waits on the worker.
+`dsh-wct-worker` (one dedicated thread per session): `rx.recv()` →
+`shared.backend.walk_wct(&job, root_pid, cursor)` → map the returned `WctWalk` onto
+`WctCompletion { cycle, scanned, total, cursor, batch, note }` in `WctState.completed[job_id]` and
+clear `in_flight`. No probe window ever waits on the worker.
+
+`ProbeShared` holds the session's `Arc<dyn Backend>`, so the worker never names `win_probes`.
+`WindowsBackend::walk_wct` calls `win_probes::wct_tree_walk(job, root_pid, cursor)` and maps
+`threads_seen`, `threads_walked`, `threads_failed`, `cycle`, `note`, `cursor`, `batch` one-to-one.
+A backend that leaves the trait default returns a skipped result: zeroed `threads_seen`,
+`threads_walked`, `threads_failed`, `cycle = None`, `batch = 0`, the input `cursor` unchanged, and
+the note `wct: skipped (this backend does not sample wait chains); cursor <c>`.
 
 ### Completion landing (next probe window)
 
@@ -127,6 +136,8 @@ access violation; recorded in `crates/win-ffi/PROBES.md`).
   session drains requests sequentially; the probe window only enqueues and drains a result map.
   `ProbeLoop::stop`/`Drop` close the request channel and join the worker, bounded by the batch in
   flight.
+  The worker reaches the walk only through `Backend::walk_wct`; non-test `probe_loop.rs` code no
+  longer references `win_probes::wct_tree_walk` (wave 5, §9).
 - No WCT entry point is called raw outside `wct.rs`: `win-probes::wct_tree_walk` builds on
   `WaitChainSession::open` / `walk_threads`, and the existing single-thread helpers
   (`thread_wait_chain`, `wct_cycle_for_thread`) are unchanged behind the same gate.
@@ -173,7 +184,8 @@ cargo test -p dsh-win-jobd --offline --lib                  # 96 unit tests incl
 cargo test -p dsh-win-jobd --offline --test supervision     # 13 tests incl. WCT rotation + later-batch cycle escalation, all pass
 ```
 
-These counts are from the fresh wave 4 runs on this host (see `docs/PROBES.md` §10).
+These counts are from the fresh wave 4 runs on this host (see `docs/PROBES.md` §10); the fresh
+wave-5 re-runs of the WCT-related filters are listed in §9.
 
 Selected measured lines (from `cargo test -p win-probes --offline --test wct_walk -- --nocapture --test-threads=1`):
 
@@ -226,6 +238,59 @@ Selected measured lines (from `cargo test -p win-probes --offline --test wct_wal
 - **Worker shutdown** joins the WCT worker after closing the request channel; a queued walk is
   finished before the join returns (bounded by `ceil(queue_len) * 130 ms`), which keeps the
   `WCT_GATE` invariant but can lengthen `--serve` shutdown when many quiet jobs are queued at once.
-- **Docs still to refresh outside this scope:** `README.md` (runtime WCT paragraph),
-  `docs/HANDOVER.md` §8/§10, `docs/INTERFACES.md` (`win_probes::WctTreeWalk` fields, cursor
-  signature, `win_probes::optional`).
+- **Docs outside this scope:** `README.md` (runtime WCT paragraph), `docs/HANDOVER.md` §8/§10 and
+  `docs/INTERFACES.md` are lead-owned; wave 5 mirrors the `Backend::walk_wct` / `WctWalk` signature
+  there.
+
+## 9. Wave 5 — walk behind the `Backend` seam
+
+The walk no longer sits directly inside the probe loop: the sidecar reaches it through the same
+`Backend` seam as spawn/log/health sampling. `win_probes::WctTreeWalk` / `wct_tree_walk` are
+unchanged; only the call site and the result type the sidecar speaks are new.
+
+| File | Change |
+| --- | --- |
+| `crates/dsh-win-jobd/src/backend.rs` | `WctWalk { threads_seen, threads_walked, threads_failed, cycle, note, cursor, batch }`; `Backend::walk_wct(&self, job, root_pid, cursor) -> WctWalk` with a default skipped result (`threads_seen`/`threads_walked`/`threads_failed` 0, `cycle: None`, `batch: 0`, input `cursor` unchanged, note `wct: skipped (this backend does not sample wait chains); cursor <c>`); unit test for the default. |
+| `crates/dsh-win-jobd/src/backend_win.rs` | `WindowsBackend::walk_wct` calls `win_probes::wct_tree_walk` and maps the seven fields one-to-one; unit test over an empty anonymous job. |
+| `crates/dsh-win-jobd/src/probe_loop.rs` | `ProbeShared` holds `Arc<dyn Backend>` from `Session::backend()`; `dsh-wct-worker` calls `shared.backend.walk_wct(...)` and maps `WctWalk` onto `WctCompletion`; no non-test reference to `win_probes::wct_tree_walk`; unit test for the mapping. Also (gate G12 find) every non-lease `Decision::Escalate` pins `lease_expires_at_ms` to `Some(now)`, and a probe-escalated `suspected_stall` row converts liveness renewals to `Quiet` (§9.1). |
+| `crates/dsh-win-jobd/tests/supervision.rs` | `RealChildBackend::walk_wct` delegates to `win_probes::wct_tree_walk` so the rotation and later-batch cycle tests still exercise the real walk through the trait; `ScriptBackend::walk_wct` returns scripted `WctWalk`s (a sequence with the last entry repeating). New `probe_loop_worker_escalates_a_backend_wct_cycle` drives a scripted `cycle = Some(true)` through the probe loop's worker; new `suspected_stall_is_not_downgraded_by_liveness_renewals` drives cycle-then-clean walks on a CPU-busy scripted tree; both plus the real-fixture later-batch test use `assert_stall_holds_quietly` across >= 4 probe windows on a 60 s lease (one `wct_is_cycle` escalation, zero `lease_restored`/`settled`/post-escalation `auto_renewed`/`no_output_hint`, row stays `suspected_stall` with a pinned lease). The later-batch test now parses the batch index and requires `batch >= 2` instead of the flaky literal `(batch 2`. |
+| `docs/WCT_WALK.md` | This section and the seam notes in §§3-4. |
+
+### 9.1 Escalation ownership and liveness renewals
+
+Gate G12 exposed two ways a stall verdict could be undone while the job stayed output-quiet:
+
+1. **Lease deadline.** `wct_is_cycle` and `drain3_livelock` escalations took the `else` branch of
+   `Decision::Escalate` and left the job's existing future lease deadline in place. `sweep_leases`
+   in `session.rs` sees `suspected_stall` with a future deadline as a renewed row and calls
+   `restore_lease` (`working` + `lease_restored`); the next completed walk then escalated again
+   (duplicate `watchdog_escalation`, row flapping). Every escalation in that branch now sets
+   `lease_expires_at_ms: Some(now)`, so the lease watchdog leaves the stalled row alone. An actual
+   `renew_lease` still sets a future deadline and restores the row by design.
+2. **Liveness renewals.** After an escalation, later windows without a fresh cycle report
+   `Heartbeat`, `NoOutputHint` or `BusyNoOutputRenew`. On a `suspected_stall` row that this probe
+   escalated (`window.escalation_emitted`), those decisions are converted to `Quiet`: no `working`
+   transition, no lease extension, no `escalation_emitted` reset. `AutoRenew` (real output
+   progress) and an explicit `renew_lease`/verdict still restore the row. A `suspected_stall` row
+   that only expired its lease and never emitted an escalation keeps its liveness renewals:
+   busy-no-output hint/renew extend the lease and the lease watchdog restores it (the busy-no-output
+   profile asserted by `busy_no_output_without_contract_hints_once_and_stays_working`, whose 400 ms
+   lease races its four 100 ms busy windows). Scoping the guard to escalated rows was deliberate:
+   the blanket row-state guard made that existing test fail deterministically even when run alone.
+
+Fresh wave-5 runs:
+
+```
+cargo test --offline -p dsh-win-jobd --lib probe_loop      # 5 passed; 0 failed
+cargo test --offline -p dsh-win-jobd --test supervision    # 15 passed; 0 failed
+cargo test --offline -p dsh-win-jobd --lib backend         # 5 passed; 0 failed
+cargo test --offline -p dsh-win-jobd --lib                 # 106 passed; 0 failed
+```
+
+`--lib backend` matches the three `backend::tests`, the one `backend_win::tests` and
+`probe_loop::tests::a_backend_walk_lands_in_the_worker_completion` (its name contains `backend`);
+`--lib probe_loop` matches the four existing probe-loop tests plus that mapping test. The two
+real-walk integration tests still pass through `RealChildBackend::walk_wct`; the later-batch test
+was repeated fresh after fixing its batch assertion (`batch >= 2`). The fixtures start `conhost`
+children that are job members too (2 threads each), so the deadlock process can land in batch 2
+or batch 3 depending on the pids Windows assigns; `(batch 2` was therefore never deterministic.

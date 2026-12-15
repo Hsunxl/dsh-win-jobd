@@ -138,3 +138,49 @@ await registry.health(jobId, { owner?, probes? })    // -> wire QueryHealthResul
   `watch()` and `health()`.
 - Message source: `{ kind: 'win-jobd-checkin', form: 'notice', summary }`; default message is a
   frozen `{ id, role: 'user', content: [{ type: 'text', text }], source }` (no host import).
+
+## Wave 5 additions (frozen in `docs/WAVE5_HARDENING.md`)
+
+### Daemon / wire
+
+- `jobs`/`job_events` retention: `--event-retention-max <n>` on `--serve` (default `50_000`, `0` =
+  unlimited), banner `event_retention_max`, boot line `event_retention_max=<n>`; pruning keeps the
+  newest `n` rows by `seq` and never renumbers `seq`.
+- `attach_events` result (additive to `AttachEventsResult`):
+  `{ events, earliest_seq?: i64, latest_seq?: i64, truncated: bool }`; `truncated` is true iff the
+  log is non-empty and `since_seq + 1 < earliest_seq` (events after the cursor were pruned).
+- `reconciled` events keep their existing payload keys and add `state` (`cancelled|failed`),
+  `exit_code: null` and `failure_class` (`reconcile_gone|reconcile_never_started`).
+- `crates/dsh-win-jobd/src/backend.rs`: `pub struct WctWalk { threads_seen, threads_walked,
+  threads_failed, cycle: Option<bool>, note, cursor, batch }` and
+  `Backend::walk_wct(&self, job: &JobObject, root_pid: u32, cursor: usize) -> WctWalk` (default
+  returns a skipped `wct:` note; `WindowsBackend` maps `win_probes::wct_tree_walk`). `probe_loop`'s
+  background WCT worker calls `Backend::walk_wct` instead of `win_probes` directly.
+- `win_probes::WctTreeWalk` / `wct_tree_walk(job, root_pid, cursor)` are unchanged in wave 5.
+
+### Adapter (`packages/dsh-win-jobd`)
+
+- Event projection: `settled` uses `payload_json.state/exit_code/failure_class` (fallback to the
+  old local derivation when absent); `reconciled` is treated as a settle event with the same
+  payload fields and a `previous_state` fallback for legacy daemons.
+- Pump lifetime: `_pumpLoop` keeps relaying `attach_events` while any controller (`attachController`)
+  or seam subscriber is attached, even with zero locally non-terminal jobs; it stops only when
+  closed or when neither live jobs nor consumers remain.
+- Retention gap: `SidecarClient.attachEvents` passes `earliest_seq` / `latest_seq` / `truncated`
+  through; on `truncated: true` the registry logs one warning naming the skipped range and continues
+  applying the returned events (seq jumps are accepted, never retried forever).
+- Profile policy: adapter defaults stay off; `packages/dsh-win-jobd/README.md` documents the
+  recommended `checkEveryMs` / `expectedMaxMs` / hook configuration and the tool plugin mount.
+
+### Host-context / gates / tools
+
+- `tools/host-context/verify-tools.mjs`: boots the real installed host stack + `WinJobdRegistry` +
+  `dsh-win-jobd/tool` and proves registration, model-visible tool schemas and execution through the
+  real tool path into `FakeSidecar`; evidence in `docs/HOST_CONTEXT_VERIFICATION.md`.
+- Gate `G12_WCT_ROTATION_CYCLE` (`tools/gate-client.mjs`, real-only in `tools/run-gates.mjs`, budget
+  120 s, launch args `--lease-ms 400 --probe-interval-ms 150 --startup-grace-ms 0`): phase A drives
+  `wct-child threads 12` for rotation coverage (`wct_total_threads > 8`, `wct_scanned_threads <= 8`,
+  >= 2 batches, `no cycle`, no escalation), phase B drives `wct-child deadlock` for exactly one
+  `watchdog_escalation` with `reason: wct_is_cycle` and `suspected_stall` without killing the job.
+- `tools/host-context/` remains the only place that loads installed host packages for verification;
+  the production plugin (`src/tool.mjs`) keeps its static `@deepseek-ai/dsh-tools` import.

@@ -253,10 +253,13 @@ The full workspace suite, the remaining integration tests (`broker_timeout`, `ev
 - **Memory sampling is off by default** and the working-set numbers come from
   `K32GetProcessMemoryInfo`; pids that refuse `PROCESS_VM_READ`/`OpenProcess` are silently skipped,
   so the sum is over accessible job processes, not a guarantee of every job member.
-- **The lease watchdog restores `suspected_stall` whenever `lease_expires_at_ms > now`.** The
-  `suspected_spin` and `startup_no_progress` paths set the deadline to `now` to prevent that; any
-  earlier escalation path (`drain3_livelock`, `wct_is_cycle`, `silent_windows_and_lease_expired`)
-  keeps its previous lease semantics, so an external actor that extends the lease can pull the row
-  back to `working` by design.
+- **A watchdog stall is sticky until output progress or an explicit renewal (wave-5 fix).** Every
+  probe-loop escalation (`suspected_spin`, `startup_no_progress`, `wct_is_cycle`, `drain3_livelock`,
+  `silent_windows_and_lease_expired`) sets `lease_expires_at_ms` to `now`, so `sweep_leases` does
+  not mistake the job's own still-future lease for a renewal and `restore_lease` only follows a real
+  `renew_lease` (future deadline). While the row is `suspected_stall`, liveness decisions
+  (`Heartbeat`, `GraceRenew`, `NoOutputHint`, `BusyNoOutputRenew`) are applied as `Quiet`: they do
+  not extend the lease, flip the row back to `working`, or clear `escalation_emitted`. Only output
+  progress (`AutoRenew`), an external `renew_lease`, or a Tier-1 verdict restores `working`.
 - **Not verified here:** the full workspace suite and `tools/run-gates.mjs` are run by the lead;
   gate G11 and the adapter JS changes live outside this scope.

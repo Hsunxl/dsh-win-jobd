@@ -76,6 +76,16 @@ pub fn run_stop(
         });
     }
 
+    // Claim stop ownership before any write or signal: once the polite signal ends the tree the
+    // log monitor sees EOF and would otherwise settle the row `failed(exit_code: ...)` before
+    // stage 4 runs. Claiming before the `stopping` transition closes the window between the row
+    // write and the signal as well. A stop with no live runtime (row survived a restart) has
+    // nothing to claim.
+    let runtime = session.runtime(&job_id);
+    if let Some(runtime) = runtime.as_ref() {
+        let _ = runtime.claim_stop();
+    }
+
     if let Some((kind, payload)) = request.pre_event.as_ref() {
         session
             .registry()
@@ -111,7 +121,7 @@ pub fn run_stop(
         })
         .map_err(registry_to_rpc)?;
 
-    let Some(runtime) = session.runtime(&job_id) else {
+    let Some(runtime) = runtime else {
         // The row survived a sidecar restart: no Job handle exists, so the tree cannot be gated.
         let settled = session
             .registry()
@@ -189,14 +199,24 @@ pub fn run_stop(
             session.backend().close_conpty(console);
         }
         if !runtime.claim_settlement() {
+            // A natural exit that settled before this stop claimed won the settlement; report the
+            // row's real terminal state instead of announcing a cancel that never happened.
+            let state = session
+                .registry()
+                .get_job(&job_id)
+                .ok()
+                .flatten()
+                .map(|row| row.state)
+                .unwrap_or(JobState::Cancelled);
             return Ok(StopOutcome {
-                state: JobState::Cancelled,
-                active_processes_after: 0,
+                state,
+                active_processes_after: runtime.active_processes(),
                 stages,
             });
         }
-        // Claim settlement first: the log monitor settles on process exit, and it must not win
-        // the race while this stage still runs. Only then prove the handles were released.
+        // The stop already claimed ownership before signalling (`claim_stop`), so the log
+        // monitor dropped its EOF settle; claiming settlement here keeps the stop the only
+        // settler while stage 4 proves the handles were released.
         if !tree.is_empty() {
             let release_started = Instant::now();
             let released = win_ffi::snapshot::wait_members_gone(&tree, 1_200).unwrap_or(false);

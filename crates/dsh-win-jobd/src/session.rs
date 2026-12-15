@@ -40,6 +40,11 @@ pub const MIN_LEASE_MS: u64 = 100;
 /// Default startup grace window in milliseconds (`--startup-grace-ms`, wave 4).
 pub const DEFAULT_STARTUP_GRACE_MS: u64 = 300_000;
 
+/// Default cap on retained `job_events` rows (`--event-retention-max`, wave 5 §1.1).
+///
+/// The registry keeps the newest `n` rows; `0` disables pruning (unlimited).
+pub const DEFAULT_EVENT_RETENTION_MAX: u64 = 50_000;
+
 /// Idle cadence of the lease watchdog, in milliseconds.
 ///
 /// It is also the upper bound on how long a renewed lease takes to pull a `suspected_stall` row
@@ -311,9 +316,27 @@ impl Session {
         backend: Arc<dyn Backend>,
         timing: TimingConfig,
     ) -> Result<Arc<Self>, SessionError> {
+        Self::start_with_event_retention(
+            cfg,
+            backend,
+            timing,
+            DEFAULT_EVENT_RETENTION_MAX,
+        )
+    }
+
+    /// Like [`Self::start`], with the `job_events` retention cap resolved from
+    /// `--event-retention-max` (wave 5 §1.1): the registry prunes oldest rows to keep at most
+    /// `event_retention_max` newest rows; `0` disables pruning.
+    pub fn start_with_event_retention(
+        cfg: SessionConfig,
+        backend: Arc<dyn Backend>,
+        timing: TimingConfig,
+        event_retention_max: u64,
+    ) -> Result<Arc<Self>, SessionError> {
         std::fs::create_dir_all(&cfg.state_dir)
             .map_err(|error| SessionError::Io(format!("create state dir: {error}")))?;
-        let registry = Registry::open(&cfg.registry_path())?;
+        let registry =
+            Registry::open_with_event_retention(&cfg.registry_path(), event_retention_max)?;
         let hub = NotificationHub::start().map_err(SessionError::Runtime)?;
         let session = Arc::new(Self {
             cfg,

@@ -24,6 +24,7 @@ use serde_json::Value;
 
 use win_ffi::job::{is_in_job, JobLimits, JobObject};
 use win_ffi::pipe::{self, IoStatus};
+use win_ffi::snapshot;
 use win_ffi::process::{self, ChildProcess, SpawnOptions, StdHandles};
 use win_ffi::sys::{self, Handle, OwnedHandle};
 
@@ -552,5 +553,87 @@ fn a_plain_daemon_reports_whether_the_host_already_puts_it_in_a_job() {
         "the daemon exited during startup"
     );
     assert_serves(&pipe_name, &token);
+    daemon.stop();
+}
+
+/// The helper broker is created by the daemon without breakaway and receives no Job of its own, so
+/// its Job membership must equal the daemon's. `broker_is_job_free()` stays a library self-check;
+/// this pins the inheritance assumption that makes the daemon's startup probe sufficient
+/// (`docs/JOB_NESTING.md`, wave 5).
+#[test]
+fn helper_broker_inherits_the_daemons_job_membership() {
+    let pipe_name = format!("\\\\.\\pipe\\{}", unique("broker-job"));
+    let token = token_hex();
+    let mut daemon = spawn_nested_daemon(&pipe_name, &token);
+    let banner_line = daemon
+        .stdout
+        .as_ref()
+        .expect("stdout reader")
+        .next_line(Duration::from_secs(30))
+        .expect("no startup banner on stdout within 30 s");
+    let banner: Value = serde_json::from_str(&banner_line)
+        .unwrap_or_else(|error| panic!("bad banner {banner_line:?}: {error}"));
+    let daemon_pid = banner["pid"].as_u64().expect("banner pid") as u32;
+    assert_eq!(
+        banner["job_nesting"],
+        serde_json::json!({"in_job": true, "policy": "warn_continue"})
+    );
+
+    // One pipe-mode start_job: the first one lazily starts the helper broker child.
+    let mut client = connect(&pipe_name);
+    let hello = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "hello",
+        "params": { "token": token, "client_name": "broker-job-test", "proto_version": 1 }
+    });
+    write_frame(&mut client, hello.to_string().as_bytes());
+    let reply: Value = serde_json::from_slice(&read_frame(&mut client)).expect("hello reply json");
+    assert!(reply.get("error").is_none(), "hello refused: {reply}");
+    let start = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "start_job",
+        "params": {
+            "session_id": "broker-job-test",
+            "command": "cmd /c exit 0",
+            "cwd": daemon.dir.to_string_lossy(),
+            "done_condition": "manual",
+            "mode": "pipe",
+            "log_path": daemon.dir.join("broker-job.log").to_string_lossy(),
+            "output_bytes_cap": 1048576u64,
+            "startup_grace_ms": 0u64
+        }
+    });
+    write_frame(&mut client, start.to_string().as_bytes());
+    let reply: Value = serde_json::from_slice(&read_frame(&mut client)).expect("start_job reply json");
+    assert!(reply.get("error").is_none(), "start_job refused: {reply}");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let broker_pid = loop {
+        let child = snapshot::processes()
+            .into_iter()
+            .find(|row| row.parent_pid == daemon_pid && row.pid != daemon_pid)
+            .map(|row| row.pid);
+        if let Some(pid) = child {
+            break pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the daemon never spawned its helper broker"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let broker = process::open_process(sys::PROCESS_QUERY_LIMITED_INFORMATION, broker_pid)
+        .unwrap_or_else(|error| panic!("open helper broker {broker_pid}: {error}"));
+    assert!(
+        is_in_job(Handle::NULL, broker.handle()).expect("helper broker membership"),
+        "the helper broker must report as being inside a job"
+    );
+    let job = daemon.job.as_ref().expect("test job");
+    assert!(
+        job.is_in_job(broker.handle()).expect("helper broker outer job membership"),
+        "the helper broker must inherit the daemon's outer job"
+    );
     daemon.stop();
 }

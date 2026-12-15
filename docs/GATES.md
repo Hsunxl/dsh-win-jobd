@@ -1,4 +1,4 @@
-# Acceptance gates (G1–G11)
+# Acceptance gates (G1–G12)
 
 Driven by `tools/run-gates.mjs` over `tools/gate-client.mjs` (wire client + gate bodies). Protocol under test:
 `crates/jobd-proto/src/types.rs` — u32 LE length prefix + JSON-RPC 2.0 over a named pipe, `hello` with the
@@ -6,7 +6,7 @@ lock-file token (`docs/CONTRACT_V1.md`, `docs/JOBD_CLI.md`). Each gate boots its
 `--state-dir`, parses the one-line stdout banner, drives the scenario, then tears everything down.
 
 ```bash
-node tools/run-gates.mjs --exe <dsh-win-jobd.exe>                     # all eleven gates, JSON on stdout
+node tools/run-gates.mjs --exe <dsh-win-jobd.exe>                     # all twelve gates, JSON on stdout
 node tools/run-gates.mjs --exe <exe> --only G5_CONPTY_LIVE_RPC --keep    # one gate, scratch tree kept
 node tools/run-gates.mjs --exe "node tools/mock-sidecar.mjs"             # harness self-test, real-only gates SKIP
 node tools/gate-client.mjs G7_STALL_WATCHDOG_FENCING_CAS --exe <exe>      # one gate, single JSON line
@@ -25,10 +25,11 @@ errors, console bytes, lease tokens, and the daemon's own registry event log. Wh
 anything without kernel streams, the gate is marked real-only and the mock runner SKIPs it instead of pretending:
 `G1_50_CONCURRENT_EOF_BROKER`, `G4_TREE_IMMEDIATE_RMDIR`, `G5_CONPTY_LIVE_RPC`, `G6_QUIET_CPU_AUTO_RENEW`,
 `G7_STALL_WATCHDOG_FENCING_CAS`, `G8_LIVELOCK_AND_PUSH_MONITOR`, `G9_EXIT_CODE_CUSTODY`,
-`G10_EVENT_STREAM_INTEGRITY`, `G11_SUPERVISION_TIMERS`. `G2` and `G3` still run against the in-memory mock for wire-level
+`G10_EVENT_STREAM_INTEGRITY`, `G11_SUPERVISION_TIMERS`, `G12_WCT_ROTATION_CYCLE`. `G2` and `G3` still run against the in-memory mock for wire-level
 triage, and every mock result carries the note that it proves the protocol path only. The legacy escalation
 gates (`G6`, `G7`, `G8`, `G10`) pass `--startup-grace-ms 0` on the server command line because they measure
-the pre-wave-4 escalation clock; `G11` arms per-job grace where it tests it.
+the pre-wave-4 escalation clock; `G11` arms per-job grace where it tests it. `G12` runs on the same fast
+probe clock with grace off server-side and per-job (`startup_grace_ms: 0`).
 
 ## G1_50_CONCURRENT_EOF_BROKER — budget 120 s
 - Scenario: temp `git init` repo; 50 concurrent `start_job "git status"` (env `GIT_OPTIONAL_LOCKS=0`, so git never
@@ -189,10 +190,40 @@ the pre-wave-4 escalation clock; `G11` arms per-job grace where it tests it.
 - Timers/grace design: `docs/WAVE4_SUPERVISION.md`; host-context delivery proof (the notice enters a real
   host model request) is `docs/HOST_CONTEXT_VERIFICATION.md`.
 
+## G12_WCT_ROTATION_CYCLE — budget 120 s
+- Scenario: `--lease-ms 400 --probe-interval-ms 150 --startup-grace-ms 0`; both phases start manual jobs with
+  `lease_ms: 60000`, `startup_grace_ms: 0`, logs under the gate logs dir. Fixture resolution: `DSH_WCT_CHILD`
+  (an explicit override must exist), else `wct-child.exe` next to `--exe` when it names an `.exe`, else
+  `target/release/wct-child.exe` / `target/debug/wct-child.exe` under the repo root; a missing fixture is a
+  FAIL check naming what was tried.
+  A (rotation): `"<wct-child>" threads 12`; poll `query_health` until `wct_total_threads > 8`,
+  `wct_scanned_threads` is in `1..=8`, and at least two distinct batches/cursors are observed with `wct_note`
+  containing `wct: walked`, `thread(s)`, `no cycle`, `(batch `, `cursor `. While the rotation is observed the
+  gate keeps the job's declared 60 s lease fresh with client `renew_lease` calls (~100 ms): the probe liveness
+  heartbeat renews against the server-level 400 ms lease, so a quiet job would otherwise hit
+  `silent_windows_and_lease_expired` before two batches complete. Assert no `watchdog_escalation`, no `settled`
+  event and row state `working`; then force stop and assert `stop_job` returns `cancelled` and the `settled`
+  event payload parses with `state == "cancelled"`, no `exit_code` and no `failure_class: "exit_code:*"`.
+  B (cycle): `"<wct-child>" deadlock`; wait for a `watchdog_escalation` event for the job with
+  `payload.reason == "wct_is_cycle"`. Assert exactly one such event (probe windows are drained after the first
+  one), `payload.health.wct_is_cycle == true`, `wct_note` containing `cycle found`, `thread(s)`, `(batch `,
+  `output_progress == false`, `grace_active == false`, the payload carries `tail_excerpt`, row state is
+  `suspected_stall`, no `settled` event was emitted (sampling never kills, R8), and `query_health` still answers
+  with `active_processes >= 1`. Then force stop with the same strict `cancelled` reply and `settled` payload
+  assertions (a `failed(exit_code: ...)` settle is a failure and its payload is recorded in `samples[]`).
+- Pass: 13 checks (fixture availability, both job starts, rotation window, note pieces, working + no escalation,
+  exactly-once escalation, escalation health payload, row `suspected_stall`, no settle + tree alive, two strict
+  stop/settled checks, wall clock <= 120 s). `detail` reports total events and elapsed ms.
+- Fails on: a missing fixture, fewer than two rotation batches or `wct_total_threads <= 8`, any escalation or
+  settle during rotation, duplicate `wct_is_cycle` events, a row that does not stay `suspected_stall`, missing
+  or wrong health fields/`tail_excerpt`, a deadlocked tree that gets killed, `active_processes == 0` before stop,
+  or a stop whose `settled` payload is `failed(exit_code: ...)` instead of `cancelled`.
+- Rotation/escalation design: `docs/WCT_WALK.md`; the gate is real-only because the mock has no WCT walker.
+
 ## Triage
 - `startup_failure: ...` — no banner: `detail` carries `sidecar_stderr` and `sidecar_rc` verbatim.
 - Run the mock first (`--exe "node tools/mock-sidecar.mjs"`): a mock PASS with a real FAIL isolates protocol work
-  from kernel work. The mock has no process semantics, so G1 and G4–G11 are auto-skipped for it (override:
+  from kernel work. The mock has no process semantics, so G1 and G4–G12 are auto-skipped for it (override:
   `--force-real`).
 - `--only G7_STALL_WATCHDOG_FENCING_CAS --keep` keeps the scratch tree and the sidecar `--state-dir`; the real path
   goes to stderr while the JSON report redacts `os.tmpdir()` as `<tmp>`.
@@ -200,22 +231,27 @@ the pre-wave-4 escalation clock; `G11` arms per-job grace where it tests it.
 
 ## Latest real run
 
-`target/release/dsh-win-jobd.exe` after the wave-4 integration, Windows 11 `10.0.26300.10251`, one run of
-`node tools/run-gates.mjs` (11 gates, 0 fail, 0 skip):
+`target/release/dsh-win-jobd.exe` after the wave-5 integration, Windows 11 `10.0.26300.10251`, one run of
+`node tools/run-gates.mjs` (12 gates, 0 fail, 0 skip):
 
 | Gate | Result | Observed |
 | --- | --- | --- |
-| G1 | PASS 19.5 s | 9/9 checks, 52/52 accepted, 50/50 exit 0, server handle delta 1, broker pid live |
-| G2 | PASS 2.6 s | 8/8 checks, `process_seq_matched` true, stop `cancelled`, `active_processes_after == 0` |
-| G3 | PASS 37.0 s | 6/6 checks, `peak == final == 16 777 216`, self-settled `cancelled` |
-| G4 | PASS 0.6 s | 5/5 checks, `stop_ms 72`, `rm_ms 2` |
-| G5 | PASS 1.7 s | 4/4 checks, live console output, `0x03` stop, `stop_ms 1273` |
+| G1 | PASS 20.4 s | 9/9 checks, 52/52 accepted, 50/50 exit 0, server handle delta 1, broker pid live |
+| G2 | PASS 2.7 s | 8/8 checks, `process_seq_matched` true, stop `cancelled`, `active_processes_after == 0` |
+| G3 | PASS 39.5 s | 6/6 checks, `peak == final == 16 777 216`, self-settled `cancelled` |
+| G4 | PASS 1.7 s | 5/5 checks, `stop_ms 1270`, `rm_ms 2` |
+| G5 | PASS 1.5 s | 4/4 checks, live console output, `0x03` stop, `stop_ms 1272` |
 | G6 | PASS 1.9 s | 5/5 checks, `max_token=5`, `working>suspected_stall>working>suspected_stall>completed` |
-| G7 | PASS 1.7 s | 9/9 checks, stale verdict `-32009`, valid terminate -> `watchdog_terminated` |
-| G8 | PASS 2.8 s | 5/5 checks, `Drain3` livelock escalation, monitor matched, wake 0 ms |
-| G9 | PASS 12.5 s | 2/2 checks, 120/120 immediate exits report exit 0 |
-| G10 | PASS 8.7 s | 19/19 checks, 50 events, offline window replay on reconnect, elapsed 8.6 s |
-| G11 | PASS 13.2 s | 32/32 checks, 81 events, timers/grace/progress/probes, elapsed 13.0 s |
+| G7 | PASS 2.9 s | 9/9 checks, stale verdict `-32009`, valid terminate -> `watchdog_terminated` |
+| G8 | PASS 3.9 s | 5/5 checks, `Drain3` livelock escalation, monitor matched, wake 0 ms |
+| G9 | PASS 12.7 s | 2/2 checks, 120/120 immediate exits report exit 0 |
+| G10 | PASS 11.1 s | 19/19 checks, 49 events, offline window replay on reconnect, elapsed 10.9 s |
+| G11 | PASS 20.4 s | 32/32 checks, 84 events, timers/grace/progress/probes, elapsed 20.2 s |
+| G12 | PASS 5.3 s | 13/13 checks, 25 events, rotation batches then later-batch deadlock escalated once, strict stop-settled cancelled, elapsed 5.1 s |
 
-`G6` and `G7` pass with `--startup-grace-ms 0`; `G11` passes with the same flag and an explicit per-job
-`startup_grace_ms: 900` for its grace phase.
+`G6`, `G7`, `G8` and `G10` pass with `--startup-grace-ms 0`; `G11` passes with the same flag and an explicit
+per-job `startup_grace_ms: 900` for its grace phase; `G12` runs on the same fast probe clock with grace off
+server-side and per job. G12 also exposed two daemon races now fixed and covered: stop ownership
+(`claim_stop` before signalling, so a stopped row settles `cancelled` rather than `failed(exit_code)`), and
+stall stickiness (escalations pin the lease deadline to `now`, and liveness renewals cannot downgrade a
+probe-escalated `suspected_stall` row, so `wct_is_cycle` fires once with no `lease_restored` bounce).

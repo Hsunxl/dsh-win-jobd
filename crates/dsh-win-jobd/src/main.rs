@@ -78,7 +78,12 @@ fn serve_sidecar(serve: ServeArgs) -> ExitCode {
         user_hash: paths::owner_hash8(),
         stop_budget_ms: dsh_win_jobd::DEFAULT_STOP_BUDGET_MS.max(1),
     };
-    let session = match Session::start(config, backend::default_backend(), serve.timing()) {
+    let session = match Session::start_with_event_retention(
+        config,
+        backend::default_backend(),
+        serve.timing(),
+        serve.event_retention_max,
+    ) {
         Ok(session) => session,
         Err(error) => {
             return startup_failure(ExitCode::RegistryFailed, "registry_failed", &error.to_string());
@@ -160,6 +165,7 @@ fn serve_sidecar(serve: ServeArgs) -> ExitCode {
         "job_nesting": job_membership.banner_field(),
         "startup_grace_ms": timing.startup_grace_ms,
         "sample_memory": timing.sample_memory,
+        "event_retention_max": serve.event_retention_max,
     });
     println!("{banner}");
     use std::io::Write;
@@ -178,12 +184,13 @@ fn serve_sidecar(serve: ServeArgs) -> ExitCode {
         .map(|info| format!("{} ({})", info.libversion, info.module_path))
         .unwrap_or_else(|error| format!("unavailable: {error}"));
     eprintln!(
-        "dsh-win-jobd: sqlite={} probe_ms={} lease_ms={} startup_grace_ms={} probe_memory={} state_dir={} pipe={pipe_name}",
+        "dsh-win-jobd: sqlite={} probe_ms={} lease_ms={} startup_grace_ms={} probe_memory={} event_retention_max={} state_dir={} pipe={pipe_name}",
         engine,
         timing.probe_interval_ms,
         timing.lease_ms,
         timing.startup_grace_ms,
         timing.sample_memory,
+        serve.event_retention_max,
         serve.state_dir.display()
     );
 

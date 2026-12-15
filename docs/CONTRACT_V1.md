@@ -45,6 +45,7 @@ Wrong `proto_version` -> `ERR_UNSUPPORTED_PROTO` (-32002).
 `write_stdin`, `apply_watchdog_verdict`, `monitor_job`, `set_checkin`.
 Shapes live in `crates/jobd-proto/src/types.rs`; that file is the normative definition.
 Wave-4 supervision semantics are frozen in `docs/WAVE4_SUPERVISION.md` §1-§2 (see §8 below).
+Wave-5 retention and reconciled-payload additions are additive to protocol v1 (see §9 below).
 
 ## 5. Persistence
 
@@ -63,6 +64,12 @@ Wave-4 additive columns (older databases gain them with `ALTER TABLE jobs ADD CO
 `deadline_at_ms`, `progress_contract_json`.
 
 `job_events` columns: `seq INTEGER PK AUTOINCREMENT`, `job_id`, `ts_ms`, `fencing_token`, `kind`, `payload_json`.
+
+Retention (wave 5, §9): the daemon keeps at most the newest `n` `job_events` rows ordered by
+`seq` (`--event-retention-max <n>`, default `50000`, `0` = unlimited). Pruning runs inside the
+same transaction as each appended event and once when the database is opened (so an oversized log
+shrinks on the next start even without new events); `seq` stays monotonic (`AUTOINCREMENT` never
+reuses numbers, so holes are expected at the front of the log) and `jobs` rows are never touched.
 
 ## 6. Fencing and quarantine
 
@@ -135,3 +142,32 @@ Additive to protocol version 1: old peers ignore the new optional fields. Normat
   timers.
 - Timers are persisted on the row, so overdue timers fire on the first scheduler tick after a
   daemon restart (with coalescing).
+
+## 9. Wave 5 additive surface (event retention and reconciled payload)
+
+Additive to protocol version 1: old peers ignore the new optional fields and keep working.
+
+- `job_events` retention: `--event-retention-max <n>` (default `50000`, `0` disables pruning;
+  non-numeric or negative values are bad arguments). When `n > 0`, the registry keeps at most
+  the newest `n` rows ordered by `seq`: every append prunes inside its own transaction and an
+  oversized log is pruned once when the database is opened, so it shrinks on the next start even
+  without new events. Pruning never deletes an event newer than the newest `n` and never touches
+  `jobs` rows. `seq` stays monotonic (`AUTOINCREMENT`), so pruned numbers are never reused and
+  holes at the front of the log are expected. `events_since(since_seq, limit)` is unchanged: rows
+  with `seq > since_seq` ascending, capped by the page limit; after pruning the first returned
+  `seq` may be greater than `since_seq + 1`.
+- `attach_events` result gains three additive fields:
+  - `earliest_seq` (`i64`, omitted when the log is empty): smallest `seq` currently retained.
+  - `latest_seq` (`i64`, omitted when the log is empty): largest `seq` currently retained (the
+    last appended `seq`).
+  - `truncated` (`bool`, always present, default `false`): `true` iff the log is non-empty and
+    `since_seq + 1 < earliest_seq`, i.e. at least one event after the caller's cursor was pruned;
+    `false` otherwise (including an empty log or `since_seq >= earliest_seq - 1`).
+  Old clients that ignore the extra keys still see a valid `events` array; new clients treat a
+  `truncated: true` page as a gap and continue from the returned `events`.
+- `reconciled` event payload (written by `reconcile` when a gone job is settled) keeps every
+  existing key (`verdict`, `previous_state`, `process_seq_mismatch`, `root_pid`, `process_seq`)
+  and adds `state` (`cancelled` for `stopping`/`uncertain` rows, `failed` otherwise),
+  `exit_code` (`null` on this path) and `failure_class` (`reconcile_gone`, or
+  `reconcile_never_started` for a `spawning` row). The persisted row state matches `state`.
+  `settled` events are unchanged.

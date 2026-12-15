@@ -266,3 +266,45 @@ boundary in `docs/HANDOVER.md`.
   `node scripts/privacy-audit.mjs`, `node scripts/check-upstream-redlines.mjs`.
 - Update `README.md`, `PLAN.md`, `docs/GATES.md` run table, `docs/INTERFACES.md`,
   `docs/HANDOVER.md` (state, §10 backlog, decisions), then commit and push.
+
+## 10. Acceptance evidence (wave-5 integration)
+
+All runs fresh on Windows 11 `10.0.26300.10251`, release binary `target/release/dsh-win-jobd.exe`
+(1,369,088 B), from the integrated tree:
+
+- Rust: `cargo test --workspace --offline` -> **338 passed / 0 failed** (43 test targets; new
+  `event_retention` real-daemon test, `job_nesting` 3/3 incl. helper-broker inheritance,
+  `supervision` 15/15 incl. Backend seam + sticky-stall cycle tests, 106 `dsh-win-jobd` lib tests).
+- Adapter: `cd packages/dsh-win-jobd && node --test test/` -> **164 passed / 0 failed**
+  (`event-projection.test.mjs` 16, `checkin.test.mjs` 40, existing real-daemon smoke 2/2).
+- Gates: `node tools/run-gates.mjs --exe target/release/dsh-win-jobd.exe` -> **12/12 PASS**, 0 fail,
+  0 skip (G12 13/13 checks, 5.3 s); mock self-test 12 total / 3 pass / 0 fail / 9 skip with G12 SKIP.
+- Host context: `verify-wake.mjs` 4/4, `verify-tools.mjs` 4/4, `check-route.mjs` PASS.
+- Privacy audit: 0 hits across 159 files; upstream redlines CLEAR.
+
+Two daemon races surfaced while building gate G12 and were fixed in this wave (recorded in
+`docs/GATES.md` and `docs/PROBES.md`):
+
+1. `stop.rs` never called `JobRuntime::claim_stop()` (the method existed with the doc comment saying
+   stop must claim first), so the log monitor could settle a stopped job `failed(exit_code:
+   -1073741510)` before the stop transition applied; `stop_job` still replied `cancelled`. Fixed by
+   claiming stop before the `stopping` transition/signal and returning the row's real state when
+   settlement was already claimed; asserted by `tests/event_stream.rs` (settled payload `state =
+   cancelled`, no exit code, no `exit_code:*` failure class) and G12 phase A/B.
+2. Probe-loop escalations for `wct_is_cycle`/`drain3_livelock` left a job's own still-future lease
+   in place, so the lease watchdog's `restore_lease` bounced `suspected_stall -> working` and the next
+   WCT completion escalated again; liveness renewals (`Heartbeat`/`GraceRenew`/`NoOutputHint`/
+   `BusyNoOutputRenew`) could likewise downgrade a probe-escalated stall. Fixed by pinning
+   `lease_expires_at_ms = now` on every escalation and converting liveness renewals on a
+   probe-escalated `suspected_stall` row to `Quiet`; only output progress, an explicit `renew_lease`
+   or a verdict restores `working`; asserted by `tests/supervision.rs` (exactly one `wct_is_cycle`,
+   zero `lease_restored`, row stays `suspected_stall` across probe windows) and G12 phase B.
+
+Deviations from the frozen text above, all documented in owner docs:
+
+- Retention cap lives on the registry/session (`Session::start_with_event_retention`) instead of
+  adding a required field to `SessionConfig` (test literals across crates construct it directly).
+- `stop.rs` claim/actual-state fix was made by the lead during integration (unowned by any task).
+- `helper_broker_inherits_the_daemons_job_membership` added by the lead to `tests/job_nesting.rs`.
+- `verify-tools.mjs` added a fourth check (`provider-swap-activates`: `dsh-jobs-local` inert then
+  swapping in `WinJobdRegistry` re-registers both tools) beyond the three listed in §7.

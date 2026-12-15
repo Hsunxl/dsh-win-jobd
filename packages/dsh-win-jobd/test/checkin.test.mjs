@@ -1,8 +1,9 @@
 /**
- * Wave 4 adapter tests: check-in config hooks, set_checkin/query_health probes,
- * notice delivery for every supervision event, the wake budget and the
- * host-free model tool factory. No test spawns a daemon or opens a pipe: the
- * sidecar is a scripted FakeSidecar and owner agents are plain stubs.
+ * Wave 4/5 adapter tests: check-in config hooks, set_checkin/query_health probes,
+ * notice delivery for every supervision event, the wake budget, the documented
+ * profile policy example config and the host-free model tool factory. No test
+ * spawns a daemon or opens a pipe: the sidecar is a scripted FakeSidecar and
+ * owner agents are plain stubs.
  * @module dsh-win-jobd/test/checkin
  */
 
@@ -23,8 +24,10 @@ import {
   DEFAULT_MAX_CHECKIN_WAKES,
   MAX_CHECKIN_MS,
   buildCheckinNoticeText,
+  checkinNoticeSummary,
   createCheckinUserMessage,
   defaultCreateUserMessage,
+  formatHealthHighlights,
   formatCheckinTime,
   isEmptyProgressContract,
   normalizeProgressContract,
@@ -106,7 +109,7 @@ async function compose(handlers, config = {}, options = {}) {
 /** Start one job and wait until its start_job reply was adopted. */
 async function startJob(registry, sidecar, options = {}) {
   const before = sidecar.count('start_job')
-  const spec = { kind: 'bash', label: options.label ?? 'long-job' }
+  const spec = { kind: options.kind ?? 'bash', label: options.label ?? 'long-job' }
   if (options.owner !== undefined) spec.owner = options.owner
   const id = registry.start(spec)
   await until(() => sidecar.count('start_job') === before + 1, { label: 'start_job call' })
@@ -341,34 +344,46 @@ test('checkin: default user message is frozen with the checkin source kind', () 
 
 test('checkin: notice text builders name the job and stay actionable per kind', () => {
   const job = { id: 'bash-abc', kind: 'bash', label: 'train model', state: 'working' }
-  const health = { silent_windows: 1, busy_no_output_windows: 4, wct_note: 'wct: walked 8/8 thread(s) (batch 1, cursor 8), no cycle', output_progress: false }
+  const health = { silent_windows: 1, busy_no_output_windows: 4, active_processes: 3, grace_active: false, wct_note: 'wct: walked 8/8 thread(s) (batch 1, cursor 8), no cycle', output_progress: false, contract_satisfied: false, wct_is_cycle: false }
   const due = buildCheckinNoticeText({
     job,
     health,
     notice: { kind: 'checkin_due', state: 'working', dueAtMs: 1000, firedAtMs: 1010, checkEveryMs: 5000, missedPeriods: 3, nextCheckDueMs: 6000, deadlineAtMs: 9000 },
   })
   assert.match(due, /Periodic check-in/)
+  assert.match(due, /background job bash-abc/)
   assert.match(due, /bash-abc/)
+  assert.match(due, /kind: bash/)
+  assert.match(due, /label: train model/)
   assert.match(due, /train model/)
   assert.match(due, /state: working/)
   assert.match(due, /silent_windows=1/)
   assert.match(due, /busy_no_output_windows=4/)
+  assert.match(due, /active_processes=3/)
+  assert.match(due, /grace_active=false/)
+  assert.match(due, /output_progress=false/)
+  assert.match(due, /contract_satisfied=false/)
+  assert.match(due, /wct_is_cycle=false/)
   assert.match(due, /wct_note=wct: walked 8\/8/)
   assert.match(due, /missed_periods=3/)
   assert.ok(due.includes(formatCheckinTime(6000)))
-  assert.match(due, /job_output/)
-  assert.match(due, /job_health/)
-  assert.match(due, /job_watch/)
+  assert.match(due, /call job_output\(\{ job_id: "bash-abc" \}\)/)
+  assert.match(due, /job_health\(\{ job_id: "bash-abc", memory: true \}\)/)
+  assert.match(due, /job_watch\(\{ job_id: "bash-abc", check_every_ms, expected_max_ms, progress_contract \}\)/)
+  assert.match(due, /job_kill\(\{ job_id: "bash-abc" \}\)/)
   const deadline = buildCheckinNoticeText({
     job,
     health,
     notice: { kind: 'checkin_deadline', state: 'working', deadlineAtMs: 9000, expectedMaxMs: 3600000, checkEveryMs: 5000 },
   })
   assert.match(deadline, /Estimated maximum duration reached/)
+  assert.match(deadline, /kind: bash/)
+  assert.match(deadline, /state: working/)
   assert.match(deadline, /expected_max_ms=3600000/)
-  assert.match(deadline, /job_health/)
-  assert.match(deadline, /job_watch/)
-  assert.match(deadline, /job_kill/)
+  assert.match(deadline, /Periodic check-in remains armed every 5000 ms/)
+  assert.match(deadline, /job_health\(\{ job_id: "bash-abc", memory: true \}\)/)
+  assert.match(deadline, /job_watch\(\{ job_id: "bash-abc", expected_max_ms \}\)/)
+  assert.match(deadline, /job_kill\(\{ job_id: "bash-abc" \}\)/)
   assert.ok(deadline.includes(formatCheckinTime(9000)))
   const grace = buildCheckinNoticeText({
     job: { ...job, state: 'suspected_stall' },
@@ -376,8 +391,13 @@ test('checkin: notice text builders name the job and stay actionable per kind', 
     notice: { kind: 'startup_no_progress', state: 'suspected_stall', startupGraceMs: 300000, elapsedMs: 301000, tailExcerpt: 'still booting' },
   })
   assert.match(grace, /Startup grace/)
+  assert.match(grace, /kind: bash/)
+  assert.match(grace, /state: suspected_stall/)
   assert.match(grace, /will not be renewed automatically/)
-  assert.match(grace, /job_kill/)
+  assert.match(grace, /job_output\(\{ job_id: "bash-abc" \}\)/)
+  assert.match(grace, /job_health\(\{ job_id: "bash-abc", memory: true \}\)/)
+  assert.match(grace, /job_watch\(\{ job_id: "bash-abc", progress_contract:/)
+  assert.match(grace, /job_kill\(\{ job_id: "bash-abc" \}\)/)
   assert.match(grace, /still booting/)
   const hint = buildCheckinNoticeText({
     job,
@@ -385,19 +405,69 @@ test('checkin: notice text builders name the job and stay actionable per kind', 
     notice: { kind: 'no_output_hint', state: 'working', busyNoOutputWindows: 4, threshold: 4, tailExcerpt: 'cc1' },
   })
   assert.match(hint, /No-output hint/)
+  assert.match(hint, /kind: bash/)
   assert.match(hint, /no progress contract/)
   assert.match(hint, /threshold=4/)
   assert.match(hint, /Hint only: no state change/)
   assert.match(hint, /progress_contract/)
+  assert.match(hint, /job_output\(\{ job_id: "bash-abc" \}\)/)
+  assert.match(hint, /job_health\(\{ job_id: "bash-abc", memory: true \}\)/)
+  assert.match(hint, /job_watch\(\{ job_id: "bash-abc", progress_contract:/)
   const spin = buildCheckinNoticeText({
     job,
     health,
     notice: { kind: 'suspected_spin', state: 'working', progressContract: { files: ['out.bin'], log_patterns: ['epoch'] }, tailExcerpt: 'spin' },
   })
   assert.match(spin, /Suspected spin/)
+  assert.match(spin, /kind: bash/)
   assert.match(spin, /out\.bin/)
-  assert.match(spin, /job_health/)
-  assert.match(spin, /job_kill/)
+  assert.match(spin, /job_health\(\{ job_id: "bash-abc", memory: true \}\)/)
+  assert.match(spin, /job_output\(\{ job_id: "bash-abc" \}\)/)
+  assert.match(spin, /job_watch\(\{ job_id: "bash-abc", progress_contract \}\)/)
+  assert.match(spin, /job_watch\(\{ job_id: "bash-abc", expected_max_ms \}\)/)
+  assert.match(spin, /job_kill\(\{ job_id: "bash-abc" \}\)/)
+  const other = buildCheckinNoticeText({ job, health: null, notice: { kind: 'mystery', state: 'working' } })
+  assert.match(other, /Check-in notice \(mystery\)/)
+  assert.match(other, /kind: bash/)
+  assert.match(other, /no highlights available/)
+  assert.match(other, /job_output\(\{ job_id: "bash-abc" \}\)/)
+  assert.match(other, /job_watch\(\{ job_id: "bash-abc" \}\)/)
+  assert.match(other, /job_kill\(\{ job_id: "bash-abc" \}\)/)
+})
+
+test('checkin: health highlights and the source summary name the job identity and cycle/grace fields', () => {
+  assert.equal(formatHealthHighlights(null), 'Health: (no highlights available).')
+  const highlights = formatHealthHighlights({
+    silent_windows: 2,
+    busy_no_output_windows: 4,
+    active_processes: 3,
+    grace_active: false,
+    output_progress: false,
+    contract_satisfied: true,
+    wct_is_cycle: true,
+    wct_cycle: false,
+    wct_note: 'wct: walked 8/12 thread(s) (batch 2, cursor 8), cycle found',
+  })
+  assert.match(highlights, /silent_windows=2/)
+  assert.match(highlights, /busy_no_output_windows=4/)
+  assert.match(highlights, /active_processes=3/)
+  assert.match(highlights, /grace_active=false/)
+  assert.match(highlights, /output_progress=false/)
+  assert.match(highlights, /contract_satisfied=true/)
+  assert.match(highlights, /wct_is_cycle=true/)
+  assert.doesNotMatch(highlights, /wct_cycle=/)
+  assert.match(highlights, /wct_note=wct: walked 8\/12/)
+  assert.match(formatHealthHighlights({ wct_cycle: true }), /wct_cycle=true/, 'the legacy wct_cycle spelling still prints')
+  const job = { id: 'bash-abc', kind: 'bash', label: 'train model', state: 'working' }
+  const summary = checkinNoticeSummary('checkin_due', job)
+  assert.ok(summary.length <= 120)
+  assert.match(summary, /check-in due/)
+  assert.match(summary, /bash-abc/)
+  assert.match(summary, /kind: bash/)
+  assert.match(summary, /label: train model/)
+  assert.match(summary, /state: working/)
+  assert.match(checkinNoticeSummary('checkin_deadline', job), /check-in deadline/)
+  assert.ok(checkinNoticeSummary('startup_no_progress', { ...job, label: 'x'.repeat(300) }).length <= 120)
 })
 
 // ---------------------------------------------------------------------------
@@ -497,6 +567,59 @@ test('checkin: per-spec hooks override config defaults and 0 disables a timer', 
   assert.deepEqual(normal.progress_contract, { files: ['global.bin'], log_patterns: [] })
   assert.deepEqual(seenProgressHooks, ['normal'])
   await stop()
+})
+
+test('checkin: the documented profile policy example config is accepted and applied per kind', async () => {
+  const policy = {
+    checkEveryMs: 120_000,
+    expectedMaxMs: 1_800_000,
+    startupGraceMs: 300_000,
+    checkinDelivery: 'wakeup',
+    maxCheckinWakes: 12,
+    createUserMessage: null,
+    checkinFor: spec => {
+      if (spec.kind === 'workflow') return { checkEveryMs: 60_000, expectedMaxMs: 3_600_000 }
+      if (spec.kind === 'terminal') return { checkEveryMs: 0, expectedMaxMs: 0 }
+      return null
+    },
+    progressContractFor: spec => (spec.kind === 'bash' && spec.label.toLowerCase().includes('build')
+      ? { files: [], log_patterns: ['DONE', 'BUILD SUCCESS'] }
+      : null),
+  }
+  const { sidecar, registry, stop } = await compose(idleHandlers(), policy, { agents: [fakeAgent('s1')] })
+  registry.attachController('test')
+  const bashId = await startJob(registry, sidecar, { owner: 's1', kind: 'bash', label: 'build project' })
+  const bashParams = sidecar.last('start_job').params
+  assert.equal(bashParams.startup_grace_ms, 300_000)
+  assert.equal(bashParams.check_every_ms, 120_000)
+  assert.equal(bashParams.expected_max_ms, 1_800_000)
+  assert.deepEqual(bashParams.progress_contract, { files: [], log_patterns: ['DONE', 'BUILD SUCCESS'] })
+  assert.equal(registry.get(bashId, 's1').checkEveryMs, 120_000)
+  assert.equal(registry.get(bashId, 's1').expectedMaxMs, 1_800_000)
+  const workflowId = await startJob(registry, sidecar, { owner: 's1', kind: 'workflow', label: 'nightly pipeline' })
+  const workflowParams = sidecar.last('start_job').params
+  assert.equal(workflowParams.startup_grace_ms, 300_000, 'startup grace inherits the config default')
+  assert.equal(workflowParams.check_every_ms, 60_000, 'checkinFor overrides the cadence per kind')
+  assert.equal(workflowParams.expected_max_ms, 3_600_000, 'checkinFor overrides the deadline per kind')
+  assert.equal(Object.hasOwn(workflowParams, 'progress_contract'), false, 'no contract for a non-matching job')
+  assert.equal(registry.get(workflowId, 's1').checkEveryMs, 60_000)
+  const terminalId = await startJob(registry, sidecar, { owner: 's1', kind: 'terminal', label: 'shell' })
+  const terminalParams = sidecar.last('start_job').params
+  assert.equal(terminalParams.check_every_ms, 0, '0 disables the periodic timer for terminal jobs')
+  assert.equal(terminalParams.expected_max_ms, 0, '0 disables the deadline for terminal jobs')
+  assert.equal(registry.get(terminalId, 's1').checkEveryMs, null)
+  assert.equal(registry.get(terminalId, 's1').expectedMaxMs, null)
+  await stop()
+
+  // The adapter defaults stay off: a row without policy timers arms nothing.
+  const bare = await compose(idleHandlers(), {}, { agents: [fakeAgent('s1')] })
+  bare.registry.attachController('test')
+  await startJob(bare.registry, bare.sidecar, { owner: 's1', label: 'untimed' })
+  const bareParams = bare.sidecar.last('start_job').params
+  for (const key of ['startup_grace_ms', 'check_every_ms', 'expected_max_ms', 'progress_contract']) {
+    assert.equal(Object.hasOwn(bareParams, key), false, `${key} stays unset without a policy`)
+  }
+  await bare.stop()
 })
 
 test('checkin: an empty progress contract is omitted from start_job and clears the mirror field', async () => {
@@ -719,8 +842,9 @@ test('checkin: health forwards optional probes and adopts the sample without pro
   }), {}, { agents: [fakeAgent('s1')] })
   registry.attachController('test')
   const id = await startJob(registry, sidecar, { owner: 's1' })
-  // The pump already issued plain query_health calls; none may carry probes.
-  assert.ok(probes.length >= 1)
+  // The pump's periodic path (not the on-demand health call) issues plain query_health calls;
+  // wait for the first tick so this does not race the poll interval, then check none carry probes.
+  await until(() => probes.length >= 1, { label: 'periodic query_health sample' })
   assert.ok(probes.every(params => !Object.hasOwn(params, 'probes')), 'the periodic path never probes')
   const result = await registry.health(id, { owner: 's1', probes: { memory: true, files: ['C:/out.bin'] } })
   assert.deepEqual(probes.at(-1), { job_id: 'sidecar-job-1', probes: { memory: true, files: ['C:/out.bin'] } })
@@ -812,10 +936,16 @@ test('checkin: checkin_due delivers one actionable frozen message on an idle own
   assert.equal(message.source.form, 'notice')
   assert.ok(message.source.summary.length <= 120)
   assert.match(message.source.summary, /check-in due/)
+  assert.match(message.source.summary, /kind: bash/)
+  assert.match(message.source.summary, /label: long-job/)
+  assert.match(message.source.summary, /state: working/)
   const text = message.content[0].text
   assert.ok(text.includes(id))
   assert.match(text, /long-job/)
+  assert.match(text, /kind: bash/)
+  assert.match(text, /label: long-job/)
   assert.match(text, /state: working/)
+  assert.match(text, /active_processes=2/)
   assert.match(text, /silent_windows=3/)
   assert.match(text, /busy_no_output_windows=2/)
   assert.match(text, /wct_note=wct: walked 8\/8/)
@@ -825,6 +955,8 @@ test('checkin: checkin_due delivers one actionable frozen message on an idle own
   assert.match(text, /job_output/)
   assert.match(text, /job_health/)
   assert.match(text, /job_watch/)
+  assert.match(text, /job_kill\(\{ job_id: "/)
+  assert.match(text, /job_output\(\{ job_id: "/)
   const view = registry.get(id, 's1')
   assert.equal(view.nextCheckDueAt, 1_700_000_060_000)
   assert.equal(view.deadlineAt, 1_700_000_600_000)
@@ -1218,8 +1350,31 @@ test('checkin: createCheckinTools returns job_watch and job_health definitions w
   assert.match(watchTool.description, /check_every_ms/)
   assert.match(watchTool.description, /progress_contract/)
   assert.match(watchTool.description, /cancelled automatically/i)
+  assert.match(watchTool.description, /job id, kind, label and state/)
+  assert.match(watchTool.description, /health highlights/i)
+  assert.match(watchTool.description, /120000/)
+  assert.match(watchTool.description, /1800000/)
+  assert.match(watchTool.description, /job_output/)
+  assert.match(watchTool.description, /job_health/)
+  assert.match(watchTool.description, /job_kill/)
+  assert.match(watchTool.parameters.job_id.description, /job id, kind, label and state/)
+  assert.match(watchTool.parameters.expected_max_ms.description, /checkin_deadline/)
+  assert.match(watchTool.parameters.expected_max_ms.description, /1800000/)
+  assert.match(watchTool.parameters.check_every_ms.description, /checkin_due/)
+  assert.match(watchTool.parameters.check_every_ms.description, /120000/)
+  assert.match(watchTool.parameters.clear.description, /job_kill/)
+  assert.match(watchTool.parameters.progress_contract.description, /suspected spin/)
+  assert.match(watchTool.parameters.progress_contract.properties.files.description, /job_health/)
+  assert.match(watchTool.parameters.progress_contract.properties.log_patterns.description, /job_output/)
   assert.match(healthTool.description, /memory/i)
   assert.match(healthTool.description, /files/)
+  assert.match(healthTool.description, /wct_note/)
+  assert.match(healthTool.description, /wct_is_cycle/)
+  assert.match(healthTool.description, /job_output/)
+  assert.match(healthTool.description, /job_watch/)
+  assert.match(healthTool.description, /job_kill/)
+  assert.match(healthTool.parameters.job_id.description, /kind, label and state/)
+  assert.match(healthTool.parameters.files.description, /progress-contract file/)
   const rendered = watchTool.output.render({}, { job_id: 'j1', check_every_ms: 5 })
   assert.equal(rendered[0].type, 'text')
   assert.deepEqual(JSON.parse(rendered[0].text), { job_id: 'j1', check_every_ms: 5 })

@@ -344,6 +344,19 @@ pub struct VerdictTransition {
 type TaskResult = Result<Box<dyn Any + Send>, RegistryError>;
 type Task = Box<dyn FnOnce(&mut RegistryConn) -> TaskResult + Send>;
 
+/// One `attach_events` page plus the retention bounds of the log (wave 5 §1.3).
+#[derive(Debug, Clone)]
+pub struct EventPage {
+    /// Events with `seq > since_seq`, ascending, capped by the page limit.
+    pub events: Vec<RegistryEvent>,
+    /// Smallest `seq` currently retained; `None` when the log is empty.
+    pub earliest_seq: Option<i64>,
+    /// Largest `seq` currently retained; `None` when the log is empty.
+    pub latest_seq: Option<i64>,
+    /// True iff the log is non-empty and `since_seq + 1 < earliest_seq`.
+    pub truncated: bool,
+}
+
 struct TaskEnvelope {
     task: Task,
     reply: Sender<TaskResult>,
@@ -362,17 +375,27 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// Open (or create) the registry at `path` with the default event retention cap.
+    pub fn open(path: &Path) -> Result<Self, RegistryError> {
+        Self::open_with_event_retention(path, crate::session::DEFAULT_EVENT_RETENTION_MAX)
+    }
+
     /// Open (or create) the registry at `path` and start the writer thread.
     ///
+    /// `event_retention_max` caps the retained `job_events` rows (`0` = unlimited): an oversized
+    /// log is pruned at open, and every append prunes inside its own transaction (wave 5 §1.1).
     /// Returns only after the schema is migrated, so a caller that gets `Ok` may assume the rows
     /// exist; a failure here is the CLI exit code 4 path.
-    pub fn open(path: &Path) -> Result<Self, RegistryError> {
+    pub fn open_with_event_retention(
+        path: &Path,
+        event_retention_max: u64,
+    ) -> Result<Self, RegistryError> {
         let (tx, rx) = channel::<Message>();
         let (ready_tx, ready_rx) = channel::<Result<(), RegistryError>>();
         let owned_path = path.to_path_buf();
         let join = std::thread::Builder::new()
             .name("dsh-registry-writer".to_string())
-            .spawn(move || writer_loop(&owned_path, rx, ready_tx))
+            .spawn(move || writer_loop(&owned_path, event_retention_max, rx, ready_tx))
             .map_err(|error| RegistryError::Db(format!("spawn writer thread: {error}")))?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
@@ -391,11 +414,19 @@ impl Registry {
         }
     }
 
-    /// Open a registry under `state_dir/registry.db`.
+    /// Open a registry under `state_dir/registry.db` with the default retention cap.
     pub fn open_in(state_dir: &Path) -> Result<Self, RegistryError> {
+        Self::open_in_with_event_retention(state_dir, crate::session::DEFAULT_EVENT_RETENTION_MAX)
+    }
+
+    /// Open a registry under `state_dir/registry.db` with an explicit retention cap.
+    pub fn open_in_with_event_retention(
+        state_dir: &Path,
+        event_retention_max: u64,
+    ) -> Result<Self, RegistryError> {
         std::fs::create_dir_all(state_dir)
             .map_err(|error| RegistryError::Db(format!("create state dir: {error}")))?;
-        Self::open(&state_dir.join(crate::REGISTRY_FILE))
+        Self::open_with_event_retention(&state_dir.join(crate::REGISTRY_FILE), event_retention_max)
     }
 
     /// Run `task` on the writer thread and return its value.
@@ -596,6 +627,11 @@ impl Registry {
         self.call(move |conn| conn.events_since(since_seq, limit))
     }
 
+    /// Replay events after `since_seq`, plus the log's retention bounds and truncation flag.
+    pub fn attach_events(&self, since_seq: i64, limit: u32) -> Result<EventPage, RegistryError> {
+        self.call(move |conn| conn.attach_events(since_seq, limit))
+    }
+
     /// Normalized cwds currently quarantined by an `uncertain` job.
     pub fn quarantined_cwd(&self) -> Result<Vec<String>, RegistryError> {
         self.call(|conn| conn.quarantined_cwd())
@@ -646,8 +682,13 @@ impl Drop for Registry {
     }
 }
 
-fn writer_loop(path: &Path, rx: Receiver<Message>, ready: Sender<Result<(), RegistryError>>) {
-    let mut conn = match RegistryConn::open(path) {
+fn writer_loop(
+    path: &Path,
+    event_retention_max: u64,
+    rx: Receiver<Message>,
+    ready: Sender<Result<(), RegistryError>>,
+) {
+    let mut conn = match RegistryConn::open_with_event_retention(path, event_retention_max) {
         Ok(conn) => {
             let _ = ready.send(Ok(()));
             conn
@@ -674,11 +715,22 @@ fn writer_loop(path: &Path, rx: Receiver<Message>, ready: Sender<Result<(), Regi
 /// The writer thread's exclusive SQLite connection. No other thread may hold one.
 pub struct RegistryConn {
     db: Db,
+    /// Cap on retained `job_events` rows; `0` disables pruning (wave 5 §1.1).
+    event_retention_max: u64,
 }
 
 impl RegistryConn {
-    /// Open the database, apply the contract pragmas and migrate the schema.
+    /// Open the database with the default `job_events` retention cap.
     pub fn open(path: &Path) -> Result<Self, RegistryError> {
+        Self::open_with_event_retention(path, crate::session::DEFAULT_EVENT_RETENTION_MAX)
+    }
+
+    /// Open the database, apply the contract pragmas, migrate the schema and prune
+    /// `job_events` down to `event_retention_max` rows (wave 5 §1.1).
+    pub fn open_with_event_retention(
+        path: &Path,
+        event_retention_max: u64,
+    ) -> Result<Self, RegistryError> {
         let text = path
             .to_str()
             .ok_or_else(|| RegistryError::Db("registry path is not valid UTF-8".to_string()))?;
@@ -694,7 +746,11 @@ impl RegistryConn {
         db.busy_timeout(5_000).map_err(RegistryError::from)?;
         db.exec(SCHEMA_SQL).map_err(RegistryError::from)?;
         migrate_jobs_schema(&db)?;
-        Ok(Self { db })
+        prune_events(&db, event_retention_max)?;
+        Ok(Self {
+            db,
+            event_retention_max,
+        })
     }
 
     /// Apply every mutation of `body` inside one `BEGIN IMMEDIATE` transaction.
@@ -736,6 +792,7 @@ impl RegistryConn {
                      ?, ?, ?, ?, ?, ?)"
         );
         let mode = mode_str(job.mode);
+        let retention = self.event_retention_max;
         self.in_transaction(|db| {
             let mut stmt = db.prepare(&sql).map_err(RegistryError::from)?;
             {
@@ -784,7 +841,15 @@ impl RegistryConn {
                 "lease_expires_at_ms": job.lease_expires_at_ms,
             })
             .to_string();
-            append_event(db, &job.job_id, job.created_at_ms, 1, "registered", &payload)?;
+            append_event(
+                db,
+                retention,
+                &job.job_id,
+                job.created_at_ms,
+                1,
+                "registered",
+                &payload,
+            )?;
             fetch_job(db, &job.job_id)?.ok_or_else(|| {
                 RegistryError::Db("row vanished right after insert".to_string())
             })
@@ -799,6 +864,7 @@ impl RegistryConn {
         now_ms: i64,
     ) -> Result<JobRow, RegistryError> {
         let (pid, process_seq, creation_time) = identity;
+        let retention = self.event_retention_max;
         self.in_transaction(|db| {
             let row = fetch_job(db, job_id)?.ok_or_else(|| RegistryError::NotFound(job_id.to_string()))?;
             if row.state != JobState::Spawning {
@@ -831,7 +897,15 @@ impl RegistryConn {
                 "creation_time_100ns": creation_time,
             })
             .to_string();
-            append_event(db, job_id, now_ms, row.fencing_token, "working", &payload)?;
+            append_event(
+                db,
+                retention,
+                job_id,
+                now_ms,
+                row.fencing_token,
+                "working",
+                &payload,
+            )?;
             fetch_job(db, job_id)?.ok_or_else(|| RegistryError::NotFound(job_id.to_string()))
         })
     }
@@ -840,6 +914,7 @@ impl RegistryConn {
     pub fn apply(&mut self, transition: &Transition) -> Result<JobRow, RegistryError> {
         let job_id = transition.job_id.clone();
         let now_ms = transition.now_ms;
+        let retention = self.event_retention_max;
         self.in_transaction(|db| {
             let row = fetch_job(db, &job_id)?
                 .ok_or_else(|| RegistryError::NotFound(job_id.clone()))?;
@@ -887,6 +962,7 @@ impl RegistryConn {
             drop(stmt);
             append_event(
                 db,
+                retention,
                 &job_id,
                 now_ms,
                 next_token,
@@ -904,6 +980,7 @@ impl RegistryConn {
     pub fn apply_verdict(&mut self, verdict: &VerdictTransition) -> Result<JobRow, RegistryError> {
         let job_id = verdict.job_id.clone();
         let now_ms = verdict.now_ms;
+        let retention = self.event_retention_max;
         self.in_transaction(|db| {
             let row = fetch_job(db, &job_id)?
                 .ok_or_else(|| RegistryError::NotFound(job_id.clone()))?;
@@ -961,6 +1038,7 @@ impl RegistryConn {
             drop(stmt);
             append_event(
                 db,
+                retention,
                 &job_id,
                 now_ms,
                 next_token,
@@ -1004,10 +1082,19 @@ impl RegistryConn {
         payload_json: &str,
         now_ms: i64,
     ) -> Result<(), RegistryError> {
+        let retention = self.event_retention_max;
         self.in_transaction(|db| {
             let row = fetch_job(db, job_id)?
                 .ok_or_else(|| RegistryError::NotFound(job_id.to_string()))?;
-            append_event(db, job_id, now_ms, row.fencing_token, kind, payload_json)
+            append_event(
+                db,
+                retention,
+                job_id,
+                now_ms,
+                row.fencing_token,
+                kind,
+                payload_json,
+            )
         })
     }
 
@@ -1041,6 +1128,7 @@ impl RegistryConn {
         now_ms: i64,
     ) -> Result<(u64, i64), RegistryError> {
         let deadline = now_ms.saturating_add(lease_ms as i64);
+        let retention = self.event_retention_max;
         self.in_transaction(|db| {
             let row = fetch_job(db, job_id)?.ok_or_else(|| RegistryError::NotFound(job_id.to_string()))?;
             if row.fencing_token != expected_fencing_token {
@@ -1074,7 +1162,15 @@ impl RegistryConn {
                 "lease_ms": lease_ms,
             })
             .to_string();
-            append_event(db, job_id, now_ms, next_token, "lease_renewed", &payload)?;
+            append_event(
+                db,
+                retention,
+                job_id,
+                now_ms,
+                next_token,
+                "lease_renewed",
+                &payload,
+            )?;
             Ok((next_token, deadline))
         })
     }
@@ -1203,6 +1299,7 @@ impl RegistryConn {
                AND (next_check_due_ms <= ? OR deadline_at_ms <= ?) \
              ORDER BY created_at_ms, job_id"
         );
+        let retention = self.event_retention_max;
         self.in_transaction(|db| {
             let mut stmt = db.prepare(&sql).map_err(RegistryError::from)?;
             stmt.bind_int64(1, now_ms).map_err(RegistryError::from)?;
@@ -1211,7 +1308,7 @@ impl RegistryConn {
             drop(stmt);
             let mut emitted = 0usize;
             for row in &due_rows {
-                emitted += fire_checkins(db, row, now_ms)?;
+                emitted += fire_checkins(db, retention, row, now_ms)?;
             }
             Ok(emitted)
         })
@@ -1285,6 +1382,27 @@ impl RegistryConn {
         Ok(events)
     }
 
+    /// Replay events after `since_seq`, plus the log's retention bounds and gap flag (wave 5 §1.3).
+    ///
+    /// Both the page and the bounds are read inside one writer-thread task, so they describe the
+    /// same serialization point.
+    pub fn attach_events(
+        &mut self,
+        since_seq: i64,
+        limit: u32,
+    ) -> Result<EventPage, RegistryError> {
+        let events = self.events_since(since_seq, limit)?;
+        let (earliest_seq, latest_seq) = event_seq_bounds(&self.db)?;
+        let truncated =
+            earliest_seq.is_some_and(|earliest| since_seq.saturating_add(1) < earliest);
+        Ok(EventPage {
+            events,
+            earliest_seq,
+            latest_seq,
+            truncated,
+        })
+    }
+
     /// `cwd_norm` of every job currently in `uncertain` (contract §6 quarantine).
     pub fn quarantined_cwd(&mut self) -> Result<Vec<String>, RegistryError> {
         let mut stmt = self
@@ -1310,6 +1428,7 @@ impl RegistryConn {
         expected_fencing_token: Option<u64>,
         now_ms: i64,
     ) -> Result<bool, RegistryError> {
+        let retention = self.event_retention_max;
         self.in_transaction(|db| {
             let Some(row) = fetch_job(db, job_id)? else {
                 return Ok(false);
@@ -1329,7 +1448,15 @@ impl RegistryConn {
                 "final": true,
             })
             .to_string();
-            append_event(db, job_id, now_ms, row.fencing_token, "removed", &payload)?;
+            append_event(
+                db,
+                retention,
+                job_id,
+                now_ms,
+                row.fencing_token,
+                "removed",
+                &payload,
+            )?;
             let mut stmt = db
                 .prepare("DELETE FROM jobs WHERE job_id = ?")
                 .map_err(RegistryError::from)?;
@@ -1548,6 +1675,7 @@ fn collect_rows(stmt: &mut Stmt<'_>) -> Result<Vec<JobRow>, RegistryError> {
 
 fn append_event(
     db: &Db,
+    retention_max: u64,
     job_id: &str,
     ts_ms: i64,
     fencing_token: u64,
@@ -1569,11 +1697,50 @@ fn append_event(
         binder.text(payload_json)?;
         binder.finish()?;
     }
-    Ok(())
+    prune_events(db, retention_max)
+}
+
+/// Enforce the `job_events` retention cap (wave 5 §1.2).
+///
+/// Keeps at most the newest `retention_max` rows ordered by `seq`; `0` removes nothing. The
+/// `(n + 1)`-th newest row marks the cutoff, so a log with at most `n` rows deletes nothing.
+/// `seq` is `AUTOINCREMENT`, so deleted sequence numbers are never reused and the only holes
+/// are at the front of the log. `jobs` rows are never touched.
+fn prune_events(db: &Db, retention_max: u64) -> Result<(), RegistryError> {
+    if retention_max == 0 {
+        return Ok(());
+    }
+    let offset = i64::try_from(retention_max).unwrap_or(i64::MAX);
+    let mut stmt = db
+        .prepare(
+            "DELETE FROM job_events WHERE seq <= \
+             (SELECT seq FROM job_events ORDER BY seq DESC LIMIT 1 OFFSET ?)",
+        )
+        .map_err(RegistryError::from)?;
+    stmt.bind_int64(1, offset).map_err(RegistryError::from)?;
+    match stmt.step().map_err(RegistryError::from)? {
+        Step::Done | Step::Row => Ok(()),
+    }
+}
+
+/// Smallest and largest retained `job_events.seq`, or `(None, None)` when the log is empty.
+fn event_seq_bounds(db: &Db) -> Result<(Option<i64>, Option<i64>), RegistryError> {
+    let mut stmt = db
+        .prepare("SELECT MIN(seq), MAX(seq) FROM job_events")
+        .map_err(RegistryError::from)?;
+    match stmt.step().map_err(RegistryError::from)? {
+        Step::Row => Ok((column_opt_int(&stmt, 0), column_opt_int(&stmt, 1))),
+        Step::Done => Ok((None, None)),
+    }
 }
 
 /// Emit the due timer events for one non-terminal row and persist the rolled/disarmed state.
-fn fire_checkins(db: &Db, row: &JobRow, now_ms: i64) -> Result<usize, RegistryError> {
+fn fire_checkins(
+    db: &Db,
+    retention_max: u64,
+    row: &JobRow,
+    now_ms: i64,
+) -> Result<usize, RegistryError> {
     let mut next_due = row.next_check_due_ms;
     let mut expected_max = row.expected_max_ms;
     let mut deadline = row.deadline_at_ms;
@@ -1601,6 +1768,7 @@ fn fire_checkins(db: &Db, row: &JobRow, now_ms: i64) -> Result<usize, RegistryEr
             })?;
             append_event(
                 db,
+                retention_max,
                 &row.job_id,
                 now_ms,
                 row.fencing_token,
@@ -1628,6 +1796,7 @@ fn fire_checkins(db: &Db, row: &JobRow, now_ms: i64) -> Result<usize, RegistryEr
             })?;
             append_event(
                 db,
+                retention_max,
                 &row.job_id,
                 now_ms,
                 row.fencing_token,
@@ -2245,6 +2414,201 @@ mod verdict_tests {
         assert_eq!(settled.deadline_at_ms, None);
         assert_eq!(settled.progress_contract, None);
         registry.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// `job_events` retention: append-time pruning, open-time pruning and the `attach_events`
+/// bounds/truncation contract (wave 5 §1.1-§1.3).
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+    use crate::paths::normalize_cwd;
+    use crate::registry::tests_support::temp_dir;
+
+    fn open_with(tag: &str, retention_max: u64) -> (std::path::PathBuf, Registry) {
+        let dir = temp_dir(tag);
+        let registry =
+            Registry::open_in_with_event_retention(&dir, retention_max).expect("open registry");
+        (dir, registry)
+    }
+
+    fn insert_one(registry: &Registry, job_id: &str) {
+        let now = crate::unix_ms_now();
+        registry
+            .insert_job(NewJob {
+                job_id: job_id.to_string(),
+                session_id: "s1".to_string(),
+                workspace_id: None,
+                command: "cmd /c echo retention".to_string(),
+                cwd: "C:/Work/Retention".to_string(),
+                cwd_norm: normalize_cwd("C:/Work/Retention"),
+                done_condition: String::new(),
+                mode: JobMode::Pipe,
+                log_path: "C:/Work/Retention/job.log".to_string(),
+                output_bytes_cap: 1 << 20,
+                lease_expires_at_ms: now + 60_000,
+                created_at_ms: now,
+                startup_grace_ms: 0,
+                check_every_ms: None,
+                expected_max_ms: None,
+                next_check_due_ms: None,
+                deadline_at_ms: None,
+                progress_contract: None,
+            })
+            .expect("insert");
+    }
+
+    fn append_notes(registry: &Registry, job_id: &str, count: usize) {
+        let now = crate::unix_ms_now();
+        for index in 0..count {
+            registry
+                .record_event(
+                    job_id,
+                    "note",
+                    &format!("{{\"index\":{index}}}"),
+                    now + index as i64,
+                )
+                .expect("record_event");
+        }
+    }
+
+    fn seqs(page: &EventPage) -> Vec<i64> {
+        page.events.iter().map(|event| event.seq).collect()
+    }
+
+    #[test]
+    fn appending_beyond_the_cap_prunes_oldest_rows_and_keeps_seq_monotonic() {
+        let (dir, registry) = open_with("retention-prune", 5);
+        insert_one(&registry, "job-ret"); // seq 1 (registered)
+        append_notes(&registry, "job-ret", 12); // seq 2..=13
+
+        let page = registry.attach_events(0, 1_000).expect("attach");
+        assert_eq!(seqs(&page), vec![9, 10, 11, 12, 13], "newest 5 of 13 survive");
+        assert!(page.events.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+        assert_eq!(page.earliest_seq, Some(9));
+        assert_eq!(page.latest_seq, Some(13));
+        assert!(page.truncated);
+        assert!(page.events.iter().all(|event| event.job_id == "job-ret"));
+        assert_eq!(page.events[0].kind, "note");
+
+        // The next append gets seq 14: pruned sequence numbers are never reused.
+        append_notes(&registry, "job-ret", 1);
+        let page = registry.attach_events(0, 1_000).expect("attach after append");
+        assert_eq!(seqs(&page), vec![10, 11, 12, 13, 14]);
+        assert_eq!(page.earliest_seq, Some(10));
+        assert_eq!(page.latest_seq, Some(14));
+
+        // `events_since` after pruning returns the surviving tail; the job row is untouched.
+        let tail = registry
+            .events_since(page.latest_seq.expect("latest") - 2, 100)
+            .expect("events_since");
+        assert_eq!(
+            tail.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            vec![13, 14]
+        );
+        assert!(registry.get_job("job-ret").expect("select").is_some());
+        registry.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attach_events_bounds_and_truncation_follow_the_cursor_rule() {
+        // Empty log: no bounds reported and never truncated, whatever the cursor is.
+        let (empty_dir, empty) = open_with("retention-empty", 4);
+        let page = empty.attach_events(0, 100).expect("empty attach");
+        assert!(page.events.is_empty());
+        assert_eq!(page.earliest_seq, None);
+        assert_eq!(page.latest_seq, None);
+        assert!(!page.truncated);
+        assert!(!empty.attach_events(41, 100).expect("empty attach").truncated);
+        empty.shutdown();
+        let _ = std::fs::remove_dir_all(&empty_dir);
+
+        // 10 events total, cap 4: retained seq 7..=10.
+        let (dir, registry) = open_with("retention-bounds", 4);
+        insert_one(&registry, "job-bounds"); // seq 1
+        append_notes(&registry, "job-bounds", 9); // seq 2..=10
+
+        // Cursor before earliest: at least one event after the cursor was pruned.
+        let before = registry.attach_events(0, 100).expect("before earliest");
+        assert_eq!(seqs(&before), vec![7, 8, 9, 10]);
+        assert_eq!(before.earliest_seq, Some(7));
+        assert_eq!(before.latest_seq, Some(10));
+        assert!(before.truncated);
+
+        // Cursor at earliest - 1: the gap is empty, so the page is not truncated.
+        let edge = registry.attach_events(6, 100).expect("earliest - 1");
+        assert_eq!(seqs(&edge), vec![7, 8, 9, 10]);
+        assert!(!edge.truncated);
+
+        // Cursor inside the retained range.
+        let inside = registry.attach_events(8, 100).expect("inside");
+        assert_eq!(seqs(&inside), vec![9, 10]);
+        assert_eq!(inside.earliest_seq, Some(7));
+        assert_eq!(inside.latest_seq, Some(10));
+        assert!(!inside.truncated);
+
+        // The page limit trims the page but never the bounds or the gap flag.
+        let paged = registry.attach_events(0, 2).expect("paged");
+        assert_eq!(seqs(&paged), vec![7, 8]);
+        assert_eq!(paged.earliest_seq, Some(7));
+        assert_eq!(paged.latest_seq, Some(10));
+        assert!(paged.truncated);
+
+        // Cursor at latest: empty page, bounds still reported, not truncated.
+        let done = registry.attach_events(10, 100).expect("at latest");
+        assert!(done.events.is_empty());
+        assert_eq!(done.earliest_seq, Some(7));
+        assert_eq!(done.latest_seq, Some(10));
+        assert!(!done.truncated);
+        registry.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_retention_keeps_every_event() {
+        let (dir, registry) = open_with("retention-zero", 0);
+        insert_one(&registry, "job-zero"); // seq 1
+        append_notes(&registry, "job-zero", 20); // seq 2..=21
+
+        let page = registry.attach_events(0, 1_000).expect("attach");
+        assert_eq!(page.events.len(), 21);
+        assert_eq!(page.events.first().map(|event| event.seq), Some(1));
+        assert_eq!(page.events.last().map(|event| event.seq), Some(21));
+        assert_eq!(page.earliest_seq, Some(1));
+        assert_eq!(page.latest_seq, Some(21));
+        assert!(!page.truncated);
+        registry.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopening_an_oversized_database_prunes_at_open_without_new_events() {
+        let dir = temp_dir("retention-reopen");
+        {
+            let unlimited = Registry::open_in_with_event_retention(&dir, 0).expect("open unlimited");
+            insert_one(&unlimited, "job-reopen"); // seq 1
+            append_notes(&unlimited, "job-reopen", 15); // seq 2..=16
+            let page = unlimited.attach_events(0, 1_000).expect("attach");
+            assert_eq!(page.events.len(), 16);
+            unlimited.shutdown();
+        }
+
+        // Reopen with cap 4: the pre-existing oversized log shrinks before any append happens.
+        let pruned = Registry::open_in_with_event_retention(&dir, 4).expect("reopen capped");
+        let page = pruned.attach_events(0, 1_000).expect("attach at open");
+        assert_eq!(seqs(&page), vec![13, 14, 15, 16]);
+        assert_eq!(page.earliest_seq, Some(13));
+        assert_eq!(page.latest_seq, Some(16));
+        assert!(page.truncated, "events 1..=12 were pruned");
+        assert!(pruned.get_job("job-reopen").expect("select").is_some());
+
+        // The next append continues at seq 17 and prunes 13 in the same transaction.
+        append_notes(&pruned, "job-reopen", 1);
+        let page = pruned.attach_events(0, 1_000).expect("attach after append");
+        assert_eq!(seqs(&page), vec![14, 15, 16, 17]);
+        pruned.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

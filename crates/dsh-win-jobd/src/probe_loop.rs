@@ -23,9 +23,10 @@
 //! - quiet: nothing but the health record moves.
 //!
 //! The wait-chain walk runs on a background worker: only output-quiet jobs are walked, each walk
-//! rotates through up to the next [`win_probes::MAX_WCT_THREADS`] threads from a per-job cursor,
-//! and a completed result lands in the health record and (while the job is still output-quiet)
-//! the `wct_is_cycle` escalation path without blocking the probe window.
+//! rotates through the next bounded batch of live threads from a per-job cursor via
+//! [`crate::backend::Backend::walk_wct`], and a completed result lands in the health record and
+//! (while the job is still output-quiet) the `wct_is_cycle` escalation path without blocking the
+//! probe window.
 //!
 //! The thread holds a `Weak<Session>` so an abandoned session is never kept alive by its own probe
 //! loop, and it parks on a condvar instead of sleeping so shutdown is immediate even with a long
@@ -46,6 +47,7 @@ use jobd_proto::{
 };
 use win_probes::{FileStamp, NoveltyTracker};
 
+use crate::backend::{Backend, WctWalk};
 use crate::registry::{JobRow, RegistryError, VerdictTransition};
 use crate::session::{JobRuntime, Session};
 use crate::unix_ms_now;
@@ -167,6 +169,8 @@ struct ProbeShared {
     parker: Condvar,
     interval_ms: u64,
     lease_ms: u64,
+    /// The backend seam every walk goes through (production: `WindowsBackend`).
+    backend: Arc<dyn Backend>,
     wct: Mutex<WctState>,
     wct_tx: Mutex<Option<Sender<WctRequest>>>,
     wct_join: Mutex<Option<JoinHandle<()>>>,
@@ -189,6 +193,7 @@ impl ProbeLoop {
             parker: Condvar::new(),
             interval_ms: timing.probe_interval_ms,
             lease_ms: timing.lease_ms,
+            backend: Arc::clone(session.backend()),
             wct: Mutex::new(WctState::default()),
             wct_tx: Mutex::new(None),
             wct_join: Mutex::new(None),
@@ -328,19 +333,28 @@ fn stop_wct_worker(shared: &Arc<ProbeShared>) {
 /// Background wait-chain worker: never blocks the probe window on `GetThreadWaitChain`.
 fn wct_worker_loop(rx: Receiver<WctRequest>, shared: Arc<ProbeShared>) {
     while let Ok(request) = rx.recv() {
-        let walk = win_probes::wct_tree_walk(&request.runtime.job, request.runtime.root_pid, request.cursor);
-        let completion = WctCompletion {
-            cycle: walk.cycle,
-            scanned: walk.threads_walked,
-            total: walk.threads_seen,
-            cursor: walk.cursor,
-            batch: walk.batch,
-            note: walk.note,
-        };
+        let walk = shared.backend.walk_wct(
+            &request.runtime.job,
+            request.runtime.root_pid,
+            request.cursor,
+        );
+        let completion = wct_completion(walk);
         if let Ok(mut state) = shared.wct.lock() {
             state.in_flight.remove(&request.job_id);
             state.completed.insert(request.job_id, completion);
         }
+    }
+}
+
+/// Reduce one backend walk result to the fields the probe window consumes.
+fn wct_completion(walk: WctWalk) -> WctCompletion {
+    WctCompletion {
+        cycle: walk.cycle,
+        scanned: walk.threads_walked,
+        total: walk.threads_seen,
+        cursor: walk.cursor,
+        batch: walk.batch,
+        note: walk.note,
     }
 }
 
@@ -759,6 +773,26 @@ fn sample_job(
         && matches!(decision, Decision::Heartbeat | Decision::GraceRenew)
     {
         Decision::Quiet
+    // A `suspected_stall` row this probe escalated (a `watchdog_escalation` landed for the stall
+    // epoch) is only cleared by real output progress (`AutoRenew`) or an explicit
+    // `renew_lease`/verdict, never by a liveness renewal: a heartbeat, grace renewal or
+    // no-output hint/renewal must not overrule the stall verdict, transition the row back to
+    // `working`, extend its lease or reset `escalation_emitted` (the Quiet branch preserves that
+    // flag for a stalled row, and an actual renew_lease still sets a future deadline and restores
+    // by design). A `suspected_stall` row that only expired its lease and never escalated keeps
+    // its liveness renewals: busy-no-output hint/renew keep a busy job owned and the lease
+    // watchdog restores it once the renewed deadline is in the future (gate G11 busy profile).
+    } else if row.state == JobState::SuspectedStall
+        && window.escalation_emitted
+        && matches!(
+            decision,
+            Decision::Heartbeat
+                | Decision::GraceRenew
+                | Decision::NoOutputHint
+                | Decision::BusyNoOutputRenew
+        )
+    {
+        Decision::Quiet
     } else {
         decision
     };
@@ -1126,7 +1160,6 @@ fn sample_job(
                 );
                 let _ = session.registry().record_health(&job_id, &health.to_string(), now);
             } else {
-                let spin = reason == "suspected_spin";
                 let payload = serde_json::json!(WatchdogEscalationEvent {
                     job_id: job_id.clone(),
                     fencing_token: row.fencing_token,
@@ -1142,9 +1175,12 @@ fn sample_job(
                         expected_fencing_token: row.fencing_token,
                         state: JobState::SuspectedStall,
                         bump_fencing_token: false,
-                        // A spin or grace stall sets the lease deadline to now so the lease
-                        // watchdog does not restore the row while it stays output-quiet.
-                        lease_expires_at_ms: if spin { Some(now) } else { None },
+                        // Every non-lease escalation (wct_is_cycle, drain3_livelock,
+                        // suspected_spin) owns the row while the job stays output-quiet: pin the
+                        // deadline to now so the lease watchdog does not restore the row to
+                        // working and the next completion re-escalates it. An actual renew_lease
+                        // still sets a future deadline and restores the row by design.
+                        lease_expires_at_ms: Some(now),
                         input_prompt_excerpt: None,
                         clear_input_prompt_excerpt: false,
                         health_json: Some(health.to_string()),
@@ -1306,5 +1342,26 @@ mod tests {
         assert!(!bytes_contain(b"building...\nready=1", b"READY=1"));
         assert!(!bytes_contain(b"anything", b""));
         assert!(bytes_contain(b"x\xc3\xa9y", "é".as_bytes()));
+    }
+
+    #[test]
+    fn a_backend_walk_lands_in_the_worker_completion() {
+        let walk = WctWalk {
+            threads_seen: 16,
+            threads_walked: 8,
+            threads_failed: 1,
+            cycle: Some(true),
+            note: "wct: walked 8/16 thread(s) (batch 2, cursor 0), cycle found; 1 failed (last error: 5)"
+                .to_string(),
+            cursor: 0,
+            batch: 2,
+        };
+        let completion = wct_completion(walk);
+        assert_eq!(completion.cycle, Some(true));
+        assert_eq!(completion.scanned, 8);
+        assert_eq!(completion.total, 16);
+        assert_eq!(completion.cursor, 0);
+        assert_eq!(completion.batch, 2);
+        assert!(completion.note.contains("cycle found"), "{}", completion.note);
     }
 }

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use dsh_win_jobd::backend::{Backend, LogGuard, LogSignal, SpawnedChild, SpawnSpec};
+use dsh_win_jobd::backend::{Backend, LogGuard, LogSignal, SpawnedChild, SpawnSpec, WctWalk};
 use dsh_win_jobd::dispatch::{decode_response_frame, process_frame, ConnectionState};
 use dsh_win_jobd::session::{Session, SessionConfig, TimingConfig};
 use dsh_win_jobd::unix_ms_now;
@@ -34,9 +34,11 @@ struct ScriptBackend {
     io_per_sample_bytes: AtomicU64,
     echo_disabled: AtomicBool,
     samples: AtomicU64,
+    walk_calls: AtomicU64,
     ports: Mutex<Vec<u16>>,
     sink: Mutex<Option<mpsc::Sender<LogSignal>>>,
     stdin: Mutex<Option<OwnedHandle>>,
+    walk: Mutex<Vec<WctWalk>>,
 }
 
 impl ScriptBackend {
@@ -46,14 +48,33 @@ impl ScriptBackend {
             io_per_sample_bytes: AtomicU64::new(0),
             echo_disabled: AtomicBool::new(echo_disabled),
             samples: AtomicU64::new(0),
+            walk_calls: AtomicU64::new(0),
             ports: Mutex::new(Vec::new()),
             sink: Mutex::new(None),
             stdin: Mutex::new(None),
+            walk: Mutex::new(Vec::new()),
         })
     }
 
     fn set_ports(&self, ports: Vec<u16>) {
         *self.ports.lock().expect("ports lock") = ports;
+    }
+
+    /// Script the wait-chain results in order; each `walk_wct` call consumes one entry and the
+    /// last entry repeats for every later call.
+    fn set_walks(&self, walks: Vec<WctWalk>) {
+        assert!(!walks.is_empty(), "at least one scripted walk is required");
+        *self.walk.lock().expect("walk lock") = walks;
+    }
+
+    /// Script the wait-chain result every `walk_wct` call returns.
+    fn set_walk(&self, walk: WctWalk) {
+        self.set_walks(vec![walk]);
+    }
+
+    /// Number of wait-chain walks the probe-loop worker requested through the trait.
+    fn walk_calls(&self) -> u64 {
+        self.walk_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -106,6 +127,28 @@ impl Backend for ScriptBackend {
             echo_input_disabled: Some(self.echo_disabled.load(Ordering::SeqCst)),
             drain3_novelty: None,
             sampled_at_ms: now_ms,
+        }
+    }
+
+    fn walk_wct(&self, _job: &JobObject, _root_pid: u32, cursor: usize) -> WctWalk {
+        self.walk_calls.fetch_add(1, Ordering::SeqCst);
+        let mut scripted = self.walk.lock().expect("walk lock");
+        if !scripted.is_empty() {
+            return if scripted.len() > 1 {
+                scripted.remove(0)
+            } else {
+                scripted[0].clone()
+            };
+        }
+        drop(scripted);
+        WctWalk {
+            threads_seen: 0,
+            threads_walked: 0,
+            threads_failed: 0,
+            cycle: None,
+            note: format!("wct: skipped (script backend does not sample wait chains); cursor {cursor}"),
+            cursor,
+            batch: 0,
         }
     }
 
@@ -190,6 +233,19 @@ impl Backend for RealChildBackend {
             echo_input_disabled: Some(false),
             drain3_novelty: None,
             sampled_at_ms: now_ms,
+        }
+    }
+
+    fn walk_wct(&self, job: &JobObject, root_pid: u32, cursor: usize) -> WctWalk {
+        let walk = win_probes::wct_tree_walk(job, root_pid, cursor);
+        WctWalk {
+            threads_seen: walk.threads_seen,
+            threads_walked: walk.threads_walked,
+            threads_failed: walk.threads_failed,
+            cycle: walk.cycle,
+            note: walk.note,
+            cursor: walk.cursor,
+            batch: walk.batch,
         }
     }
 
@@ -366,6 +422,93 @@ fn wct_child_exe() -> PathBuf {
         return from_manifest;
     }
     panic!("wct-child.exe fixture not found; build it with `cargo build -p win-probes --bin wct-child --offline`");
+}
+
+/// Batch index carried by a `wct: walked ... (batch N, cursor C) ...` note.
+fn wct_note_batch(note: &str) -> u64 {
+    let start = match note.find("(batch ") {
+        Some(index) => index + "(batch ".len(),
+        None => panic!("note has no batch index: {note}"),
+    };
+    note[start..]
+        .split(',')
+        .next()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("note batch index is not numeric: {note}"))
+}
+
+/// Assert that a `wct_is_cycle` escalation holds across several probe windows on a long lease.
+///
+/// Exactly one `watchdog_escalation` (reason `wct_is_cycle`), no `lease_restored`, no `settled`,
+/// no `auto_renewed` after the escalation (and none from `suspected_stall`), no `no_output_hint`,
+/// and the row state/lease deadline sampled throughout the wait stay `suspected_stall`/pinned.
+fn assert_stall_holds_quietly(session: &Arc<Session>, job_id: &str, wait: Duration) -> usize {
+    let first = events_for(session, job_id, "watchdog_escalation");
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0].1["reason"], json!("wct_is_cycle"), "{:?}", first[0].1);
+    let escalation_seq = first[0].0["seq"].as_i64().expect("escalation seq");
+    let escalated = row(session, job_id);
+    assert_eq!(escalated.state, JobState::SuspectedStall);
+    let deadline = Instant::now() + wait;
+    let mut samples = 0usize;
+    while Instant::now() < deadline {
+        let current = row(session, job_id);
+        assert_eq!(
+            current.state,
+            JobState::SuspectedStall,
+            "row left suspected_stall: lease {} now {}",
+            current.lease_expires_at_ms,
+            unix_ms_now()
+        );
+        assert_eq!(
+            current.lease_expires_at_ms, escalated.lease_expires_at_ms,
+            "a liveness renewal extended the stalled lease"
+        );
+        samples += 1;
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    assert!(samples >= 4, "expected several probe windows, sampled {samples}");
+    let after = events_for(session, job_id, "watchdog_escalation");
+    assert_eq!(after.len(), 1, "escalation repeated: {after:?}");
+    assert_eq!(after[0].1["reason"], json!("wct_is_cycle"), "{:?}", after[0].1);
+    assert!(
+        events_for(session, job_id, "lease_restored").is_empty(),
+        "a cycle escalation must not be restored by the lease watchdog"
+    );
+    assert!(
+        events_for(session, job_id, "settled").is_empty(),
+        "sampling never kills (R8)"
+    );
+    let renewals_after: Vec<(Value, Value)> = events_for(session, job_id, "auto_renewed")
+        .into_iter()
+        .filter(|(event, _)| event["seq"].as_i64().unwrap_or(0) > escalation_seq)
+        .collect();
+    assert!(
+        renewals_after.is_empty(),
+        "liveness renewal after the stall verdict: {renewals_after:?}"
+    );
+    let downgrades: Vec<(Value, Value)> = events_for(session, job_id, "auto_renewed")
+        .into_iter()
+        .filter(|(_, payload)| payload["previous_state"] == json!("suspected_stall"))
+        .collect();
+    assert!(
+        downgrades.is_empty(),
+        "an auto_renewed downgraded suspected_stall: {downgrades:?}"
+    );
+    assert!(
+        events_for(session, job_id, "no_output_hint").is_empty(),
+        "a stalled row must not emit liveness hints"
+    );
+    let stable = row(session, job_id);
+    assert_eq!(stable.state, JobState::SuspectedStall);
+    assert_eq!(stable.lease_expires_at_ms, escalated.lease_expires_at_ms);
+    assert!(
+        stable.lease_expires_at_ms <= unix_ms_now(),
+        "lease deadline must be pinned to now: lease {} now {}",
+        stable.lease_expires_at_ms,
+        unix_ms_now()
+    );
+    samples
 }
 
 // ------------------------------------------------------------------- grace ----
@@ -1124,8 +1267,10 @@ fn wct_cycle_in_a_later_batch_escalates_through_the_background_worker() {
     let session = session_with(&dir, backend.clone(), timing(120, 60_000, 0, false));
     let root_command = format!("\"{}\" threads 8", wct_child_exe().display());
     let job_id = start_job_with(&session, &dir, "wct-cycle", json!({"command": root_command}));
-    // Second process in the same job: the walk orders member pids root-first, so its deadlocked
-    // threads sort after the root helper's parked threads and only batch 2 can see the cycle.
+    // Second process in the same job: the walk orders member pids root-first, so the root's parked
+    // helper threads fill batch 1 and the deadlocked threads can only be seen in a later batch.
+    // The exact later batch is not fixed because each fixture's conhost child is a job member too
+    // and its pid (and therefore its position after the root) varies between runs.
     let mut options = SpawnOptions::new(format!("\"{}\" deadlock", wct_child_exe().display()));
     options.creation_flags = sys::CREATE_NO_WINDOW | sys::CREATE_SUSPENDED;
     let deadlock = process::spawn(&options).expect("spawn deadlock fixture");
@@ -1151,7 +1296,8 @@ fn wct_cycle_in_a_later_batch_escalates_through_the_background_worker() {
     assert!(note.starts_with("wct: walked"), "{note}");
     assert!(note.contains("thread(s)"), "{note}");
     assert!(note.contains("cycle found"), "{note}");
-    assert!(note.contains("(batch 2"), "cycle must be found in a later batch: {note}");
+    let batch = wct_note_batch(note);
+    assert!(batch >= 2, "cycle must be found in a later batch, not batch 1: {note}");
     assert!(health["wct_total_threads"].as_u64().unwrap_or(0) > 8, "{payload}");
     assert!(health["wct_scanned_threads"].as_u64().unwrap_or(0) <= 8, "{payload}");
     assert!(health["wct_cursor"].is_u64(), "{payload}");
@@ -1162,7 +1308,120 @@ fn wct_cycle_in_a_later_batch_escalates_through_the_background_worker() {
     assert_eq!(stalled.state, JobState::SuspectedStall);
     assert!(!stalled.state.is_terminal(), "a cycle never kills (R8)");
 
+    // Wave 5 regression: the escalation pins the lease deadline to now and liveness renewals must
+    // not overrule the stall verdict across the next probe windows of the 60 s lease.
+    assert_stall_holds_quietly(&session, &job_id, Duration::from_millis(1_200));
+
     drop(deadlock);
+    session.shutdown();
+    drop(session);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn probe_loop_worker_escalates_a_backend_wct_cycle() {
+    let dir = scratch("wct-worker-cycle");
+    let backend = ScriptBackend::new(0, false);
+    let note = "wct: walked 4/4 thread(s) (batch 1, cursor 0), cycle found".to_string();
+    backend.set_walk(WctWalk {
+        threads_seen: 4,
+        threads_walked: 4,
+        threads_failed: 0,
+        cycle: Some(true),
+        note: note.clone(),
+        cursor: 0,
+        batch: 1,
+    });
+    let session = session_with(&dir, backend.clone(), timing(120, 60_000, 0, false));
+    let job_id = start_job_with(&session, &dir, "wct-worker-cycle", json!({}));
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            !events_for(&session, &job_id, "watchdog_escalation").is_empty()
+        }),
+        "the probe-loop worker never escalated the backend cycle"
+    );
+    let escalations = events_for(&session, &job_id, "watchdog_escalation");
+    assert_eq!(escalations.len(), 1, "{escalations:?}");
+    let (event, payload) = &escalations[0];
+    assert!(event["ts_ms"].as_i64().unwrap_or(0) > 0);
+    assert_eq!(payload["reason"], json!("wct_is_cycle"), "{payload}");
+    assert_eq!(payload["job_id"], json!(job_id));
+    let health = &payload["health"];
+    assert_eq!(health["wct_is_cycle"], json!(true), "{payload}");
+    assert_eq!(health["wct_note"], json!(note), "{payload}");
+    assert_eq!(health["wct_total_threads"], json!(4), "{payload}");
+    assert_eq!(health["wct_scanned_threads"], json!(4), "{payload}");
+    assert_eq!(health["wct_cursor"], json!(0), "{payload}");
+    assert_eq!(health["output_progress"], json!(false), "{payload}");
+    assert_eq!(health["grace_active"], json!(false), "{payload}");
+    assert!(payload["tail_excerpt"].is_string());
+    let stalled = row(&session, &job_id);
+    assert_eq!(stalled.state, JobState::SuspectedStall);
+    assert!(!stalled.state.is_terminal(), "a cycle never kills (R8)");
+    assert!(
+        backend.walk_calls() >= 1,
+        "the probe-loop worker must call Backend::walk_wct"
+    );
+
+    // Same lease-pinning + liveness-renewal regression as the real-fixture test, on a
+    // deterministic scripted walk that keeps reporting the cycle.
+    assert_stall_holds_quietly(&session, &job_id, Duration::from_millis(1_200));
+    assert!(
+        backend.walk_calls() >= 2,
+        "the worker must keep walking while the row stays suspected_stall"
+    );
+
+    session.shutdown();
+    drop(session);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn suspected_stall_is_not_downgraded_by_liveness_renewals() {
+    // After the cycle is found, later batches report no cycle while the tree keeps burning CPU
+    // without output progress: those windows decide NoOutputHint / BusyNoOutputRenew. A
+    // `suspected_stall` row must not be renewed back to `working` (no hint, no lease extension,
+    // no `lease_restored`); only output progress or an explicit renew_lease/verdict restores it.
+    let dir = scratch("wct-stall-guard");
+    let backend = ScriptBackend::new(5, false);
+    backend.set_walks(vec![
+        WctWalk {
+            threads_seen: 4,
+            threads_walked: 4,
+            threads_failed: 0,
+            cycle: Some(true),
+            note: "wct: walked 4/4 thread(s) (batch 1, cursor 0), cycle found".to_string(),
+            cursor: 0,
+            batch: 1,
+        },
+        WctWalk {
+            threads_seen: 4,
+            threads_walked: 4,
+            threads_failed: 0,
+            cycle: Some(false),
+            note: "wct: walked 4/4 thread(s) (batch 2, cursor 0), no cycle".to_string(),
+            cursor: 0,
+            batch: 2,
+        },
+    ]);
+    let session = session_with(&dir, backend.clone(), timing(120, 60_000, 0, false));
+    let job_id = start_job_with(&session, &dir, "wct-stall-guard", json!({}));
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            !events_for(&session, &job_id, "watchdog_escalation").is_empty()
+        }),
+        "the worker never escalated the scripted cycle"
+    );
+    let samples =
+        assert_stall_holds_quietly(&session, &job_id, Duration::from_millis(1_500));
+    assert!(samples >= 4, "expected at least four probe windows, sampled {samples}");
+    assert!(
+        backend.walk_calls() >= 3,
+        "busy-no-output windows must keep requesting walks"
+    );
+
     session.shutdown();
     drop(session);
     let _ = std::fs::remove_dir_all(&dir);

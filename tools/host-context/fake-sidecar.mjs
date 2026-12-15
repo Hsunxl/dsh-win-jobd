@@ -93,12 +93,13 @@ export class FakeSidecar {
  * The returned sidecar carries `state` (the current check-in timers) so a
  * scenario can inspect what the adapter sent.
  *
- * @param {{ sidecarJobId?: string, fencingToken?: number, activeProcesses?: number }} [options] - job identity.
+ * @param {{ sidecarJobId?: string, rootPid?: number, fencingToken?: number, activeProcesses?: number }} [options] - job identity.
  * @returns {FakeSidecar & { state: Record<string, any> }} the scripted sidecar.
  */
 export function runningJobSidecar(options = {}) {
   const state = {
     jobId: options.sidecarJobId ?? 'sidecar-job-1',
+    rootPid: options.rootPid ?? 4242,
     sessionId: null,
     fencingToken: options.fencingToken ?? 1,
     checkEveryMs: null,
@@ -116,7 +117,7 @@ export function runningJobSidecar(options = {}) {
       const result = {
         job_id: state.jobId,
         state: 'working',
-        root_pid: 4242,
+        root_pid: state.rootPid,
         process_seq: 17,
         creation_time_100ns: 133_000_000_000_000_000,
         fencing_token: state.fencingToken,
@@ -137,32 +138,48 @@ export function runningJobSidecar(options = {}) {
         state: 'working',
       }
     },
-    query_health() {
-      return {
-        job_id: state.jobId,
-        health: {
-          state: 'working',
-          active_processes: options.activeProcesses ?? 1,
-          cpu_time_100ns: 1000,
-          io: { read_operations: 1, write_operations: 2, other_operations: 0, read_bytes: 10, write_bytes: 20, other_bytes: 0 },
-          listening_ports: [],
-          sampled_at_ms: now(),
-          output_progress: false,
-          resource_activity: true,
-          silent_windows: 0,
-          busy_no_output_windows: 0,
-          grace_active: false,
-          grace_expires_at_ms: 0,
-          has_progress_contract: state.progressContract !== null,
-          contract_satisfied: false,
-          checkin: {
-            check_every_ms: state.checkEveryMs,
-            expected_max_ms: state.expectedMaxMs,
-            next_check_due_ms: state.nextCheckDueMs,
-            deadline_at_ms: state.deadlineAtMs,
-          },
+    query_health(params) {
+      const health = {
+        state: 'working',
+        active_processes: options.activeProcesses ?? 1,
+        cpu_time_100ns: 1000,
+        io: { read_operations: 1, write_operations: 2, other_operations: 0, read_bytes: 10, write_bytes: 20, other_bytes: 0 },
+        listening_ports: [],
+        sampled_at_ms: now(),
+        output_progress: false,
+        resource_activity: true,
+        silent_windows: 0,
+        busy_no_output_windows: 0,
+        grace_active: false,
+        grace_expires_at_ms: 0,
+        has_progress_contract: state.progressContract !== null,
+        contract_satisfied: false,
+        checkin: {
+          check_every_ms: state.checkEveryMs,
+          expected_max_ms: state.expectedMaxMs,
+          next_check_due_ms: state.nextCheckDueMs,
+          deadline_at_ms: state.deadlineAtMs,
         },
       }
+      // On-demand probes mirror CONTRACT_V1 §8: present only when requested, so
+      // the periodic path (no `probes` param) keeps the default sampled record.
+      const probes = params?.probes
+      if (probes?.memory === true) {
+        const workingSetBytes = 50_331_648
+        health.memory = {
+          working_set_bytes: workingSetBytes,
+          processes: [{ pid: state.rootPid, working_set_bytes: workingSetBytes }],
+        }
+      }
+      if (Array.isArray(probes?.files) && probes.files.length > 0) {
+        health.files = probes.files.map(path => ({
+          path,
+          exists: true,
+          size_bytes: 4096,
+          modified_at_ms: now(),
+        }))
+      }
+      return { job_id: state.jobId, health }
     },
     set_checkin(params) {
       const clear = params.clear === true

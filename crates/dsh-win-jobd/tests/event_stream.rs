@@ -573,6 +573,34 @@ fn real_daemon_event_stream_is_exactly_once_and_resumes_across_disconnect() {
         describe(&history.events),
         daemon.diagnostics()
     );
+    // Wave 5: a stop owns the settlement before it signals (`claim_stop`), so the settled event
+    // payload must say `cancelled` with no exit code instead of racing the log monitor into
+    // `failed(exit_code: STATUS_CONTROL_C_EXIT)`.
+    let stopped_settled: Vec<&RegistryEvent> = history
+        .events
+        .iter()
+        .filter(|event| event.job_id == prompt_id && event.kind == "settled")
+        .collect();
+    assert_eq!(stopped_settled.len(), 1, "exactly one settled event for the stopped job");
+    let stopped_payload: Value =
+        serde_json::from_str(&stopped_settled[0].payload_json).expect("settled payload json");
+    assert_eq!(
+        stopped_payload["state"],
+        json!("cancelled"),
+        "stop-settled payload must report cancelled: {stopped_payload}"
+    );
+    assert!(
+        stopped_payload.get("exit_code").is_none() || stopped_payload["exit_code"].is_null(),
+        "stop-settled payload must not carry an exit code: {stopped_payload}"
+    );
+    assert!(
+        !stopped_payload
+            .get("failure_class")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .starts_with("exit_code:"),
+        "stop-settled payload must not carry an exit_code failure class: {stopped_payload}"
+    );
     let before_sleeper_len = history.events.len();
 
     // Start the sleeper and disconnect the only client immediately: the lease watchdog and the

@@ -573,6 +573,16 @@ pub struct RegistryEvent {
 pub struct AttachEventsResult {
     /// Events after `since_seq`.
     pub events: Vec<RegistryEvent>,
+    /// Smallest `seq` currently retained; omitted when the log is empty (wave 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_seq: Option<i64>,
+    /// Largest `seq` currently retained; omitted when the log is empty (wave 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_seq: Option<i64>,
+    /// True iff the log is non-empty and `since_seq + 1 < earliest_seq`, i.e. at least one event
+    /// after the caller's cursor was pruned (wave 5).
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// `diagnose_lock` request.
@@ -1103,5 +1113,62 @@ mod wave2_tests {
         };
         assert_eq!(EVENT_FOREGROUND_NUDGE, "foreground_nudge");
         assert_eq!(serde_json::to_value(&nudge).unwrap()["reason"], "reviewer asked");
+    }
+}
+
+/// Wave-5 additive fields on `attach_events` (contract §9).
+#[cfg(test)]
+mod wave5_tests {
+    use super::*;
+
+    fn event(seq: i64) -> RegistryEvent {
+        RegistryEvent {
+            seq,
+            job_id: "j1".to_string(),
+            ts_ms: 1,
+            fencing_token: 1,
+            kind: "registered".to_string(),
+            payload_json: "{}".to_string(),
+        }
+    }
+
+    #[test]
+    fn attach_events_result_defaults_the_retention_fields_for_old_peers() {
+        // A pre-wave-5 server omitted all three fields: deserialization keeps working.
+        let old: AttachEventsResult = serde_json::from_str(r#"{"events":[]}"#).unwrap();
+        assert!(old.events.is_empty());
+        assert_eq!(old.earliest_seq, None);
+        assert_eq!(old.latest_seq, None);
+        assert!(!old.truncated);
+    }
+
+    #[test]
+    fn attach_events_result_omits_absent_bounds_and_keeps_truncated() {
+        let empty = AttachEventsResult {
+            events: Vec::new(),
+            earliest_seq: None,
+            latest_seq: None,
+            truncated: false,
+        };
+        let value = serde_json::to_value(&empty).unwrap();
+        assert!(value.get("earliest_seq").is_none(), "{value}");
+        assert!(value.get("latest_seq").is_none(), "{value}");
+        assert_eq!(value["truncated"], serde_json::json!(false));
+
+        let page = AttachEventsResult {
+            events: vec![event(7), event(8)],
+            earliest_seq: Some(7),
+            latest_seq: Some(8),
+            truncated: true,
+        };
+        let value = serde_json::to_value(&page).unwrap();
+        assert_eq!(value["earliest_seq"], serde_json::json!(7));
+        assert_eq!(value["latest_seq"], serde_json::json!(8));
+        assert_eq!(value["truncated"], serde_json::json!(true));
+        let back: AttachEventsResult = serde_json::from_value(value).unwrap();
+        assert_eq!(back.events.len(), 2);
+        assert_eq!(back.earliest_seq, Some(7));
+        assert_eq!(back.latest_seq, Some(8));
+        assert!(back.truncated);
     }
 }

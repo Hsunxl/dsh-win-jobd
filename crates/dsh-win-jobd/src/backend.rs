@@ -2,7 +2,7 @@
 //!
 //! `win-broker` owns process creation (atomic `JOB_LIST`), the log sink and the helper child;
 //! `win-probes` owns the six-signal health sample. Both are frozen by `docs/INTERFACES.md`, so the
-//! sidecar talks to them through these three methods only, and the concrete implementation lives
+//! sidecar talks to them through these trait methods only, and the concrete implementation lives
 //! in `backend_win.rs`.
 //!
 //! The trait keeps the registry, the pipe server and the stop ladder testable on their own.
@@ -107,8 +107,44 @@ pub trait Backend: Send + Sync + 'static {
     /// Sample the six health signals for one job (never kills anything, R7/R8).
     fn sample(&self, job: &JobObject, root_pid: u32, now_ms: i64) -> HealthSample;
 
+    /// Rotate one bounded wait-chain walk over the job tree's live threads.
+    ///
+    /// The default is a skipped result so backends that do not exercise wait chains (test
+    /// backends, the placeholder) compile unchanged; `WindowsBackend` runs the real walk.
+    fn walk_wct(&self, _job: &JobObject, _root_pid: u32, cursor: usize) -> WctWalk {
+        WctWalk {
+            threads_seen: 0,
+            threads_walked: 0,
+            threads_failed: 0,
+            cycle: None,
+            note: format!("wct: skipped (this backend does not sample wait chains); cursor {cursor}"),
+            cursor,
+            batch: 0,
+        }
+    }
+
     /// Close a pseudo console off the calling thread (blocking Win32 call).
     fn close_conpty(&self, console: win_ffi::conpty::PseudoConsole);
+}
+
+/// One bounded wait-chain walk result as the sidecar sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WctWalk {
+    /// Live threads found in the job tree snapshot, before the per-batch cap.
+    pub threads_seen: usize,
+    /// Threads handed to the wait-chain session in this batch.
+    pub threads_walked: usize,
+    /// Wait-chain queries that returned an error (thread exited mid-walk, access denied).
+    pub threads_failed: usize,
+    /// `Some(true)` when any queried thread reported a cycle; `Some(false)` when at least one
+    /// answered without a cycle; `None` when nothing was walked or no query answered.
+    pub cycle: Option<bool>,
+    /// One-line diagnostic persisted as the health record's `wct_note`; always starts with `wct:`.
+    pub note: String,
+    /// Per-job cursor for the next walk (advances by the batch size, wrapping at `threads_seen`).
+    pub cursor: usize,
+    /// 1-based index of this batch in the rotation (0 when nothing was walked).
+    pub batch: usize,
 }
 
 /// Production backend: `win-broker` for spawn/log and `win-probes` for health sampling.
@@ -199,5 +235,37 @@ mod tests {
         let guard = LogGuard::new(41u32);
         assert_eq!(guard.downcast_ref::<u32>(), Some(&41));
         assert!(guard.downcast_ref::<u64>().is_none());
+    }
+
+    #[test]
+    fn default_walk_wct_reports_a_skipped_result() {
+        let backend = UnavailableBackend::default();
+        let job = JobObject::anonymous().expect("job object");
+        let walk = backend.walk_wct(&job, 4242, 17);
+        assert_eq!(walk.threads_seen, 0);
+        assert_eq!(walk.threads_walked, 0);
+        assert_eq!(walk.threads_failed, 0);
+        assert_eq!(walk.cycle, None);
+        assert_eq!(walk.cursor, 17);
+        assert_eq!(walk.batch, 0);
+        assert!(walk.note.starts_with("wct:"), "{}", walk.note);
+        assert!(walk.note.contains("skipped"), "{}", walk.note);
+        assert!(
+            walk.note.contains("does not sample wait chains"),
+            "{}",
+            walk.note
+        );
+        assert_eq!(
+            walk,
+            WctWalk {
+                threads_seen: 0,
+                threads_walked: 0,
+                threads_failed: 0,
+                cycle: None,
+                note: walk.note.clone(),
+                cursor: 17,
+                batch: 0,
+            }
+        );
     }
 }

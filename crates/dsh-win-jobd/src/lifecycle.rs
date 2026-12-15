@@ -407,6 +407,9 @@ fn settle_gone(session: &Arc<Session>, row: &crate::registry::JobRow, seq_mismat
         "process_seq_mismatch": seq_mismatch,
         "root_pid": row.root_pid,
         "process_seq": row.process_seq,
+        "state": state.as_str(),
+        "exit_code": Option::<i32>::None,
+        "failure_class": failure_class,
     })
     .to_string();
     let _ = session.registry().apply(Transition {
@@ -1135,6 +1138,100 @@ mod reconcile_tests {
                 pre_event: None,
             },
         );
+        session.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Wave 5 §1.4: the `reconciled` payload keeps its old keys and adds the settled state,
+    /// `exit_code` (always null on this path) and `failure_class`; the row state matches.
+    #[test]
+    fn reconciled_event_payload_carries_state_exit_code_and_failure_class() {
+        let _tree = real_tree_guard();
+        let (dir, session) = real_session("reconcile-payload");
+        let now = crate::unix_ms_now();
+        let stale_transition = |job_id: &str, state: JobState, failure_class: Option<&str>| Transition {
+            job_id: job_id.to_string(),
+            expected_fencing_token: None,
+            bump_fencing_token: false,
+            state,
+            exit_code: None,
+            failure_class: failure_class.map(str::to_string),
+            incident_receipt_path: None,
+            settle: false,
+            event_kind: "test_prepare".to_string(),
+            event_payload_json: "{}".to_string(),
+            now_ms: now + 1,
+        };
+
+        insert_row(&session, &dir, "job-working-gone", (0xFFFF_FFE0, 11, 133_000_000_000));
+        insert_row(&session, &dir, "job-stopping-gone", (0xFFFF_FFE1, 12, 133_000_000_000));
+        session
+            .registry()
+            .apply(stale_transition("job-stopping-gone", JobState::Stopping, None))
+            .expect("stopping");
+        insert_row(&session, &dir, "job-uncertain-gone", (0xFFFF_FFE2, 13, 133_000_000_000));
+        session
+            .registry()
+            .apply(stale_transition(
+                "job-uncertain-gone",
+                JobState::Uncertain,
+                Some("stop_budget_exceeded"),
+            ))
+            .expect("uncertain");
+        insert_row(&session, &dir, "job-spawning-gone", (0xFFFF_FFE3, 14, 133_000_000_000));
+        session
+            .registry()
+            .apply(stale_transition("job-spawning-gone", JobState::Spawning, None))
+            .expect("spawning");
+
+        let result = reconcile(&session).expect("reconcile");
+        let events = session.registry().events_since(0, 100).expect("events");
+        let expectations = [
+            ("job-working-gone", "failed", "reconcile_gone", JobState::Failed),
+            ("job-stopping-gone", "cancelled", "reconcile_gone", JobState::Cancelled),
+            ("job-uncertain-gone", "cancelled", "reconcile_gone", JobState::Cancelled),
+            ("job-spawning-gone", "failed", "reconcile_never_started", JobState::Failed),
+        ];
+        for (job_id, state, failure_class, row_state) in expectations {
+            let entry = result
+                .reconciled
+                .iter()
+                .find(|entry| entry.job_id == job_id)
+                .unwrap_or_else(|| panic!("no reconcile entry for {job_id}"));
+            assert_eq!(entry.verdict, ReconcileVerdict::Gone, "{job_id}");
+
+            let event = events
+                .iter()
+                .find(|event| event.kind == "reconciled" && event.job_id == job_id)
+                .unwrap_or_else(|| panic!("no reconciled event for {job_id}"));
+            let payload: serde_json::Value =
+                serde_json::from_str(&event.payload_json).expect("payload json");
+            // Existing keys are kept.
+            assert_eq!(payload["verdict"], serde_json::json!("gone"), "{job_id}: {payload}");
+            assert!(payload.get("previous_state").is_some(), "{job_id}: {payload}");
+            assert!(payload.get("process_seq_mismatch").is_some(), "{job_id}: {payload}");
+            assert!(payload.get("root_pid").is_some(), "{job_id}: {payload}");
+            assert!(payload.get("process_seq").is_some(), "{job_id}: {payload}");
+            // Wave-5 additive keys.
+            assert_eq!(payload["state"], serde_json::json!(state), "{job_id}: {payload}");
+            assert!(payload["exit_code"].is_null(), "{job_id}: {payload}");
+            assert_eq!(
+                payload["failure_class"],
+                serde_json::json!(failure_class),
+                "{job_id}: {payload}"
+            );
+
+            let row = session
+                .registry()
+                .get_job(job_id)
+                .expect("select")
+                .expect("row");
+            assert_eq!(row.state, row_state, "{job_id}");
+            assert_eq!(row.state.as_str(), state, "{job_id}");
+            assert_eq!(row.failure_class.as_deref(), Some(failure_class), "{job_id}");
+            assert_eq!(row.exit_code, None, "{job_id}");
+            assert!(row.settled_at_ms.is_some(), "{job_id}");
+        }
         session.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

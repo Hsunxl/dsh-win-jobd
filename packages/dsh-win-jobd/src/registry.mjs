@@ -126,6 +126,14 @@ function isTerminalStatus(status) {
   return TERMINAL_SEAM.has(status)
 }
 
+/** First non-empty string among the candidates, or undefined. */
+function firstNonEmptyString(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.length > 0) return value
+  }
+  return undefined
+}
+
 /** Safe integer or `null`. */
 function safeIntOrNull(value) {
   return Number.isSafeInteger(value) ? value : null
@@ -302,6 +310,8 @@ export class WinJobdRegistry extends JobRegistry {
   _pumping = false
   /** @type {number} highest registry-event sequence applied. */
   _eventSeq = 0
+  /** @type {string|null} identity of the retention gap already warned about. */
+  _retentionGapKey = null
   /** @type {number} consecutive drain failures, used to space out retries. */
   _drainFailures = 0
   /** @type {any} handle from `ensureSidecar`, when this registry launched the sidecar. */
@@ -419,6 +429,7 @@ export class WinJobdRegistry extends JobRegistry {
       subscribe: (filter, listener) => {
         const entry = { filter, listener }
         this._subscribers.push(entry)
+        this._ensurePump()
         return () => {
           const index = this._subscribers.indexOf(entry)
           if (index >= 0) this._subscribers.splice(index, 1)
@@ -678,14 +689,14 @@ export class WinJobdRegistry extends JobRegistry {
   }
 
   /**
-   * Attach an effect-scoped controller and start the event replay.
+   * Attach an effect-scoped controller and start the pump that relays events.
    * @param {string} name - diagnostic label; duplicate labels stay independent.
    * @returns {() => void} disposer detaching this controller.
    */
   attachController(name) {
     const token = Symbol(name)
     this._controllers.add(token)
-    this._enqueue(async () => this._replayEvents())
+    this._ensurePump()
     return () => {
       this._controllers.delete(token)
     }
@@ -1300,18 +1311,30 @@ export class WinJobdRegistry extends JobRegistry {
     this._emit({ type: 'output', id: record.id, ...(record.owner === undefined ? {} : { owner: record.owner }), total: record.ring.total }, record.owner)
   }
 
-  /** Start the mirror pump when live work exists. */
+  /** Start the mirror pump when live work or an event consumer exists. */
   _ensurePump() {
     if (this._pumping || this._closed) return
     this._pumping = true
     void this._pumpLoop()
   }
 
-  /** Drain every live job, then sleep for one poll interval. */
+  /** Whether a controller or seam subscriber is attached to receive registry events. */
+  _hasEventConsumer() {
+    return this._controllers.size > 0 || this._subscribers.length > 0
+  }
+
+  /**
+   * Drain every live job and replay registry events, then sleep for one poll interval.
+   *
+   * The pump stays alive while an event consumer (controller or seam subscriber)
+   * is attached, even with zero locally non-terminal jobs, so watchdog, check-in,
+   * settle and reconcile events keep being relayed. It exits only when closed, or
+   * when there is neither live work nor an event consumer.
+   */
   async _pumpLoop() {
     while (!this._closed) {
       const live = [...this._store.values()].filter(record => record.sidecarId !== null && !isTerminalStatus(record.status))
-      if (live.length === 0) {
+      if (live.length === 0 && !this._hasEventConsumer()) {
         this._pumping = false
         return
       }
@@ -1326,7 +1349,8 @@ export class WinJobdRegistry extends JobRegistry {
       }
       // Escalations and nudges are registry events, not responses, so the pump is
       // also the relay: one replay per tick keeps a live job's push surface as
-      // fresh as its output mirror.
+      // fresh as its output mirror, and keeps an attached consumer informed
+      // about settles and reconciles with zero live jobs in the mirror.
       try {
         await this._replayEvents()
       } catch (failure) {
@@ -1445,9 +1469,20 @@ export class WinJobdRegistry extends JobRegistry {
     if (this._client === null) return
     const client = this._requireClient('attach_events')
     const replay = await client.attachEvents(this._eventSeq)
+    const events = Array.isArray(replay?.events) ? replay.events : []
+    if (replay?.truncated === true) {
+      this._warnRetentionGap(replay, events)
+      // A truncated page with nothing to apply still advances past the pruned
+      // window, so the pump never re-requests the same gap forever.
+      if (events.length === 0 && Number.isSafeInteger(replay.latest_seq) && replay.latest_seq > this._eventSeq) {
+        this._eventSeq = replay.latest_seq
+      }
+    } else {
+      this._retentionGapKey = null
+    }
     this._noticeBatchDepth += 1
     try {
-      for (const event of replay.events ?? []) this._applyEvent(event)
+      for (const event of events) this._applyEvent(event)
     } finally {
       this._noticeBatchDepth -= 1
       if (this._noticeBatchDepth === 0) this._flushCheckinNotices()
@@ -1455,12 +1490,42 @@ export class WinJobdRegistry extends JobRegistry {
   }
 
   /**
+   * Log one warning for a truncated replay page, naming the pruned range.
+   *
+   * `truncated: true` means at least one event after the adapter cursor was
+   * pruned; the returned page is still applied and the cursor advances to its
+   * highest seq. A repeated report of the same retained window is logged once.
+   * @param {{ earliest_seq?: number, latest_seq?: number }} replay - the `attach_events` result.
+   * @param {any[]} events - events in the returned page.
+   * @returns {void}
+   */
+  _warnRetentionGap(replay, events) {
+    const firstEventSeq = Number.isSafeInteger(events[0]?.seq) ? events[0].seq : undefined
+    const earliest = Number.isSafeInteger(replay.earliest_seq) ? replay.earliest_seq : firstEventSeq
+    const latest = Number.isSafeInteger(replay.latest_seq) ? replay.latest_seq : undefined
+    const key = `${earliest ?? ''}:${latest ?? ''}:${firstEventSeq ?? ''}`
+    if (this._retentionGapKey === key) return
+    this._retentionGapKey = key
+    const skippedFrom = this._eventSeq + 1
+    const skippedTo = earliest === undefined ? latest : earliest - 1
+    const range = skippedTo !== undefined && skippedTo >= skippedFrom
+      ? `skipped seq ${skippedFrom}..${skippedTo}`
+      : `skipped events after seq ${this._eventSeq}`
+    const resume = earliest === undefined
+      ? 'continuing from the returned events'
+      : `continuing from seq ${earliest}`
+    this._log(`sidecar jobs: attach_events truncated: ${range}; ${resume}`)
+  }
+
+  /**
    * Apply one replayed registry event to the mirror and to the seam's subscribers.
    *
    * The three watchdog-facing kinds are the only push surface protocol v1 has, so
-   * they are relayed verbatim plus a job projection; `settled` keeps mapping onto
-   * the settle path it always used. An event whose job left the mirror is dropped
-   * rather than re-registered: the mirror is the seam's truth, not the wire's.
+   * they are relayed verbatim plus a job projection; `settled` and `reconciled`
+   * both run the settle path from their payload's terminal `state`/`exit_code`/
+   * `failure_class`, with the pre-wave-5 fallback when those are absent. An
+   * event whose job left the mirror is dropped rather than re-registered: the
+   * mirror is the seam's truth, not the wire's.
    * @param {{ seq?: number, job_id?: string, ts_ms?: number, fencing_token?: number, kind?: string, payload_json?: string }} event - one replayed event.
    * @returns {void}
    */
@@ -1499,7 +1564,15 @@ export class WinJobdRegistry extends JobRegistry {
     const observedToken = Math.max(eventToken, payloadToken)
     if (observedToken > record.fencingToken) record.fencingToken = observedToken
     if (event.kind === 'settled') {
-      this._settle(record, record.status === 'stopping' ? 'killed' : 'completed', record.detail, 'producer')
+      this._applySettleEvent(record, payload, record.status === 'stopping' ? 'killed' : 'completed')
+      return
+    }
+    if (event.kind === 'reconciled') {
+      const previous = typeof payload.previous_state === 'string' ? payload.previous_state : undefined
+      const legacyStatus = previous === SIDECAR_JOB_STATE.STOPPING || previous === SIDECAR_JOB_STATE.UNCERTAIN
+        ? 'killed'
+        : 'failed'
+      this._applySettleEvent(record, payload, legacyStatus)
       return
     }
     if (isTerminalStatus(record.status)) return
@@ -1547,6 +1620,36 @@ export class WinJobdRegistry extends JobRegistry {
       })
     }
     this._enqueue(async () => this._reviewEscalation(record, payload))
+  }
+
+  /**
+   * Project one settle-kind event (`settled` or `reconciled`) onto the mirror.
+   *
+   * The payload's terminal `state` maps through the same wire->seam table a drain
+   * uses; `exit_code` is adopted when numeric and the detail comes from
+   * `failure_class` (else `detail` / `notes`). A payload with no known state
+   * (an older daemon, or a legacy `reconciled` row) keeps the pre-wave-5
+   * derivation passed as `legacyStatus`. An already terminal record is never
+   * regressed, and the record settles through the normal path (timers/notices
+   * cleared, `settled` seam event emitted).
+   * @param {JobRecord} record - job the event belongs to.
+   * @param {Record<string, any>} payload - decoded `payload_json`.
+   * @param {string} legacyStatus - seam status used when `payload.state` is absent or unknown.
+   * @returns {void}
+   */
+  _applySettleEvent(record, payload, legacyStatus) {
+    if (isTerminalStatus(record.status)) return
+    const wireState = typeof payload.state === 'string' && TERMINAL_SIDECAR.has(payload.state)
+      ? payload.state
+      : undefined
+    const status = wireState === undefined ? legacyStatus : seamStatusFor(wireState)
+    const detail = firstNonEmptyString(payload.failure_class, payload.detail, payload.notes) ?? record.detail
+    if (wireState !== undefined) {
+      record.wireState = wireState
+      if (typeof payload.exit_code === 'number' && Number.isFinite(payload.exit_code)) record.exitCode = payload.exit_code
+      if (typeof payload.failure_class === 'string' && payload.failure_class.length > 0) record.failureClass = payload.failure_class
+    }
+    this._settle(record, status, detail, 'producer')
   }
 
   /**

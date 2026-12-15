@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use crate::session::TimingConfig;
+use crate::session::{TimingConfig, DEFAULT_EVENT_RETENTION_MAX};
 
 /// Process exit code per `docs/JOBD_CLI.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +51,9 @@ pub struct ServeArgs {
     pub startup_grace_ms: u64,
     /// `--probe-memory`: include the working-set memory probe in every probe window (wave 4 §7).
     pub sample_memory: bool,
+    /// `--event-retention-max`: keep at most this many newest `job_events` rows; `0` disables
+    /// pruning (unlimited). Defaults to [`DEFAULT_EVENT_RETENTION_MAX`] (wave 5 §1.1).
+    pub event_retention_max: u64,
 }
 
 impl ServeArgs {
@@ -110,7 +113,7 @@ impl std::error::Error for CliError {}
 pub fn usage() -> &'static str {
     "usage:\n  dsh-win-jobd --serve --state-dir <dir> [--pipe <name>] \
      [--token-file <path>] [--log-level <lvl>] [--probe-interval-ms <ms>] [--lease-ms <ms>] \
-     [--startup-grace-ms <ms>] [--probe-memory]\n  \
+     [--startup-grace-ms <ms>] [--probe-memory] [--event-retention-max <n>]\n  \
      dsh-win-jobd --broker-worker [--control <pipe-or-handle-arg>]\n  \
      dsh-win-jobd --version"
 }
@@ -141,6 +144,7 @@ where
     let mut lease_ms: Option<u64> = None;
     let mut startup_grace_ms: Option<u64> = None;
     let mut sample_memory = false;
+    let mut event_retention_max: Option<u64> = None;
 
     let mut index = 0;
     while index < items.len() {
@@ -173,17 +177,23 @@ where
             }
             "--probe-interval-ms" => {
                 let value = take_value(&items, &mut index, inline_value, "--probe-interval-ms")?;
-                probe_interval_ms = Some(parse_millis(&value, "--probe-interval-ms")?);
+                probe_interval_ms = Some(parse_non_negative_int(&value, "--probe-interval-ms")?);
             }
             "--lease-ms" => {
                 let value = take_value(&items, &mut index, inline_value, "--lease-ms")?;
-                lease_ms = Some(parse_millis(&value, "--lease-ms")?);
+                lease_ms = Some(parse_non_negative_int(&value, "--lease-ms")?);
             }
             "--startup-grace-ms" => {
                 let value = take_value(&items, &mut index, inline_value, "--startup-grace-ms")?;
-                startup_grace_ms = Some(parse_millis(&value, "--startup-grace-ms")?);
+                startup_grace_ms = Some(parse_non_negative_int(&value, "--startup-grace-ms")?);
             }
             "--probe-memory" => sample_memory = true,
+            "--event-retention-max" => {
+                let value =
+                    take_value(&items, &mut index, inline_value, "--event-retention-max")?;
+                event_retention_max =
+                    Some(parse_non_negative_int(&value, "--event-retention-max")?);
+            }
             other => {
                 return Err(CliError::new(format!(
                     "unknown argument: {other}\n{}",
@@ -234,12 +244,14 @@ where
         lease_ms: timing.lease_ms,
         startup_grace_ms: startup_grace_ms.unwrap_or(timing.startup_grace_ms),
         sample_memory,
+        event_retention_max: event_retention_max.unwrap_or(DEFAULT_EVENT_RETENTION_MAX),
     }))
 }
 
-/// Parse one millisecond flag; a non-numeric value is a bad argument, and a value below the
-/// contract minimum is raised to it (contract §4) rather than failing startup.
-fn parse_millis(value: &str, flag: &str) -> Result<u64, CliError> {
+/// Parse one non-negative integer flag (milliseconds or a row count); a non-numeric or negative
+/// value is a bad argument. Millisecond flags below their contract minimum are raised to it
+/// (contract §4) by the caller rather than failing startup.
+fn parse_non_negative_int(value: &str, flag: &str) -> Result<u64, CliError> {
     value
         .parse::<u64>()
         .map_err(|_| CliError::new(format!("{flag} needs a non-negative integer, got {value}")))
@@ -410,6 +422,79 @@ mod tests {
             "C:/tmp/state",
             "--lease-ms",
             "soon",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn event_retention_max_defaults_explicit_and_zero() {
+        let default = parse(["--serve", "--state-dir", "C:/tmp/state"]).unwrap();
+        let CliCommand::Serve(serve) = default else {
+            panic!("expected serve mode");
+        };
+        assert_eq!(serve.event_retention_max, DEFAULT_EVENT_RETENTION_MAX);
+        assert_eq!(serve.event_retention_max, 50_000);
+
+        let explicit = parse([
+            "--serve",
+            "--state-dir",
+            "C:/tmp/state",
+            "--event-retention-max",
+            "12",
+        ])
+        .unwrap();
+        let CliCommand::Serve(serve) = explicit else {
+            panic!("expected serve mode");
+        };
+        assert_eq!(serve.event_retention_max, 12);
+
+        let inline = parse([
+            "--serve",
+            "--state-dir",
+            "C:/tmp/state",
+            "--event-retention-max=7",
+        ])
+        .unwrap();
+        let CliCommand::Serve(serve) = inline else {
+            panic!("expected serve mode");
+        };
+        assert_eq!(serve.event_retention_max, 7);
+
+        // 0 disables pruning (unlimited) instead of being clamped to a minimum.
+        let zero = parse([
+            "--serve",
+            "--state-dir",
+            "C:/tmp/state",
+            "--event-retention-max",
+            "0",
+        ])
+        .unwrap();
+        let CliCommand::Serve(serve) = zero else {
+            panic!("expected serve mode");
+        };
+        assert_eq!(serve.event_retention_max, 0);
+    }
+
+    #[test]
+    fn event_retention_max_rejects_non_numeric_negative_and_missing_values() {
+        for bad in ["many", "-1", "1.5", ""] {
+            assert!(
+                parse([
+                    "--serve",
+                    "--state-dir",
+                    "C:/tmp/state",
+                    "--event-retention-max",
+                    bad,
+                ])
+                .is_err(),
+                "value {bad:?} must be a bad argument"
+            );
+        }
+        assert!(parse([
+            "--serve",
+            "--state-dir",
+            "C:/tmp/state",
+            "--event-retention-max",
         ])
         .is_err());
     }

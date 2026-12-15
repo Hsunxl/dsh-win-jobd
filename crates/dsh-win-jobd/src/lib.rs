@@ -47,7 +47,7 @@ pub mod winrng;
 pub use args::{CliCommand, CliError, ExitCode};
 pub use checkin::{CheckinScheduler, CHECKIN_TICK_MS, MAX_CHECKIN_MS};
 pub use registry::{JobRow, Registry, RegistryError};
-pub use session::{Session, SessionConfig, TimingConfig};
+pub use session::{Session, SessionConfig, TimingConfig, DEFAULT_EVENT_RETENTION_MAX};
 
 /// Wire protocol version this binary speaks, re-exported from the frozen proto crate.
 pub const PROTO_VERSION: u32 = jobd_proto::PROTO_VERSION;

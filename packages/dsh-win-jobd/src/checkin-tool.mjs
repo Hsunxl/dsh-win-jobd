@@ -13,7 +13,12 @@ import { MAX_CHECKIN_MS, normalizeProgressContract } from './checkin.mjs'
 const JOB_WATCH_DESCRIPTION = [
   'Set or clear the check-in timers and progress contract of one background job.',
   'Right after starting a background job, estimate the maximum duration and call job_watch with expected_max_ms;',
-  'set check_every_ms when you want a periodic check-in notice while it runs.',
+  'set check_every_ms when you want a periodic check-in notice while it runs (120000 ms is a practical cadence;',
+  '1800000 ms is a practical deadline for long jobs).',
+  'Each check-in notice names the job id, kind, label and state, quotes the timers and health highlights',
+  '(silent_windows, busy_no_output_windows, active_processes, output_progress, contract_satisfied, wct_note),',
+  'and names the concrete next tool call: job_output to read new output, job_health to sample on-demand probes,',
+  'job_watch to adjust timers or the progress contract, or job_kill to stop a stuck job.',
   'Declare progress_contract when CPU-heavy work produces little output: files whose length/mtime change',
   'and literal log_patterns in new output count as real progress, so a stuck job can escalate as suspected spin.',
   'Both timers are cancelled automatically when the job finishes early (or is removed), so nothing fires after settlement.',
@@ -26,8 +31,11 @@ const JOB_HEALTH_DESCRIPTION = [
   'Sample on-demand health for one background job, optionally with probes that never run on the periodic path:',
   'memory: true adds the working set of the live process tree (one sample per process);',
   'files lists absolute paths whose existence, size and modification time are reported.',
-  'Returns the health record as JSON; use it before deciding whether to extend (job_watch) or stop (job_kill) a job',
-  'after a check-in notice.',
+  'Returns the health record as JSON with highlights such as state, active_processes, silent_windows,',
+  'busy_no_output_windows, output_progress, contract_satisfied, grace_active, wct_is_cycle and wct_note.',
+  'After a check-in notice (which names the job id, kind, label and state), use it before deciding the next action:',
+  'read new output with job_output, extend the deadline or adjust the progress contract with job_watch, or stop',
+  'the job with job_kill.',
 ].join(' ')
 
 const OUTPUT = Object.freeze({
@@ -115,34 +123,34 @@ export function createCheckinTools({ defineTool, getJobs } = {}) {
       job_id: {
         type: 'string',
         required: true,
-        description: 'Job id returned by the tool that started the background work.',
+        description: 'Id of the background job (the job id returned by the start tool; check-in notice headers name the job id, kind, label and state).',
       },
       expected_max_ms: {
         type: 'integer',
-        description: `Estimated maximum duration in milliseconds (1..${MAX_CHECKIN_MS}); 0 removes the deadline timer; omit to keep it unchanged.`,
+        description: `Estimated maximum duration in milliseconds (1..${MAX_CHECKIN_MS}); 0 removes the deadline timer; omit to keep it unchanged. On expiry one checkin_deadline notice fires; 1800000 (30 min) is a practical value for long jobs.`,
       },
       check_every_ms: {
         type: 'integer',
-        description: `Periodic check-in period in milliseconds (1..${MAX_CHECKIN_MS}); 0 removes the periodic timer; omit to keep it unchanged.`,
+        description: `Periodic check-in period in milliseconds (1..${MAX_CHECKIN_MS}); 0 removes the periodic timer; omit to keep it unchanged. Each period fires a checkin_due notice; 120000 (2 min) is a practical cadence.`,
       },
       clear: {
         type: 'boolean',
-        description: 'true removes both timers (expected_max_ms and check_every_ms must then be omitted); omit for false.',
+        description: 'true removes both timers (expected_max_ms and check_every_ms must then be omitted); omit for false. Clearing timers does not stop the job; use job_kill for that.',
       },
       progress_contract: {
         type: 'object',
         additionalProperties: false,
-        description: 'Declares what counts as output progress; an empty object clears the stored contract; omit to keep it unchanged.',
+        description: 'Declares what counts as output progress; an empty object clears the stored contract; omit to keep it unchanged. With a contract, busy CPU/IO without progress escalates as suspected spin; job_health and job_output show why.',
         properties: {
           files: {
             type: 'array',
             items: { type: 'string' },
-            description: 'Absolute file paths whose length or mtime change counts as progress.',
+            description: 'Absolute file paths whose length or mtime change counts as progress; confirm they advance with job_health({ job_id, files: [...] }).',
           },
           log_patterns: {
             type: 'array',
             items: { type: 'string' },
-            description: 'Literal substrings; a match in newly appended output counts as progress.',
+            description: 'Literal substrings; a match in newly appended output counts as progress; read new output with job_output to confirm.',
           },
         },
       },
@@ -187,16 +195,16 @@ export function createCheckinTools({ defineTool, getJobs } = {}) {
       job_id: {
         type: 'string',
         required: true,
-        description: 'Job id returned by the tool that started the background work.',
+        description: 'Id of the background job (the job id returned by the start tool; check-in notice headers name the job id, kind, label and state).',
       },
       memory: {
         type: 'boolean',
-        description: 'true samples the working set of every live process in the job tree; never sampled on the periodic path.',
+        description: 'true samples the working set of every live process in the job tree and adds working_set_bytes to the returned health; never sampled on the periodic path.',
       },
       files: {
         type: 'array',
         items: { type: 'string' },
-        description: 'Absolute file paths to stat (existence, size, modification time); never sampled on the periodic path.',
+        description: 'Absolute file paths to stat (existence, size, modification time); never sampled on the periodic path. Use them to confirm that a progress-contract file is actually advancing.',
       },
     },
     output: OUTPUT,

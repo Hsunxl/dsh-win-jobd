@@ -92,11 +92,13 @@ tests); wired at the top of `serve_sidecar` in `crates/dsh-win-jobd/src/main.rs`
   `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` (contract R3) and never passes `CREATE_BREAKAWAY_FROM_JOB`;
   the inner job has no UI restrictions, which is what keeps nesting legal. The daemon does not try to
   leave the outer Job.
-- **`broker_is_job_free()` remains a self-check.** Nothing calls it at runtime (by design, its
-  `win-broker` test only asserts the call works). The startup probe is the same query on the process
-  that owns the broker, which is sufficient because the broker inherits the daemon's Job. If a future
-  change ever spawns the broker in a breakaway Job of its own, the helper must be called before
-  serving.
+- **`broker_is_job_free()` remains a self-check (wave-5 decision).** Nothing calls it at runtime:
+  the helper broker is created without breakaway and receives no Job of its own, so its Job membership
+  is identical to the daemon's and the daemon's startup `job_nesting` probe already covers both. The
+  inheritance assumption is pinned by
+  `tests/job_nesting.rs::helper_broker_inherits_the_daemons_job_membership`, and the `win-broker`
+  test still asserts the self-check call works. If a future change ever spawns the broker in a
+  breakaway Job of its own, the helper must call `broker_is_job_free()` before serving.
 
 ## Parser compatibility (no JS changes were needed)
 
@@ -150,8 +152,8 @@ All commands run from the repository root with `--offline` and `RUST_TEST_THREAD
 
 ### Real-process integration tests (`crates/dsh-win-jobd/tests/job_nesting.rs`)
 
-`cargo test -p dsh-win-jobd --offline --test job_nesting -- --nocapture` — 2 passed, 0 failed
-(0.38 s on the last run; both tests include a 250 ms post-boot stderr drain):
+`cargo test -p dsh-win-jobd --offline --test job_nesting -- --nocapture` — 3 passed, 0 failed
+(0.66 s on the wave-5 run; the two startup tests include a 250 ms post-boot stderr drain):
 
 - `a_nested_daemon_warns_in_stderr_and_banner_and_keeps_serving` launches the real binary with
   `win_ffi::process::spawn_with_attributes` and `PROC_THREAD_ATTRIBUTE_JOB_LIST = [test JobObject]`,
@@ -172,6 +174,11 @@ All commands run from the repository root with `--offline` and `RUST_TEST_THREAD
   automated test adapts; it is pinned in-process by the
   `job_free_banner_is_false_and_emits_no_diagnostic` unit test and it runs unchanged on a job-free
   host.
+- `helper_broker_inherits_the_daemons_job_membership` (wave 5) boots the nested daemon, issues one
+  pipe-mode `start_job` so the helper broker child exists, finds the daemon's direct child through
+  `win_ffi::snapshot::processes()`, opens it with `PROCESS_QUERY_LIMITED_INFORMATION`, and asserts
+  `IsProcessInJob(NULL, broker)` and `IsProcessInJob(outer_job, broker)` are both true. This pins the
+  assumption behind keeping `broker_is_job_free()` as a library self-check.
 
 ### Full package
 

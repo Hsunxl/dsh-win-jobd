@@ -49,6 +49,7 @@ export const GATES = [
   'G9_EXIT_CODE_CUSTODY',
   'G10_EVENT_STREAM_INTEGRITY',
   'G11_SUPERVISION_TIMERS',
+  'G12_WCT_ROTATION_CYCLE',
 ];
 /**
  * Per-gate start-up flags, exactly as docs/WAVE2_CONTRACT.md section 4 spells them.
@@ -67,6 +68,9 @@ export const GATE_LAUNCH_ARGS = {
   G10_EVENT_STREAM_INTEGRITY: ['--lease-ms', '400', '--probe-interval-ms', '150', '--startup-grace-ms', '0'],
   // G11 launches with the grace off at the server level and arms per-job grace in its grace phase.
   G11_SUPERVISION_TIMERS: ['--lease-ms', '400', '--probe-interval-ms', '150', '--startup-grace-ms', '0'],
+  // G12 runs both phases on the fast probe clock with the grace off server-side and per-job, so a
+  // quiet job is walked from its first probe window.
+  G12_WCT_ROTATION_CYCLE: ['--lease-ms', '400', '--probe-interval-ms', '150', '--startup-grace-ms', '0'],
 };
 
 /**
@@ -92,6 +96,7 @@ export const GATE_BUDGET_MS = {
   G9_EXIT_CODE_CUSTODY: 120000,
   G10_EVENT_STREAM_INTEGRITY: 120000,
   G11_SUPERVISION_TIMERS: 120000,
+  G12_WCT_ROTATION_CYCLE: 120000,
 };
 
 // ---------------------------------------------------------------- errors ---
@@ -2486,6 +2491,410 @@ async function gateG11(ctx) {
   pushCheck(checks, 'within_120s_budget', elapsed <= 120000, elapsed + 'ms');
   return resultOf(checks, 'events=' + reader.events.length + ' elapsed=' + elapsed + 'ms', samples);
 }
+
+// --------------------------------------------------------------- gate 12 ---
+
+/** Repository root derived from this script's location (`tools/gate-client.mjs`). */
+function repoRoot() {
+  return path.resolve(path.dirname(selfPath()), '..');
+}
+
+/** Stable, non-user-specific display form of a fixture path for gate reports. */
+function displayFixturePath(candidate) {
+  const resolved = path.resolve(candidate);
+  const relative = path.relative(repoRoot(), resolved);
+  if (relative.length > 0 && !relative.startsWith('..') && !path.isAbsolute(relative)) {
+    return relative.split(path.sep).join('/');
+  }
+  return path.basename(resolved);
+}
+
+function fixtureIsFile(candidate) {
+  try { return fs.statSync(candidate).isFile(); } catch (err) { return false; }
+}
+
+/**
+ * Resolve the `wct-child.exe` fixture for G12.
+ *
+ * Precedence (docs/WAVE5_HARDENING.md section 4): `DSH_WCT_CHILD`, then `wct-child.exe` next to
+ * the daemon when `--exe` names an `.exe`, then `target/release/wct-child.exe` /
+ * `target/debug/wct-child.exe` under the repository root. An explicit `DSH_WCT_CHILD` that names
+ * nothing fails instead of silently falling back to a different fixture.
+ * @param {string|undefined} exeSpec - the gate's `--exe` / `DSH_JOBD_EXE` value.
+ * @returns {{ path: string|null, source: string|null, tried: string[], error: string|null }} resolution.
+ */
+function resolveWctChild(exeSpec) {
+  const tried = [];
+  const override = typeof process.env.DSH_WCT_CHILD === 'string' ? process.env.DSH_WCT_CHILD.trim() : '';
+  if (override.length > 0) {
+    const candidate = path.resolve(override);
+    tried.push(displayFixturePath(candidate));
+    if (fixtureIsFile(candidate)) return { path: candidate, source: 'DSH_WCT_CHILD', tried, error: null };
+    return { path: null, source: 'DSH_WCT_CHILD', tried, error: 'DSH_WCT_CHILD does not name an existing file: ' + displayFixturePath(candidate) };
+  }
+  let exeCommand = null;
+  try { exeCommand = resolveExe(exeSpec).cmd; } catch (err) { exeCommand = null; }
+  if (typeof exeCommand === 'string' && path.extname(exeCommand).toLowerCase() === '.exe') {
+    const sibling = path.join(path.dirname(path.resolve(exeCommand)), 'wct-child.exe');
+    tried.push(displayFixturePath(sibling));
+    if (fixtureIsFile(sibling)) return { path: sibling, source: 'sibling_of_exe', tried, error: null };
+  }
+  for (const profile of ['release', 'debug']) {
+    const candidate = path.join(repoRoot(), 'target', profile, 'wct-child.exe');
+    tried.push(displayFixturePath(candidate));
+    if (fixtureIsFile(candidate)) return { path: candidate, source: 'target/' + profile, tried, error: null };
+  }
+  return { path: null, source: null, tried, error: 'wct-child.exe not found; tried: ' + tried.join(', ') };
+}
+
+/** Replay the retained event log for one job with decoded payloads, in seq order. */
+async function replayJobEvents(ctx, jobId) {
+  const replay = await ctx.client.attachEvents(-1, { limit: 1000, timeoutMs: 10000 });
+  const rows = replay && Array.isArray(replay.events) ? replay.events : [];
+  return rows
+    .filter((event) => event.job_id === jobId)
+    .map((event) => Object.assign({}, event, { payload: eventPayload(event) }));
+}
+
+/**
+ * Force-stop one G12 job and collect its first `settled` event with the raw payload text.
+ *
+ * The stop contract (wave 5 section 4) is strict: `stop_job` answers `cancelled` and the settled
+ * event carries `state: cancelled` with no exit code and no `exit_code:*` failure class. A log
+ * monitor that settles `failed(exit_code: ...)` while the stop is still tearing down is a failure.
+ * @param {any} ctx - gate context.
+ * @param {string} jobId - job to stop.
+ * @param {string} reason - stop reason echoed by the daemon.
+ * @returns {Promise<{ stop: any, stop_error: string|null, settled_event: any, settled_payload: any, parse_error: string|null, settled_count: number, timed_out: boolean }>} stop facts.
+ */
+async function stopAndAwaitSettled(ctx, jobId, reason) {
+  const record = {
+    stop: null,
+    stop_error: null,
+    settled_event: null,
+    settled_payload: null,
+    parse_error: null,
+    settled_count: 0,
+    timed_out: false,
+  };
+  try {
+    record.stop = await ctx.client.stopJob(jobId, { force: true, reason, timeoutMs: 30000 });
+  } catch (err) { record.stop_error = describeError(err); }
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    let events = null;
+    try { events = await replayJobEvents(ctx, jobId); } catch (err) { events = null; }
+    if (events !== null) {
+      const settled = events.filter((event) => event.kind === 'settled');
+      record.settled_count = settled.length;
+      if (settled.length > 0) {
+        record.settled_event = settled[0];
+        try { record.settled_payload = JSON.parse(record.settled_event.payload_json || ''); } catch (err) { record.parse_error = describeError(err); }
+        break;
+      }
+    }
+    await sleep(20);
+  }
+  if (record.settled_event === null) record.timed_out = true;
+  return record;
+}
+
+/** Turn one `stopAndAwaitSettled` record into the strict pass/fail observation. */
+function strictStopObservation(record) {
+  const payload = record.settled_payload;
+  const payloadObject = payload !== null && typeof payload === 'object' && !Array.isArray(payload);
+  const exitAbsent = payloadObject && (payload.exit_code === undefined || payload.exit_code === null);
+  const failureClass = payloadObject ? payload.failure_class : undefined;
+  const noExitFailure = !(typeof failureClass === 'string' && failureClass.startsWith('exit_code:'));
+  const ok = record.stop !== null && record.stop.state === 'cancelled'
+    && record.settled_event !== null && record.parse_error === null
+    && payloadObject && payload.state === 'cancelled' && exitAbsent && noExitFailure;
+  return {
+    ok,
+    observed: {
+      stop_state: record.stop === null ? record.stop_error : record.stop.state,
+      active_processes_after: record.stop === null ? null : record.stop.active_processes_after,
+      settled_count: record.settled_count,
+      settled_payload: payload,
+      settled_payload_raw: record.settled_event === null ? null : record.settled_event.payload_json,
+      parse_error: record.parse_error,
+      timed_out: record.timed_out,
+    },
+  };
+}
+
+/**
+ * G12: bounded wait-chain walk rotation on a quiet job, then cycle detection escalation.
+ *
+ * Phase A runs `wct-child threads 12`: the tree exposes more threads than one walk may cover
+ * (`wct_total_threads > 8`), a batch scans 1..8 threads, and the rotation advances over at least
+ * two distinct batches with a `no cycle` note while the row stays `working`, with no escalation
+ * and no `settled` event before the gate stops it.
+ *
+ * Phase B runs `wct-child deadlock`: the walk finds a real wait-chain cycle, which must produce
+ * exactly one `watchdog_escalation` (`reason: wct_is_cycle`) whose payload carries the health
+ * verdict (`wct_is_cycle` true, `cycle found` in the note, `output_progress` false,
+ * `grace_active` false), a `tail_excerpt`, and row state `suspected_stall` without a `settled`
+ * event or a killed tree (R8). A forced stop then settles it `cancelled`.
+ */
+async function gateG12(ctx) {
+  const checks = [];
+  const samples = [];
+  const startedAt = Date.now();
+  const cwd = path.join(ctx.tmpRoot, 'g12-cwd');
+  fs.mkdirSync(cwd, { recursive: true });
+  const exeSpec = ctx.opts.exe === undefined ? process.env.DSH_JOBD_EXE : ctx.opts.exe;
+  const fixture = resolveWctChild(exeSpec);
+  pushCheck(checks, 'wct_child_fixture_available', fixture.path !== null,
+    fixture.path === null
+      ? { error: fixture.error, tried: fixture.tried, hint: 'set DSH_WCT_CHILD or build the win-probes wct-child fixture' }
+      : { source: fixture.source, path: displayFixturePath(fixture.path) });
+  if (fixture.path === null) {
+    return resultOf(checks, 'wct-child fixture missing: ' + fixture.error, samples);
+  }
+  const fixtureCommand = '"' + fixture.path + '"';
+  const startParams = (label, mode) => jobParams(ctx, {
+    command: fixtureCommand + ' ' + mode,
+    cwd,
+    done_condition: 'manual',
+    log_path: path.join(ctx.logsDir, 'g12-' + label + '.log'),
+    lease_ms: 60000,
+    output_bytes_cap: 1048576,
+    startup_grace_ms: 0,
+  });
+
+  // A. rotation: more threads than one bounded batch, walked across at least two batches -------
+  let rotationJobId = null;
+  try {
+    const job = await ctx.client.startJob(startParams('rotation', 'threads 12'), { timeoutMs: 25000 });
+    rotationJobId = job.job_id;
+    pushCheck(checks, 'phase_a_job_started', true, { job_id: rotationJobId, state: job.state });
+  } catch (err) {
+    pushCheck(checks, 'phase_a_job_started', false, describeError(err));
+  }
+  if (rotationJobId !== null) {
+    const cursors = new Set();
+    const batches = new Set();
+    let lastHealth = null;
+    let lastHealthError = null;
+    let rotationSatisfied = false;
+    let lastRenewAt = 0;
+    let renewalsOk = 0;
+    let lastRenewError = null;
+    const rotationDeadline = Date.now() + 25000;
+    while (Date.now() < rotationDeadline) {
+      // The probe's liveness heartbeat renews against the server-level 400 ms lease, so a quiet
+      // manual job with a declared 60 s lease would still expire after about a second and escalate
+      // before two rotation batches complete. Keep the declared lease fresh; this is the client's
+      // own renewal, not the server renewal loop G6 proves.
+      if (Date.now() - lastRenewAt >= 100) {
+        lastRenewAt = Date.now();
+        const renewed = await casWithFreshToken(ctx, rotationJobId,
+          (token) => ctx.client.renewLease(rotationJobId, token, 60000, { timeoutMs: 5000 }), 3);
+        if (renewed.ok) renewalsOk += 1;
+        else lastRenewError = renewed.error === undefined ? null : renewed.error;
+      }
+      try {
+        const reply = await ctx.client.queryHealth(rotationJobId, { timeoutMs: 8000 });
+        const health = reply && reply.health ? reply.health : null;
+        if (health !== null) {
+          lastHealth = health;
+          lastHealthError = null;
+          const total = health.wct_total_threads;
+          const scanned = health.wct_scanned_threads;
+          const note = typeof health.wct_note === 'string' ? health.wct_note : '';
+          const totalOk = Number.isSafeInteger(total) && total > 8;
+          const scannedOk = Number.isSafeInteger(scanned) && scanned >= 1 && scanned <= 8;
+          if (totalOk && scannedOk && note.startsWith('wct: walked')) {
+            if (Number.isSafeInteger(health.wct_cursor)) cursors.add(health.wct_cursor);
+            const batchMatch = /\(batch (\d+)/.exec(note);
+            if (batchMatch !== null) batches.add(Number.parseInt(batchMatch[1], 10));
+          }
+          if (totalOk && scannedOk && (batches.size >= 2 || cursors.size >= 2)) {
+            rotationSatisfied = true;
+            break;
+          }
+        } else {
+          lastHealthError = 'query_health returned no health object';
+        }
+      } catch (err) {
+        lastHealthError = describeError(err);
+      }
+      await sleep(50);
+    }
+    const totalThreads = lastHealth !== null && Number.isSafeInteger(lastHealth.wct_total_threads) ? lastHealth.wct_total_threads : null;
+    const scannedThreads = lastHealth !== null && Number.isSafeInteger(lastHealth.wct_scanned_threads) ? lastHealth.wct_scanned_threads : null;
+    const rotationOk = rotationSatisfied && totalThreads !== null && totalThreads > 8
+      && scannedThreads !== null && scannedThreads >= 1 && scannedThreads <= 8;
+    pushCheck(checks, 'phase_a_rotation_window', rotationOk, {
+      total_threads: totalThreads,
+      scanned_threads: scannedThreads,
+      cursors: [...cursors],
+      batches: [...batches],
+      wct_note: lastHealth === null ? null : lastHealth.wct_note,
+      error: lastHealthError,
+    });
+
+    const noteA = lastHealth !== null && typeof lastHealth.wct_note === 'string' ? lastHealth.wct_note : '';
+    const notePieces = ['wct: walked', 'thread(s)', 'no cycle', '(batch ', 'cursor '];
+    const missingNote = notePieces.filter((piece) => !noteA.includes(piece));
+    pushCheck(checks, 'phase_a_note_pieces', missingNote.length === 0, { wct_note: noteA, missing: missingNote });
+
+    let eventsA = null;
+    let eventsAError = null;
+    try { eventsA = await replayJobEvents(ctx, rotationJobId); } catch (err) { eventsAError = describeError(err); }
+    const rowA = await jobRow(ctx, rotationJobId);
+    const escalationA = eventsA === null ? [] : eventsA.filter((event) => event.kind === 'watchdog_escalation');
+    const settledA = eventsA === null ? [] : eventsA.filter((event) => event.kind === 'settled');
+    pushCheck(checks, 'phase_a_no_escalation_state_working',
+      eventsA !== null && rowA !== null && rowA.state === 'working' && escalationA.length === 0 && settledA.length === 0,
+      eventsA === null
+        ? { replay_error: eventsAError }
+        : { state: rowA === null ? null : rowA.state, escalations: escalationA.length, settled: settledA.length });
+
+    const stopARecord = await stopAndAwaitSettled(ctx, rotationJobId, 'gate G12 stop rotation job');
+    const stopACheck = strictStopObservation(stopARecord);
+    pushCheck(checks, 'phase_a_stop_settled_cancelled', stopACheck.ok, stopACheck.observed);
+    if (!stopACheck.ok) samples.push({ step: 'stop_mismatch', phase: 'A', observed: stopACheck.observed });
+    samples.push({
+      step: 'phase_a',
+      job: rotationJobId,
+      events: eventsA === null ? null : eventsA.length,
+      batches: [...batches],
+      cursors: [...cursors],
+      renewals_ok: renewalsOk,
+      last_renew_error: lastRenewError,
+      last_health: lastHealth,
+      stop: stopARecord.stop === null
+        ? { error: stopARecord.stop_error }
+        : { state: stopARecord.stop.state, active_processes_after: stopARecord.stop.active_processes_after },
+      settled: stopARecord.settled_payload,
+    });
+  }
+
+  // B. cycle: a real deadlock escalates once as wct_is_cycle, never kills, stops cancelled -------
+  let deadlockJobId = null;
+  try {
+    const job = await ctx.client.startJob(startParams('cycle', 'deadlock'), { timeoutMs: 25000 });
+    deadlockJobId = job.job_id;
+    pushCheck(checks, 'phase_b_job_started', true, { job_id: deadlockJobId, state: job.state });
+  } catch (err) {
+    pushCheck(checks, 'phase_b_job_started', false, describeError(err));
+  }
+  if (deadlockJobId !== null) {
+    const escalation = await waitForEvent(ctx, deadlockJobId,
+      (event) => event.kind === 'watchdog_escalation' && event.payload.reason === 'wct_is_cycle',
+      Date.now() + 30000);
+    // A couple of probe windows guard the exactly-once rule before the replay below.
+    if (escalation !== null) await sleep(450);
+
+    let rowB = null;
+    const rowDeadline = Date.now() + 5000;
+    while (Date.now() < rowDeadline) {
+      rowB = await jobRow(ctx, deadlockJobId);
+      if (rowB !== null && rowB.state === 'suspected_stall') break;
+      await sleep(50);
+    }
+    let eventsB = [];
+    let replayError = null;
+    try { eventsB = await replayJobEvents(ctx, deadlockJobId); } catch (err) { replayError = describeError(err); }
+    const escalationEventsB = eventsB.filter((event) => event.kind === 'watchdog_escalation');
+    const cycleEscalations = escalationEventsB.filter((event) => event.payload.reason === 'wct_is_cycle');
+    const settledBEvents = eventsB.filter((event) => event.kind === 'settled');
+    const cycleEvent = cycleEscalations.length >= 1 ? cycleEscalations[0] : null;
+    const cyclePayload = cycleEvent === null ? null : cycleEvent.payload;
+    pushCheck(checks, 'phase_b_escalation_event_once',
+      replayError === null && cycleEscalations.length === 1,
+      replayError !== null
+        ? replayError
+        : {
+          count: cycleEscalations.length,
+          reasons: escalationEventsB.map((event) => ({ seq: event.seq, reason: event.payload.reason })),
+          first_seq: cycleEvent === null ? null : cycleEvent.seq,
+        });
+
+    const healthB = cyclePayload !== null && cyclePayload.health !== undefined && cyclePayload.health !== null
+      && typeof cyclePayload.health === 'object' ? cyclePayload.health : null;
+    const noteB = healthB !== null && typeof healthB.wct_note === 'string' ? healthB.wct_note : '';
+    const tailExcerptPresent = cyclePayload !== null
+      && Object.prototype.hasOwnProperty.call(cyclePayload, 'tail_excerpt')
+      && typeof cyclePayload.tail_excerpt === 'string';
+    const notePiecesB = ['cycle found', 'thread(s)', '(batch '];
+    const missingNoteB = notePiecesB.filter((piece) => !noteB.includes(piece));
+    pushCheck(checks, 'phase_b_escalation_health_fields',
+      healthB !== null && healthB.wct_is_cycle === true && missingNoteB.length === 0
+      && healthB.output_progress === false && healthB.grace_active === false && tailExcerptPresent,
+      healthB === null
+        ? { payload: cyclePayload }
+        : {
+          wct_is_cycle: healthB.wct_is_cycle,
+          wct_note: healthB.wct_note,
+          missing_note_pieces: missingNoteB,
+          wct_total_threads: healthB.wct_total_threads,
+          wct_scanned_threads: healthB.wct_scanned_threads,
+          output_progress: healthB.output_progress,
+          grace_active: healthB.grace_active,
+          tail_excerpt_present: tailExcerptPresent,
+          tail_excerpt_length: tailExcerptPresent ? cyclePayload.tail_excerpt.length : null,
+        });
+
+    pushCheck(checks, 'phase_b_row_suspected_stall',
+      rowB !== null && rowB.state === 'suspected_stall',
+      rowB === null ? 'job row missing from list_jobs' : { state: rowB.state, failure_class: rowB.failure_class });
+
+    let queryHealthB = null;
+    let queryHealthBError = null;
+    try {
+      const reply = await ctx.client.queryHealth(deadlockJobId, { timeoutMs: 10000 });
+      queryHealthB = reply && reply.health ? reply.health : null;
+    } catch (err) { queryHealthBError = describeError(err); }
+    const aliveB = queryHealthB !== null && Number.isSafeInteger(queryHealthB.active_processes) && queryHealthB.active_processes >= 1;
+    pushCheck(checks, 'phase_b_no_settled_still_alive',
+      replayError === null && settledBEvents.length === 0 && aliveB,
+      {
+        settled_events: settledBEvents.length,
+        replay_error: replayError,
+        active_processes: queryHealthB === null ? queryHealthBError : queryHealthB.active_processes,
+        state: queryHealthB === null ? null : queryHealthB.state,
+      });
+
+    const stopBRecord = await stopAndAwaitSettled(ctx, deadlockJobId, 'gate G12 stop cycle job');
+    const stopBCheck = strictStopObservation(stopBRecord);
+    pushCheck(checks, 'phase_b_stop_settled_cancelled', stopBCheck.ok, stopBCheck.observed);
+    if (!stopBCheck.ok) samples.push({ step: 'stop_mismatch', phase: 'B', observed: stopBCheck.observed });
+    samples.push({
+      step: 'phase_b',
+      job: deadlockJobId,
+      events: eventsB.length,
+      row_state: rowB === null ? null : rowB.state,
+      escalation: cyclePayload === null ? null : {
+        reason: cyclePayload.reason,
+        health: healthB,
+        tail_excerpt: cyclePayload.tail_excerpt,
+      },
+      query_health: queryHealthB === null ? { error: queryHealthBError } : {
+        state: queryHealthB.state,
+        active_processes: queryHealthB.active_processes,
+        wct_is_cycle: queryHealthB.wct_is_cycle,
+        wct_note: queryHealthB.wct_note,
+      },
+      stop: stopBRecord.stop === null
+        ? { error: stopBRecord.stop_error }
+        : { state: stopBRecord.stop.state, active_processes_after: stopBRecord.stop.active_processes_after },
+      settled: stopBRecord.settled_payload,
+    });
+  }
+
+  let eventCount = null;
+  try {
+    const replay = await ctx.client.attachEvents(-1, { limit: 1000, timeoutMs: 10000 });
+    eventCount = replay && Array.isArray(replay.events) ? replay.events.length : null;
+  } catch (err) { eventCount = null; }
+  const elapsed = Date.now() - startedAt;
+  pushCheck(checks, 'within_120s_budget', elapsed <= 120000, elapsed + 'ms');
+  return resultOf(checks, 'events=' + String(eventCount) + ' elapsed=' + elapsed + 'ms', samples);
+}
+
 const IMPLS = {
   G1_50_CONCURRENT_EOF_BROKER: gateG1,
   G2_CRASH_RECONCILE_STOP: gateG2,
@@ -2498,6 +2907,7 @@ const IMPLS = {
   G9_EXIT_CODE_CUSTODY: gateG9,
   G10_EVENT_STREAM_INTEGRITY: gateG10,
   G11_SUPERVISION_TIMERS: gateG11,
+  G12_WCT_ROTATION_CYCLE: gateG12,
 };
 
 /** Keep the temp root out of the report so the harness output carries no user path. */

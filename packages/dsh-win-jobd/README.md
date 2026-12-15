@@ -21,10 +21,13 @@ is resolved at load time and `DSH_JOBS_SEAM_URL` can point it at an absolute
 - `src/client.mjs` — one typed call site per method, plus the `wait` health poll.
 - `src/ring.mjs` — the bounded, offset-addressed output mirror.
 - `src/registry.mjs` — `WinJobdRegistry extends JobRegistry`, the `ctx.jobs` implementation.
-- `src/checkin.mjs` — check-in constants, notice texts and the frozen local
+- `src/checkin.mjs` — check-in constants, notice texts (job id/kind/label/state,
+  timers, health highlights and concrete `job_output` / `job_health` /
+  `job_watch` / `job_kill` next actions) and the frozen local
   `createUserMessage` fallback (pure ESM, only `node:crypto`).
 - `src/checkin-tool.mjs` — host-free factory for the `job_watch` / `job_health`
-  model tools; tests inject `defineTool: (def) => def` and a fake jobs provider.
+  model tools with teaching descriptions and parameter schemas; tests inject
+  `defineTool: (def) => def` and a fake jobs provider.
 - `src/tool.mjs` — thin Cordis plugin (`dsh-win-jobd/tool`) registering those
   two tools when the active `jobs` provider exposes `watch()` and `health()`.
 
@@ -101,11 +104,11 @@ Notices per event kind:
 
 | kind | mirror update | notice content / suggested actions |
 | --- | --- | --- |
-| `checkin_due` | `next_checkDueAt`, `deadlineAt`, `checkEveryMs` | job id/label/state, health highlights (`silent_windows`, `busy_no_output_windows`, `wct_note`), next due time, `missed_periods`; call `job_output` / `job_health` / `job_watch`, `job_kill` if stuck |
-| `checkin_deadline` | clears `deadlineAt` | estimated maximum duration reached; check with `job_health`, extend with `job_watch`, stop with `job_kill`, or do nothing if settled |
-| `startup_no_progress` | health adopted, wire state `suspected_stall` | startup grace elapsed with zero output progress; change method/parameters or `job_kill`; the lease will not auto-renew until output returns |
-| `no_output_hint` | health adopted, state unchanged | busy CPU/IO without output progress and no contract; hint only, declare `progress_contract` via `job_watch` |
-| `watchdog_escalation` reason `suspected_spin` | existing escalation relay + reviewer | busy without output progress **with** a contract; inspect with `job_health` / `job_output`, adjust `progress_contract`, or `job_kill` |
+| `checkin_due` | `next_checkDueAt`, `deadlineAt`, `checkEveryMs` | header names job id, kind, label, state; health highlights (`silent_windows`, `busy_no_output_windows`, `active_processes`, `grace_active`, `output_progress`, `contract_satisfied`, `wct_is_cycle`/`wct_cycle`, `wct_note`); next due time, cadence, `missed_periods`; concrete calls `job_output({ job_id })`, `job_health({ job_id, memory: true })`, `job_watch({ job_id, check_every_ms, expected_max_ms, progress_contract })`, `job_kill({ job_id })` if stuck |
+| `checkin_deadline` | clears `deadlineAt` | estimated maximum duration reached; `expected_max_ms`, remaining periodic cadence, health highlights; `job_health({ job_id, memory: true })` to sample, `job_watch({ job_id, expected_max_ms })` to extend, `job_kill({ job_id })` to stop, or nothing if settled |
+| `startup_no_progress` | health adopted, wire state `suspected_stall` | startup grace elapsed with zero output progress; grace/elapsed ms, health highlights, tail excerpt; inspect with `job_output` / `job_health`, change method/parameters, declare `progress_contract` via `job_watch`, or `job_kill`; the lease will not auto-renew until output returns |
+| `no_output_hint` | health adopted, state unchanged | busy CPU/IO without output progress and no contract; `busy_no_output_windows`, `threshold`, health highlights, tail excerpt; hint only, no state change; inspect with `job_output` / `job_health`, declare `progress_contract` via `job_watch` |
+| `watchdog_escalation` reason `suspected_spin` | existing escalation relay + reviewer | busy without output progress **with** a contract; inspect with `job_health({ job_id, memory: true })` / `job_output`, adjust `progress_contract` or `expected_max_ms` via `job_watch`, or `job_kill({ job_id })` |
 
 `maxCheckinWakes` (default `12`, per owner) budgets idle `followup` wakes
 caused by `checkin_due` and `no_output_hint` only; `checkin_deadline`,
@@ -113,6 +116,85 @@ caused by `checkin_due` and `no_output_hint` only; `checkin_deadline`,
 owner in `wakeup` mode. `config.createUserMessage` (optional
 `({ content, source }) => message`) overrides the local frozen builder for
 tests or hosts.
+
+Each notice header is `background job <id> (kind: <kind>, label: <label>) [state: <state>]`,
+and the message source summary is `<title>: job <id> (kind: <kind>, label: <label>) [state: <state>]`
+bounded to 120 characters. Every notice ends with concrete tool calls that carry the
+job id, so the model can act without re-deriving which job fired.
+
+## Recommended profile policy (wave 5)
+
+Adapter defaults stay off: `checkEveryMs`, `expectedMaxMs` and `startupGraceMs`
+default to `null`, so a row that configures none of them arms no timers; the model
+can still arm them per job with `job_watch` (and sample with `job_health`). For a
+profile that wants the supervision stack to work out of the box, this policy is the
+recommended starting point:
+
+```yaml
+- id: jobs
+  disabled: true
+- insert:
+    - id: jobs-win-jobd
+      name: dsh-win-jobd
+      config:
+        pipePath: '\\.\pipe\dsh-win-jobd-v1-<owner-hash>-<profile-hash8>'
+        logDir: '<workspace>/.dsh/jobd-logs'
+        # Opt-in supervision policy (the adapter defaults stay off).
+        checkEveryMs: 120000        # periodic check-in every 2 minutes
+        expectedMaxMs: 1800000      # 30-minute deadline
+        startupGraceMs: 300000      # 5-minute startup grace (matches the daemon default)
+        checkinDelivery: wakeup     # wakeup (followup an idle owner) or quiet (always inject)
+        maxCheckinWakes: 12         # idle-wake budget per owner for checkin_due / no_output_hint
+        # Per-kind overrides: workflows get a longer run, short interactive terminals stay untimed.
+        # Profile patch YAML supports !!js expressions; programmatic composition passes plain functions.
+        checkinFor: !!js "(spec) => spec.kind === 'workflow' ? { checkEveryMs: 60000, expectedMaxMs: 3600000 } : (spec.kind === 'terminal' ? { checkEveryMs: 0, expectedMaxMs: 0 } : null)"
+        # Known long CPU-heavy jobs declare what real progress looks like.
+        progressContractFor: !!js "(spec) => (spec.kind === 'bash' && spec.label.toLowerCase().includes('build') ? { files: [], log_patterns: ['DONE', 'BUILD SUCCESS'] } : null)"
+        # Optional host builder hook; null/omitted keeps the frozen local builder.
+        createUserMessage: null
+    - id: jobs-win-jobd-tool
+      name: dsh-win-jobd/tool
+```
+
+What each setting does:
+
+- `checkEveryMs: 120000` — default `check_every_ms` forwarded on every `start_job`.
+  Each period emits a `checkin_due` event (coalesced per batch into one notice); two
+  minutes keeps a long job's context fresh without burning turns on every step.
+- `expectedMaxMs: 1800000` — default `expected_max_ms` forwarded on every `start_job`.
+  One `checkin_deadline` fires at 30 minutes and the deadline timer disarms; the model
+  can extend it with `job_watch({ job_id, expected_max_ms })` before or after expiry.
+- `startupGraceMs: 300000` — startup grace forwarded as `startup_grace_ms`; 5 minutes
+  equals the daemon default. At expiry a job with zero output progress gets one
+  `startup_no_progress` notice, moves to `suspected_stall`, and its lease stops
+  auto-renewing until output progress returns. `startupGraceMsFor(spec)` overrides it
+  per job; `0` disables the grace window.
+- `checkinFor(spec)` — per-job (usually per-kind) override
+  `({ checkEveryMs?, expectedMaxMs?, progressContract? }) | null`. It wins over the
+  config defaults per field, `0` disables a timer for that job, and a contract returned
+  here wins over `progressContractFor`. The policy above gives `workflow` jobs a
+  60 s cadence and 60 min deadline, and disables both timers for `terminal` jobs.
+- `progressContractFor(spec)` — declares `{ files, log_patterns }` for known long
+  jobs. A length/mtime change in a declared file or a literal match in new output
+  counts as real progress, so busy CPU/IO without progress can escalate as
+  `suspected_spin` instead of only a `no_output_hint`; return `null` (or an empty
+  contract) when nothing is known.
+- `checkinDelivery` — `'wakeup'` (default) opens a turn on an idle owner with
+  `followup`; `'quiet'` always `inject`s into the active turn. A busy owner is always
+  injected, never woken.
+- `maxCheckinWakes: 12` — per-owner budget of idle wakes spent by `checkin_due` and
+  `no_output_hint`; once spent those notices are injected instead. `checkin_deadline`,
+  `startup_no_progress` and `suspected_spin` always attempt an idle wake in `wakeup`
+  mode.
+- `createUserMessage` — optional `({ content, source }) => message` hook for hosts or
+  tests; `null` keeps the frozen local `{ id, role: 'user', content, source }` builder.
+  The source kind stays `win-jobd-checkin` with form `notice` either way.
+- `dsh-win-jobd/tool` — mount row beside the registry. The plugin declares
+  `inject = ['tools']`, resolves `jobs` reactively and imports `defineTool` from
+  `@deepseek-ai/dsh-tools` (declared as an optional peer dependency; the host profile
+  provides the package). It registers `job_watch` and `job_health` only while the
+  active `jobs` provider exposes `watch()` and `health()`, which `WinJobdRegistry`
+  does; beside the local jobs provider it stays inert.
 
 ## RPC coverage
 
@@ -202,7 +284,9 @@ node --test test/
 
 Most suites use an in-memory duplex and a scripted sidecar, so no test opens a
 named pipe or spawns a process; `test/checkin.test.mjs` is fully host-free
-(fake agents, fake `defineTool`, fake jobs). `test/event-stream.test.mjs` boots
+(fake agents, fake `defineTool`, fake jobs) and also accepts the recommended
+profile policy example config above (with plain hook functions mirroring the `!!js`
+expressions) and asserts the notice/tool key phrases. `test/event-stream.test.mjs` boots
 a real `dsh-win-jobd --serve` child when a binary exists under `target/debug`,
 `target/release` or `DSH_JOBD_EXE` and is skipped otherwise.
 `test/cordis-override.test.mjs` imports the installed harness packages by

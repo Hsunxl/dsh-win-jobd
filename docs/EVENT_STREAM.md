@@ -13,7 +13,7 @@ contract, the verification matrix, the evidence, and the parts that remain unpro
 | --- | --- | --- |
 | Method | `attach_events` | `crates/jobd-proto/src/types.rs` (`methods::ATTACH_EVENTS`) |
 | Request | `{ since_seq: i64, limit?: u32 }`; `since_seq` is exclusive | `AttachEventsParams` |
-| Response | `{ events: RegistryEvent[] }` | `AttachEventsResult` |
+| Response | `{ events: RegistryEvent[], earliest_seq?: i64, latest_seq?: i64, truncated: bool }` (wave 5 additive fields) | `AttachEventsResult` |
 | Event row | `{ seq: i64, job_id: String, ts_ms: i64, fencing_token: u64, kind: String, payload_json: String }` | `RegistryEvent` |
 | Order | `WHERE seq > since_seq ORDER BY seq ASC LIMIT limit` | `registry.rs::events_since`, `dispatch.rs` |
 | Limit | omitted → 100, `0` clamps up to 1, values above 1000 clamp down to 1000 | `dispatch.rs` + `MAX_EVENT_PAGE` |
@@ -37,13 +37,22 @@ value (`StaleFencingTokenData`).
 
 ### 1.3 Adapter relay (`packages/dsh-win-jobd`)
 
-- `attachController(name)` queues one `_replayEvents()`; while at least one local record is
-  non-terminal the pump (`_pumpLoop`) calls `_replayEvents()` once per `pollMs` tick after
-  draining live jobs. Live delivery of non-monitor events is therefore: daemon commits an event →
-  adapter polls `attach_events(last_seq)` → `_applyEvent` projects it and emits the seam event to
-  subscribers.
+- `attachController(name)` and `registry.events.subscribe(...)` start the pump via
+  `_ensurePump()`; the pump (`_pumpLoop`) calls `_replayEvents()` once per `pollMs` tick after
+  draining every locally non-terminal job, and stays alive while any controller or seam
+  subscriber is attached even with zero live jobs. It exits only when closed, or when there is no
+  live work and no controller/subscriber. Live delivery of non-monitor events is therefore:
+  daemon commits an event → adapter polls `attach_events(last_seq)` → `_applyEvent` projects it
+  and emits the seam event to subscribers.
 - The adapter cursor `_eventSeq` advances to each event's `seq`; events with `seq <= _eventSeq`
-  are skipped, so a repeated page can never relay an event twice.
+  are skipped, so a repeated page can never relay an event twice. A `seq` jump is accepted as a
+  gap: the higher seq is applied and duplicates are skipped.
+- `SidecarClient.attachEvents` passes the wave-5 retention fields (`earliest_seq`,
+  `latest_seq`, `truncated`) through untouched. When a page reports `truncated: true`,
+  `_replayEvents` logs one warning naming the skipped range, applies the returned events and
+  advances `_eventSeq` to the highest applied seq; it never stalls or re-requests the pruned
+  window (a repeated report of the same window logs once, and an empty truncated page advances to
+  `latest_seq`).
 - The mirror adopts the highest fencing token observed from a replayed event (top-level
   `fencing_token` **and** `payload_json.fencing_token`) and from RPC replies, because tokens only
   increase and replays can race replies.
@@ -129,23 +138,37 @@ real-process gate; adding `G10_EVENT_STREAM_INTEGRITY` (gate-client + run-gates 
 1. **No server push.** `attach_events` remains a replay tail. Live latency is bounded by the
    adapter's `pollMs` (default 150 ms) plus one RPC round trip; the daemon never pushes. A client
    that never polls sees nothing until it re-attaches.
-2. **Relay only while local work is live.** `_pumpLoop` stops when no local record is
-   non-terminal; the pump does not poll `attach_events` for jobs owned by other clients or after
-   the last local job settled. Events for jobs the mirror does not hold are deliberately dropped
-   (`_applyEvent` advances `_eventSeq` past them).
+2. **Relay lifetime follows attached consumers, not just live jobs (wave 5).** `_pumpLoop` keeps
+   polling `attach_events` while any controller (`attachController`) or seam subscriber is
+   attached, even with zero locally non-terminal jobs, and exits only when closed or when neither
+   live work nor a consumer remains. Events for jobs the mirror does not hold are still dropped
+   (`_applyEvent` advances `_eventSeq` past them); `settled` and `reconciled` events are
+   projected for jobs the mirror holds. Events emitted before a record reaches the mirror are not
+   recovered by a later replay.
 3. **One page (default 100) per tick.** The adapter does not loop pages inside `_replayEvents`; a
    backlog above 100 events relays over several ticks (no loss, bounded only by the 1000-event
    server clamp per call).
-4. **`settled` replay projection.** `_applyEvent` maps a replayed `settled` event to
-   `killed`/`completed` from the local status and ignores `payload_json.state` / `exit_code`. If
-   that event is replayed before the next `read_output` observes the terminal row, a job that
-   exited non-zero could be projected `completed` for that record. The drain path normally sees
-   `read_output.state` first; this ordering edge was not changed by this task.
-5. **`reconciled` events.** `reconcile` settles rows with kind `reconciled`, which the adapter
-   does not treat as a settle event; a job settled by another client's reconcile is projected
-   only when the local drain reads the terminal state.
-6. **Unbounded `job_events`.** No retention, pruning or compaction: replay cost and database size
-   grow with every event forever. Nothing in this task bounds that.
+4. **`settled` replay projection is payload-driven (wave 5).** `_applyOneEvent` maps a replayed
+   `settled` event through `payload_json.state` (`completed|failed|cancelled`) with the same
+   wire→seam table a drain uses, adopts a numeric `exit_code`, and takes the detail from
+   `failure_class` (else `detail` / `notes`). A stop-settled job surfaces `killed` (wire
+   `cancelled`). Only when `payload.state` is absent or unknown does it fall back to the
+   pre-wave-5 derivation (`record.status === 'stopping' ? 'killed' : 'completed'`) with
+   `record.detail`. An already terminal record is never regressed, and the `settled` seam event
+   shape is unchanged.
+5. **`reconciled` is a settle event (wave 5).** The enriched `reconciled` payload (`state`,
+   `exit_code`, `failure_class` added to the existing keys) runs the same settle path as
+   `settled`: timers and pending notices are cleared and the `settled` seam event is emitted, so
+   another client's reconcile reaches the mirror without waiting for the next drain. Against a
+   legacy daemon whose `reconciled` payload has no `state`, the adapter derives the status from
+   `previous_state` (`stopping|uncertain → cancelled`, anything else → `failed`), leaves the
+   exit code unknown, and still settles.
+6. **`job_events` retention and the replay gap (wave 5).** The daemon bounds `job_events` with
+   `--event-retention-max` (default 50,000; `0` disables pruning): it keeps the newest `n` rows
+   by `seq` and never reuses or renumbers `seq`. `attach_events` reports `earliest_seq`,
+   `latest_seq` and `truncated`; when the adapter cursor fell behind the pruned window the
+   adapter logs one warning naming the skipped range and continues from the returned events (see
+   §7.3). A gap is expected by design, while the log itself stays bounded by the configured cap.
 7. **Crash durability scope.** Test 2 hard-kills the daemon with `TerminateProcess` after every
    job settled and verifies WAL recovery on the same machine. Power loss (`synchronous=NORMAL`),
    a crash mid-transaction, or a crash with a live probe/log-monitor thread writing concurrently
@@ -245,3 +268,84 @@ inject busy, wake budget, coalescing, drop on terminal, settle cancels timers, `
 `health`, tool factory, `createUserMessage` fallback), and `test/event-stream.test.mjs` keeps the
 real-daemon smoke. `docs/WAVE4_SUPERVISION.md` is the contract; `docs/HOST_CONTEXT_VERIFICATION.md`
 proves the notice lands in a real host model request.
+
+## 7. Wave 5 — retention gap, payload-driven settle projection, pump lifetime
+
+Contract: `docs/WAVE5_HARDENING.md` §2 (frozen). This section records the adapter behavior and its
+fresh evidence.
+
+### 7.1 Wire/result additions and retention semantics
+
+- `--event-retention-max <n>` (default 50,000; `0` = unlimited) caps `job_events`. Pruning keeps
+  the newest `n` rows ordered by `seq` inside the append transaction and never reuses or
+  renumbers `seq` (`AUTOINCREMENT` stays monotonic; holes at the front are expected). The
+  registry also prunes once when the database is opened, so a pre-existing oversized log shrinks on
+  the next start.
+- `attach_events` gains `earliest_seq` (smallest retained `seq`, omitted when the log is empty),
+  `latest_seq` (largest retained `seq`, omitted when empty) and `truncated` (`true` iff the log
+  is non-empty and `since_seq + 1 < earliest_seq`, i.e. at least one event after the cursor was
+  pruned). The fields are additive to protocol v1: an old client only reads `events`, and an old
+  daemon omits them (the adapter then treats the page as untruncated).
+- `SidecarClient.attachEvents` passes the three fields through untouched (only a missing or
+  non-array `events` becomes `[]`); an old-daemon page keeps its exact `{ events }` shape
+  without invented defaults.
+
+### 7.2 Projection rules (`settled` and `reconciled`)
+
+- Both kinds run `_applySettleEvent` ahead of the terminal guard: `payload.state` in
+  `completed|failed|cancelled` maps through `seamStatusFor` (`completed -> completed`,
+  `failed -> failed`, `cancelled -> killed`); `payload.exit_code` is adopted when it is a finite
+  number; the detail is the first non-empty of `payload.failure_class`, `payload.detail`,
+  `payload.notes`, else the mirror's existing `record.detail`. A record that is already terminal
+  is returned unchanged (no status, exit code or detail regression and no second `settled` seam
+  event).
+- `settled` without a known `payload.state` keeps the old derivation
+  (`record.status === 'stopping' ? 'killed' : 'completed'`). `reconciled` without a known
+  `payload.state` derives from `payload.previous_state` (`stopping|uncertain -> cancelled ->
+  killed`, anything else -> `failed`) and leaves `exitCode` undefined.
+- Both go through `_settle`, so check-in timers, pending notices and waiters are cleared and
+  subscribers receive the existing `{ type: 'settled', job, cause: 'producer', awaited }` event
+  shape.
+
+### 7.3 Pump lifetime and retention gap handling
+
+- `attachController(name)` and `events.subscribe(...)` call `_ensurePump()`. `_pumpLoop`
+  drains every live record first, then calls `_replayEvents()` once per tick; it stops only when
+  `_closed` is set, or when there are no live jobs and no controller and no subscriber. A
+  controller or subscriber alone keeps `attach_events` polling alive with zero jobs in the
+  mirror. Timers stay `unref()`'d as before.
+- `_replayEvents` applies every returned event (`_applyEvent` skips `seq <= _eventSeq`, so a
+  jump such as `0 -> 10` is accepted and duplicates are ignored). When `truncated === true`,
+  `_warnRetentionGap` logs one warning naming the skipped range
+  (`sidecar jobs: attach_events truncated: skipped seq 1..5; continuing from seq 6`), then the
+  returned events are applied and `_eventSeq` advances to the highest applied seq. A repeated
+  report of the same retained window does not log again, and a truncated page with no events
+  advances `_eventSeq` to `latest_seq` so the pump never re-requests the pruned window forever.
+
+### 7.4 Verification and fresh evidence
+
+```text
+# host-free wave-5 projection, pump and retention-gap tests (fresh run)
+cd packages/dsh-win-jobd
+node --test test/event-projection.test.mjs
+  tests 16, pass 16, fail 0
+node --test test/                                   (fresh run, all 11 test files)
+  tests 164, pass 164, fail 0, skipped 0
+node --test test/event-stream.test.mjs              (existing real-daemon smoke)
+  tests 2, pass 2, fail 0
+```
+
+`test/event-projection.test.mjs` is host-free (scripted `FakeSidecar`, no real daemon, no host
+stack) and covers: `settled` payload `state`/`exit_code`/`failure_class` for failed, completed
+and stop-settled (`cancelled -> killed`) records; detail precedence (`failure_class` > `detail` >
+`notes`); the absent/unknown-state fallback (`completed`, and `killed` from a locally stopping
+record); terminal non-regression and the unchanged `settled` seam event shape; `reconciled` with
+the enriched payload (state mapping, exit code, failure class, timers cleared, pending notice
+dropped) and the legacy `previous_state` fallback (`stopping`/`uncertain -> killed`, anything else
+-> failed, exit code unknown); the pump polling `attach_events` with zero live jobs while a
+controller or seam subscriber is attached and stopping after detach/unsubscribe (and draining live
+work after detach before exiting); `SidecarClient.attachEvents` pass-through of
+`earliest_seq`/`latest_seq`/`truncated` including the old-daemon shape; one warning naming the
+skipped range on a truncated page with the returned events applied and the cursor advanced; a silent
+seq jump applied once with no warning; and a repeated truncated report of the same window warning
+once without stalling the pump.

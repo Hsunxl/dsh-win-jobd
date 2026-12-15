@@ -7,6 +7,7 @@
 //! - `spawn_conpty(SpawnRequest, ConsoleSize) -> SpawnedConpty` for pseudo-console jobs;
 //! - `LogSink::start(reader, log_path, cap, tx)` for the log pump and its quota signal;
 //! - `sample_tree(job, root_pid, now_ms) -> HealthSample` for `query_health`;
+//! - `wct_tree_walk(job, root_pid, cursor) -> WctTreeWalk` for the rotating wait-chain walk;
 //! - `run_broker_worker(requests, replies)` for the internal `--broker-worker` child.
 //!
 //! Pipe-mode spawns go through one long-lived helper broker child (contract R5): the sidecar lives
@@ -30,7 +31,7 @@ use win_ffi::job::JobObject;
 use win_ffi::pipe::create_pipe;
 use win_ffi::process::ProcessIdentity;
 
-use crate::backend::{Backend, LogGuard, LogSignal, SpawnedChild, SpawnSpec};
+use crate::backend::{Backend, LogGuard, LogSignal, SpawnedChild, SpawnSpec, WctWalk};
 
 /// Console geometry handed to `CreatePseudoConsole` (characters).
 const CONPTY_COLUMNS: i16 = 120;
@@ -148,6 +149,19 @@ impl Backend for WindowsBackend {
 
     fn sample(&self, job: &JobObject, root_pid: u32, now_ms: i64) -> HealthSample {
         win_probes::sample_tree(job, root_pid, now_ms)
+    }
+
+    fn walk_wct(&self, job: &JobObject, root_pid: u32, cursor: usize) -> WctWalk {
+        let walk = win_probes::wct_tree_walk(job, root_pid, cursor);
+        WctWalk {
+            threads_seen: walk.threads_seen,
+            threads_walked: walk.threads_walked,
+            threads_failed: walk.threads_failed,
+            cycle: walk.cycle,
+            note: walk.note,
+            cursor: walk.cursor,
+            batch: walk.batch,
+        }
     }
 
     fn close_conpty(&self, console: win_ffi::conpty::PseudoConsole) {
@@ -369,4 +383,23 @@ fn control_pipe_argument() -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_backend_maps_the_real_walk_fields_one_to_one() {
+        let job = JobObject::anonymous().expect("job object");
+        let walk = WindowsBackend.walk_wct(&job, 0, 0);
+        assert_eq!(walk.threads_seen, 0);
+        assert_eq!(walk.threads_walked, 0);
+        assert_eq!(walk.threads_failed, 0);
+        assert_eq!(walk.cycle, None);
+        assert_eq!(walk.cursor, 0);
+        assert_eq!(walk.batch, 0);
+        assert!(walk.note.starts_with("wct:"), "{}", walk.note);
+        assert!(walk.note.contains("no live processes"), "{}", walk.note);
+    }
 }

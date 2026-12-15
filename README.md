@@ -19,6 +19,7 @@ The ecosystem already has plugins that *declare a hang over* (`@argszero/cordis-
 | **Lease & watchdog** | `dsh-win-jobd`: periodic Tier-0 probe loop; only **output progress** renews as progress (new log bytes, new port, new process in the tree, declared progress-contract file/log pattern). CPU/IO activity alone is not progress: with a contract it escalates as `suspected_spin` after `BUSY_NO_OUTPUT_LIMIT` windows, without one it only emits one `no_output_hint`. Every job gets a startup grace window (default 5 min, `--startup-grace-ms`) — observe-only, then one `startup_no_progress` and no further auto-renewals. Quiet jobs keep a bounded heartbeat budget; no kill on silence. Tier-1 verdict RPC (`apply_watchdog_verdict`) enforces strict `fencing_token` CAS (`-32009` on stale token) with four verdicts: `RENEW_LEASE`, `ESCALATE_INPUT_REQUIRED`, `NUDGE_FOREGROUND`, `TERMINATE_AND_POSTMORTEM`. |
 | **Push monitor** | `monitor_job` wakes via condvar push on regex match, state change, or timeout (measured ~1 ms; replaces model-written sleep loops). |
 | **Check-in timers & model wake** | `dsh-win-jobd`: durable per-job timers (`check_every_ms`, `expected_max_ms`) on the `jobs` row, armed by `start_job` or `set_checkin` under fencing CAS, swept by a 100 ms scheduler into `checkin_due` / `checkin_deadline` events (missed periods coalesce, early completion cancels both). The adapter delivers each due event as a frozen user message (`source.kind = "win-jobd-checkin"`) through the host wake interface (`ctx.agents` -> `followup` idle / `inject` busy), with a per-owner wake budget; `job_watch` / `job_health` tools let the model set timers/contracts and probe on demand (`docs/WAVE4_SUPERVISION.md`). |
+| **Bounded events & faithful projection** | `job_events` keeps at most `--event-retention-max` rows (default 50,000; `0` = unlimited), pruned in the append transaction without renumbering `seq`; `attach_events` reports `earliest_seq` / `latest_seq` / `truncated`, and the adapter warns once on a retention gap, accepts sequence jumps, projects `settled` / `reconciled` from payload `state` / `exit_code`, and keeps relaying while any event consumer is attached. |
 | **Provable quiescence** | `LaunchGate` (`RwLock`) excludes in-flight spawns from termination; graceful `CTRL_BREAK_EVENT` / ConPTY `0x03`; two-pass Sweep-and-Gate: retain member `PROCESS_SYNCHRONIZE` handles via `JobObjectBasicProcessIdList`, set `ActiveProcessLimit = 0`, `TerminateJobObject`, and wait until `ActiveProcesses == 0` **and** all retained handles are signaled. |
 | **Output quota & clean rmdir** | Hard `output_bytes_cap` on the log sink (`FILE_SHARE_READ \| WRITE \| DELETE`); after a stop, a three-level process tree's working directory can be removed immediately (`0 EBUSY`/`ERROR_ACCESS_DENIED`). |
 
@@ -37,8 +38,8 @@ scripts/
   privacy-audit.mjs              tracked-tree privacy scan (0 hits required)
   check-upstream-redlines.mjs    scans a local deepseek-harness checkout for 4 stop-work redlines
 tools/
-  run-gates.mjs                  eleven real-Win11-process acceptance gates (G1–G11)
-  host-context/                  real-host wake verification harness (verify-wake.mjs, check-route.mjs)
+  run-gates.mjs                  twelve real-Win11-process acceptance gates (G1–G12)
+  host-context/                  real-host verification harness (verify-wake.mjs, verify-tools.mjs, check-route.mjs)
   gate-client.mjs / mock-sidecar.mjs
 docs/
   ARCHITECTURE.md, CONTRACT_V1.md, GATES.md, JOBD_CLI.md, UPSTREAM_DISCUSSION_9515_RFC.md, ...
@@ -66,7 +67,7 @@ cd packages/dsh-win-jobd
 node --test
 ```
 
-Run the eight real-process acceptance gates against the release binary:
+Run the twelve real-process acceptance gates against the release binary:
 
 ```powershell
 node tools/run-gates.mjs --exe target/release/dsh-win-jobd.exe
@@ -96,29 +97,30 @@ See `packages/dsh-win-jobd/README.md` for the adapter contract and error project
 
 ## Measured results (Windows 11 `10.0.26300.10251`, release binary)
 
-- Rust tests: **322 passed / 0 failed** (`cargo test --workspace --offline`, 42 test binaries)
-- Adapter Node tests: **146 passed / 0 failed** (`node --test test/` in `packages/dsh-win-jobd`)
-- Privacy audit: **0 hits** across 154 tracked files; commit authors neutral
-- Acceptance gates (`node tools/run-gates.mjs --exe target/release/dsh-win-jobd.exe`): **11/11 PASS**
-- Host-context wake verification (`node tools/host-context/verify-wake.mjs`): **4/4 checks**; the notice text +`source.kind = "win-jobd-checkin"` land in the real host's `GenerateOptions.messages` on both the idle `followup` and busy `inject` paths (`docs/HOST_CONTEXT_VERIFICATION.md`)
-- Release binary: **1,362,944 B**
+- Rust tests: **338 passed / 0 failed** (`cargo test --workspace --offline`, 43 test targets)
+- Adapter Node tests: **164 passed / 0 failed** (`node --test test/` in `packages/dsh-win-jobd`)
+- Privacy audit: **0 hits** across 159 files; commit authors neutral
+- Acceptance gates (`node tools/run-gates.mjs --exe target/release/dsh-win-jobd.exe`): **12/12 PASS**
+- Host-context verification: `verify-wake.mjs` **4/4** (the notice text + `source.kind = "win-jobd-checkin"` land in the real host's `GenerateOptions.messages` on idle `followup` and busy `inject`); `verify-tools.mjs` **4/4** (`job_watch`/`job_health` register on the real `ctx.tools`, appear in `GenerateOptions.tools`, execute through the real tool runtime into `set_checkin`/`query_health`, and stay inert under the local jobs provider); `check-route.mjs` PASS (`docs/HOST_CONTEXT_VERIFICATION.md`)
+- Release binary: **1,369,088 B**
 - Exit-code custody: the spawn reply hands the caller a duplicated process handle, so a child that
   exits before its pid could be opened still reports its code. Verified with 180/180 immediate-exit
   jobs and 2x50/50 concurrent `git status` jobs (`docs/FINDING_EXIT_CODE_OBSERVABILITY.md`).
 
 | Gate | Result | Observed |
 | --- | --- | --- |
-| `G1_50_CONCURRENT_EOF_BROKER` | PASS 19.5 s | 52/52 accepted, 50/50 exit 0, 0 EOF hangs, broker pid live, server handle delta 1 |
-| `G2_CRASH_RECONCILE_STOP` | PASS 2.6 s | killed client, `reconcile` matches `process_seq`, `ActiveProcesses == 0` after stop |
-| `G3_OUTPUT_QUOTA_BOMB` | PASS 37.0 s | log capped at exactly `16,777,216` B; job self-settled `cancelled` |
-| `G4_TREE_IMMEDIATE_RMDIR` | PASS 0.6 s | `stop_ms=72`, `remove_dir_all` in 2 ms, 0 sharing violations |
-| `G5_CONPTY_LIVE_RPC` | PASS 1.7 s | live ConPTY output over RPC, `0x03` stop -> `cancelled` (`stop_ms=1273`) |
+| `G1_50_CONCURRENT_EOF_BROKER` | PASS 20.4 s | 52/52 accepted, 50/50 exit 0, 0 EOF hangs, broker pid live, server handle delta 1 |
+| `G2_CRASH_RECONCILE_STOP` | PASS 2.7 s | killed client, `reconcile` matches `process_seq`, `ActiveProcesses == 0` after stop |
+| `G3_OUTPUT_QUOTA_BOMB` | PASS 39.5 s | log capped at exactly `16,777,216` B; job self-settled `cancelled` |
+| `G4_TREE_IMMEDIATE_RMDIR` | PASS 1.7 s | `stop_ms=1270`, `remove_dir_all` in 2 ms, 0 sharing violations |
+| `G5_CONPTY_LIVE_RPC` | PASS 1.5 s | live ConPTY output over RPC, `0x03` stop -> `cancelled` (`stop_ms=1272`) |
 | `G6_QUIET_CPU_AUTO_RENEW` | PASS 1.9 s | silent worker renewed its lease (token 5), completed — proves R8 |
-| `G7_STALL_WATCHDOG_FENCING_CAS` | PASS 1.7 s | stale verdict `-32009`; valid `TERMINATE_AND_POSTMORTEM` sets `watchdog_terminated` |
-| `G8_LIVELOCK_AND_PUSH_MONITOR` | PASS 2.8 s | `Drain3` livelock escalation; `monitor_job` regex wakeup 0 ms |
-| `G9_EXIT_CODE_CUSTODY` | PASS 12.5 s | 2 × 60 immediate exits, 120/120 report exit 0 from the handed process handle |
-| `G10_EVENT_STREAM_INTEGRITY` | PASS 8.7 s | 50 events paged (limit 2), full replay identical, offline window replayed once on reconnect |
-| `G11_SUPERVISION_TIMERS` | PASS 13.2 s | 32/32 checks: timers due/deadline/cancel, `set_checkin` CAS + probes, grace expiry, `suspected_spin` vs `no_output_hint`, contract file progress |
+| `G7_STALL_WATCHDOG_FENCING_CAS` | PASS 2.9 s | stale verdict `-32009`; valid `TERMINATE_AND_POSTMORTEM` sets `watchdog_terminated` |
+| `G8_LIVELOCK_AND_PUSH_MONITOR` | PASS 3.9 s | `Drain3` livelock escalation; `monitor_job` regex wakeup 0 ms |
+| `G9_EXIT_CODE_CUSTODY` | PASS 12.7 s | 2 × 60 immediate exits, 120/120 report exit 0 from the handed process handle |
+| `G10_EVENT_STREAM_INTEGRITY` | PASS 11.1 s | 49 events paged (limit 2), full replay identical, offline window replayed once on reconnect |
+| `G11_SUPERVISION_TIMERS` | PASS 20.4 s | 32/32 checks: timers due/deadline/cancel, `set_checkin` CAS + probes, grace expiry, `suspected_spin` vs `no_output_hint`, contract file progress |
+| `G12_WCT_ROTATION_CYCLE` | PASS 5.3 s | 13/13 checks: rotation across >= 2 batches (threads 12, 8-thread batches), later-batch deadlock -> exactly one `wct_is_cycle` escalation, row stays `suspected_stall`, strict stop-settled `cancelled` |
 
 ## Upstream positioning
 
@@ -135,12 +137,21 @@ See `docs/UPSTREAM_DISCUSSION_9515_RFC.md` for a reply-ready RFC grounded in Dis
   files/log patterns decide. `SILENT_RENEW_LIMIT = 4` and `BUSY_NO_OUTPUT_LIMIT = 4` are defaults.
 - The startup grace (default 5 min) is observe-only; at expiry a job with zero output progress gets one
   `startup_no_progress` and stops being auto-renewed until output progress returns.
-- Check-in delivery is adapter-owned: the live TUI composition mounts no host `schedule` service, so the
-  daemon owns the timers and the adapter wakes the owner through `ctx.agents` (`followup`/`inject`). A
-  notice for a missing agent is logged and dropped; the model tool plugin (`dsh-win-jobd/tool`) needs
-  the host to resolve `@deepseek-ai/dsh-tools` and a `jobs` provider exposing `watch`/`health`.
-- `job_events` has no retention or cleanup: the event log grows with every job for the life of the
-  state directory.
+- Check-in delivery is adapter-owned: the live TUI composition mounts no host `schedule` service, and the
+  installed `dsh-schedule` package is durable user reminders (minimum 60 s interval), not a sub-minute
+  timer, so the daemon owns timers and the adapter wakes the owner through `ctx.agents`
+  (`followup`/`inject`). A notice for a missing agent is logged and dropped. The `dsh-win-jobd/tool`
+  plugin (`job_watch`/`job_health`) is verified against the real installed tool runtime and a real agent
+  turn (`tools/host-context/verify-tools.mjs`, 4/4); it needs `@deepseek-ai/dsh-tools` resolvable by the
+  host and a `jobs` provider exposing `watch`/`health`, and stays inert under the local jobs provider.
+- Event retention is count-based (`--event-retention-max`, default 50,000, `0` = unlimited): pruned events
+  are gone for every client, and an adapter whose cursor fell behind `earliest_seq` logs one truncation
+  warning and resumes from the retained tail (it cannot reconstruct the skipped events). While a
+  controller or seam subscriber is attached the adapter keeps polling `attach_events` at `pollMs` even
+  with zero local jobs; with neither attached the pump stops.
+- Producer-side progress contracts are still model-declared (`job_watch`) or adapter-hook declared
+  (`progressContractFor`): upstream `JobSpec` has no contract field, so a producer tool cannot pass one
+  yet (deferred to the upstream discussion).
 - The broker control round trip is bounded at 5 s for both write and read; a helper that keeps dripping
   bytes without a newline can still stretch the wait (`docs/BROKER_TIMEOUT.md`).
 - Running the daemon inside an outer Job is detected and reported (`job_nesting` in the banner plus one

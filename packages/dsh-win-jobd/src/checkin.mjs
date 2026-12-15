@@ -134,10 +134,13 @@ export function formatHealthHighlights(health) {
   if (health !== null && typeof health === 'object') {
     if (Number.isFinite(health.silent_windows)) parts.push(`silent_windows=${health.silent_windows}`)
     if (Number.isFinite(health.busy_no_output_windows)) parts.push(`busy_no_output_windows=${health.busy_no_output_windows}`)
-    if (typeof health.wct_note === 'string' && health.wct_note.trim().length > 0) parts.push(`wct_note=${quote(health.wct_note, 200)}`)
+    if (Number.isFinite(health.active_processes)) parts.push(`active_processes=${health.active_processes}`)
+    if (typeof health.grace_active === 'boolean') parts.push(`grace_active=${health.grace_active}`)
     if (typeof health.output_progress === 'boolean') parts.push(`output_progress=${health.output_progress}`)
     if (typeof health.contract_satisfied === 'boolean') parts.push(`contract_satisfied=${health.contract_satisfied}`)
-    if (typeof health.wct_cycle === 'boolean') parts.push(`wct_cycle=${health.wct_cycle}`)
+    if (typeof health.wct_is_cycle === 'boolean') parts.push(`wct_is_cycle=${health.wct_is_cycle}`)
+    else if (typeof health.wct_cycle === 'boolean') parts.push(`wct_cycle=${health.wct_cycle}`)
+    if (typeof health.wct_note === 'string' && health.wct_note.trim().length > 0) parts.push(`wct_note=${quote(health.wct_note, 200)}`)
   }
   return parts.length === 0 ? 'Health: (no highlights available).' : `Health: ${parts.join(', ')}.`
 }
@@ -150,12 +153,17 @@ export function formatHealthHighlights(health) {
  */
 export function checkinNoticeSummary(kind, job) {
   const title = KIND_TITLES[kind] ?? kind
-  return boundCheckinSummary(`${title}: ${job.id} (${job.kind}: ${quote(job.label, 80)}) [state: ${job.state}]`)
+  return boundCheckinSummary(`${title}: job ${job.id} (kind: ${job.kind}, label: ${quote(job.label, 60)}) [state: ${job.state}]`)
 }
 
 /** Render the job identity every notice header names. */
 function jobHeader(job) {
-  return `background job ${job.id} (${job.kind}: ${quote(job.label)}) [state: ${job.state}]`
+  return `background job ${job.id} (kind: ${job.kind}, label: ${quote(job.label)}) [state: ${job.state}]`
+}
+
+/** Render one concrete recommended tool call, naming the job id. */
+function recommendedCall(tool, jobId, extra = '') {
+  return `${tool}({ job_id: ${JSON.stringify(jobId)}${extra} })`
 }
 
 /** Render the optional tail excerpt line. */
@@ -174,6 +182,7 @@ export function buildCheckinNoticeText({ job, notice, health = null }) {
   const header = jobHeader(job)
   const healthText = formatHealthHighlights(health)
   const tailText = tailLine(notice.tailExcerpt)
+  const call = (tool, extra = '') => recommendedCall(tool, job.id, extra)
   switch (notice.kind) {
     case 'checkin_due': {
       const missedTotal = Number.isSafeInteger(notice.missedPeriods) && notice.missedPeriods > 0 ? notice.missedPeriods : 1
@@ -189,7 +198,7 @@ export function buildCheckinNoticeText({ job, notice, health = null }) {
         healthText,
         `Next check-in due at ${formatCheckinTime(notice.nextCheckDueMs)} (${cadence}; missed_periods=${missedTotal}).${missed}`,
         deadline,
-        'Suggested actions: call job_output to read new output since your last read, job_health for a fresh health sample (with optional memory/files probes), or job_watch to adjust check_every_ms/expected_max_ms. Continue other work if the job is healthy; stop it with job_kill if it is stuck.',
+        `Suggested actions: call ${call('job_output')} to read output since your last read; ${call('job_health', ', memory: true')} for a fresh health sample (files: [...] is optional); or ${call('job_watch', ', check_every_ms, expected_max_ms, progress_contract')} to adjust the timers or declare a contract. Continue other work while the job is healthy; if it is stuck, stop it with ${call('job_kill')}.`,
       ].join('\n')
     }
     case 'checkin_deadline': {
@@ -200,7 +209,7 @@ export function buildCheckinNoticeText({ job, notice, health = null }) {
         `Estimated maximum duration reached for ${header}.`,
         `Deadline ${formatCheckinTime(notice.deadlineAtMs)} elapsed (expected_max_ms=${notice.expectedMaxMs ?? 'unknown'}); the deadline timer is now disarmed.${cadence}`,
         healthText,
-        'Suggested actions: check health now with job_health (set memory: true for the working set if useful); extend the deadline with job_watch({ job_id, expected_max_ms }), stop the job with job_kill({ job_id }), or do nothing if it has already settled.',
+        `Suggested actions: sample health now with ${call('job_health', ', memory: true')} (add files: [...] when useful); extend the deadline with ${call('job_watch', ', expected_max_ms')}; stop the job with ${call('job_kill')}; or do nothing if it has already settled.`,
       ].join('\n')
     }
     case 'startup_no_progress': {
@@ -209,7 +218,7 @@ export function buildCheckinNoticeText({ job, notice, health = null }) {
         `Startup grace window ${notice.startupGraceMs ?? 'unknown'} ms elapsed after ${notice.elapsedMs ?? 'unknown'} ms; the job is suspected_stall, and its state lease will not be renewed automatically until output progress returns.`,
         healthText,
         ...(tailText === undefined ? [] : [tailText]),
-        'Suggested actions: inspect with job_output and job_health; change the method or parameters (smaller step, different flags) instead of waiting, or stop the job with job_kill({ job_id }).',
+        `Suggested actions: inspect with ${call('job_output')} and ${call('job_health', ', memory: true')}; change the method or parameters (smaller step, different flags) instead of waiting; declare what real progress looks like with ${call('job_watch', ', progress_contract: { files: [...], log_patterns: [...] }')}; or stop the job with ${call('job_kill')}.`,
       ].join('\n')
     }
     case 'no_output_hint': {
@@ -218,7 +227,7 @@ export function buildCheckinNoticeText({ job, notice, health = null }) {
         `busy_no_output_windows=${notice.busyNoOutputWindows ?? 'unknown'} reached threshold=${notice.threshold ?? 'unknown'}. Hint only: no state change and the lease keeps renewing.`,
         healthText,
         ...(tailText === undefined ? [] : [tailText]),
-        'Suggested actions: call job_output/job_health to check whether the work is productive (compile/training burns CPU with little output); ignore this hint if output appears later; otherwise declare a progress contract with job_watch({ job_id, progress_contract: { files: [...], log_patterns: [...] } }) so real progress is recognized and a stuck job escalates.',
+        `Suggested actions: call ${call('job_output')} and ${call('job_health', ', memory: true')} to check whether the work is productive (compile/training burns CPU with little output); ignore this hint if output appears later; otherwise declare a progress contract with ${call('job_watch', ', progress_contract: { files: [...], log_patterns: [...] }')} so real progress is recognized and a stuck job escalates as suspected spin.`,
       ].join('\n')
     }
     case 'suspected_spin': {
@@ -230,14 +239,14 @@ export function buildCheckinNoticeText({ job, notice, health = null }) {
         `${contract}. The job is suspected_stall and its lease is no longer auto-renewed as progress.`,
         healthText,
         ...(tailText === undefined ? [] : [tailText]),
-        'Suggested actions: inspect with job_health and job_output; if the work is genuinely productive, adjust the progress contract with job_watch({ job_id, progress_contract }) or extend the deadline with expected_max_ms; if it is spinning, stop the job with job_kill({ job_id }).',
+        `Suggested actions: inspect with ${call('job_health', ', memory: true')} and ${call('job_output')}; if the work is genuinely productive, adjust the progress contract with ${call('job_watch', ', progress_contract')} or extend the deadline with ${call('job_watch', ', expected_max_ms')}; if it is spinning, stop the job with ${call('job_kill')}.`,
       ].join('\n')
     }
     default:
       return [
         `Check-in notice (${notice.kind}) for ${header}.`,
         healthText,
-        'Suggested actions: call job_output or job_health to inspect the job, then job_watch or job_kill as needed.',
+        `Suggested actions: call ${call('job_output')} or ${call('job_health')} to inspect the job, then ${call('job_watch')} to adjust timers or ${call('job_kill')} to stop it.`,
       ].join('\n')
   }
 }

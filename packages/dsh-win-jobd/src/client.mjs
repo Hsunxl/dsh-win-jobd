@@ -67,6 +67,20 @@ export function isTerminalState(state) {
 }
 
 /**
+ * Pass through an `attach_events` page, keeping the additive wave-5 retention
+ * fields (`earliest_seq`, `latest_seq`, `truncated`).
+ *
+ * An older daemon omits them, so the result is returned untouched without
+ * inventing defaults; only a missing or non-array `events` becomes empty.
+ * @param {unknown} result - raw wire result.
+ * @returns {{ events: any[], earliest_seq?: number, latest_seq?: number, truncated?: boolean }} the page.
+ */
+function normalizeAttachEventsResult(result) {
+  const source = result !== null && typeof result === 'object' ? result : {}
+  return { ...source, events: Array.isArray(source.events) ? source.events : [] }
+}
+
+/**
  * One v1 protocol client.
  *
  * The transport is duck-typed around `call(method, params)`, so a test can
@@ -264,15 +278,20 @@ export class SidecarClient {
 
   /**
    * `attach_events`: replay registry events after `since_seq`.
+   *
+   * Wave 5 adds `earliest_seq`, `latest_seq` and `truncated` to the result;
+   * they pass through untouched so the registry can warn about a retention gap
+   * and continue from the returned events. An older daemon omits them.
    * @param {number} sinceSeq - exclusive sequence to replay from.
    * @param {number} [limit] - upper bound, clamped by the sidecar.
-   * @returns {Promise<any>} the replayed events.
+   * @returns {Promise<{ events: any[], earliest_seq?: number, latest_seq?: number, truncated?: boolean }>} the replayed events and retention metadata.
    */
   async attachEvents(sinceSeq, limit) {
     const seq = requireInteger({ since_seq: sinceSeq }, 'since_seq')
     const params = { since_seq: seq }
     if (limit !== undefined) params.limit = requireInteger({ limit }, 'limit')
-    return await this.#transport.call(METHODS.ATTACH_EVENTS, params)
+    const result = await this.#transport.call(METHODS.ATTACH_EVENTS, params)
+    return normalizeAttachEventsResult(result)
   }
 
   /**

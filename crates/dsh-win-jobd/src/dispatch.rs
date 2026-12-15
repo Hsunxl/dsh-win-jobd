@@ -14,8 +14,8 @@ use jobd_proto::{
     methods, ApplyWatchdogVerdictParams, AttachEventsParams, AttachEventsResult,
     DiagnoseLockParams, DiagnoseLockResult, ErrorCode, HelloParams, HelloResult, JsonRpcError,
     JsonRpcRequest, JsonRpcResponse, ListJobsParams, ListJobsResult, LockHolder, MonitorJobParams,
-    QueryHealthParams, ReadOutputParams, ReadOutputResult, ReconcileResult, RegistryEvent,
-    RemoveJobParams, RemoveJobResult, RenewLeaseParams, RenewLeaseResult, StartJobParams,
+    QueryHealthParams, ReadOutputParams, ReadOutputResult, ReconcileResult, RemoveJobParams,
+    RemoveJobResult, RenewLeaseParams, RenewLeaseResult, StartJobParams,
     SetCheckinParams, SetCheckinResult, StopJobParams, StopJobResult, WriteStdinParams,
 };
 
@@ -192,11 +192,16 @@ fn dispatch(
         methods::ATTACH_EVENTS => {
             let params: AttachEventsParams = parse_params(params)?;
             let limit = params.limit.unwrap_or(100).min(crate::MAX_EVENT_PAGE).max(1);
-            let events: Vec<RegistryEvent> = session
+            let page = session
                 .registry()
-                .events_since(params.since_seq, limit)
+                .attach_events(params.since_seq, limit)
                 .map_err(|error| (registry_to_rpc(error), false))?;
-            to_value(AttachEventsResult { events })
+            to_value(AttachEventsResult {
+                events: page.events,
+                earliest_seq: page.earliest_seq,
+                latest_seq: page.latest_seq,
+                truncated: page.truncated,
+            })
         }
         methods::DIAGNOSE_LOCK => {
             let params: DiagnoseLockParams = parse_params(params)?;
