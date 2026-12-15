@@ -3,7 +3,6 @@ import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import test from 'node:test'
 import {
   FakeSidecar,
   cordisUrl,
@@ -12,6 +11,7 @@ import {
   readOutputResult,
   sleep,
   startJobResult,
+  suiteTest as test,
   until,
 } from './_fixture.mjs'
 

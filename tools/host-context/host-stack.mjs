@@ -2,7 +2,7 @@
  * Real installed host pieces, booted in-process for host-context verification.
  *
  * Everything here is the published @deepseek-ai/dsh 0.3.0-rc.1 JavaScript
- * runtime under DSH_INSTALL_ROOT (default D:/lib/nodejs/node_modules/@deepseek-ai/dsh):
+ * runtime under DSH_INSTALL_ROOT (resolved from Node when the variable is unset):
  * Cordis, the LLM runtime, session store/data/projections, system prompt, tool
  * runtime, native tool registry, agent registry and the real agent loop.
  *
@@ -12,18 +12,33 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { createRequire } from 'node:module'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-/** Default install root of the dsh CLI package that carries the published host packages. */
-const DEFAULT_INSTALL_ROOT = 'D:/lib/nodejs/node_modules/@deepseek-ai/dsh'
+/**
+ * Resolve the dsh package root: `DSH_INSTALL_ROOT` first, then Node's own resolution.
+ *
+ * No machine-specific default is hard-coded here; `scripts/privacy-audit.mjs` rejects absolute
+ * install roots, and a checkout on another machine would point at nothing anyway.
+ * @returns {string} the install root.
+ */
+function resolveInstallRoot() {
+  const fromEnv = process.env.DSH_INSTALL_ROOT
+  if (typeof fromEnv === 'string' && fromEnv.length > 0) return fromEnv
+  try {
+    return dirname(createRequire(import.meta.url).resolve('@deepseek-ai/dsh/package.json'))
+  } catch {
+    throw new Error('host-stack: no dsh install resolved; set DSH_INSTALL_ROOT to the @deepseek-ai/dsh package directory')
+  }
+}
 
 /**
- * Absolute dsh package root from DSH_INSTALL_ROOT or the documented default.
+ * Absolute dsh package root from DSH_INSTALL_ROOT or Node resolution.
  * @returns {string} the existing install root.
  */
 export function installRoot() {
-  const root = process.env.DSH_INSTALL_ROOT ?? DEFAULT_INSTALL_ROOT
+  const root = resolveInstallRoot()
   if (!existsSync(join(root, 'package.json'))) {
     throw new Error(`host-stack: no dsh install at "${root}"; set DSH_INSTALL_ROOT to the @deepseek-ai/dsh package directory`)
   }

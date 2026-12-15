@@ -80,9 +80,9 @@ node tools/host-context/check-route.mjs
 
 All three scripts exit 0 only on success. Optional overrides:
 
-- `DSH_INSTALL_ROOT` — `@deepseek-ai/dsh` package directory; default
-  `D:/lib/nodejs/node_modules/@deepseek-ai/dsh`. Installed sibling packages are
-  resolved under `<root>/node_modules/@deepseek-ai/<name>/lib/index.js`.
+- `DSH_INSTALL_ROOT` — `@deepseek-ai/dsh` package directory. When unset it is resolved from
+  Node (`@deepseek-ai/dsh/package.json`); no machine-specific path is baked into the scripts.
+  Installed sibling packages are resolved under `<root>/node_modules/@deepseek-ai/<name>/lib/index.js`.
 - `DSH_PROFILE_DIR` — profile directory for route evidence; default
   `~/.dsh/profiles/dsh-tui` (`%USERPROFILE%\.dsh\profiles\dsh-tui`).
 - The harness needs no network, no API key, no sidecar executable, and no

@@ -290,7 +290,7 @@ force-stopped it), and `read_output` keeps serving the capped log.
 ## Tests
 
 ```sh
-node --test test/
+npm test          # node --test test/*.test.mjs
 ```
 
 Most suites use an in-memory duplex and a scripted sidecar, so no test opens a
@@ -301,5 +301,7 @@ expressions) and asserts the notice/tool key phrases. `test/event-stream.test.mj
 a real `dsh-win-jobd --serve` child when a binary exists under `target/debug`,
 `target/release` or `DSH_JOBD_EXE` and is skipped otherwise.
 `test/cordis-override.test.mjs` imports the installed harness packages by
-absolute `file:` URL; point `DSH_INSTALL_ROOT` at the `@deepseek-ai/dsh`
-package directory when it is not in the default location.
+absolute `file:` URL: the root is taken from `DSH_INSTALL_ROOT`, else resolved from
+`@deepseek-ai/dsh`, else found by walking up from the test directory. When no harness is
+installed the harness-dependent suites report `skip` with that reason instead of failing, so
+`npm test` stays green on a plain checkout.

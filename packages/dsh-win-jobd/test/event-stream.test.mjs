@@ -18,9 +18,8 @@ import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import test from 'node:test'
 import { PipeTransport } from '../src/transport.mjs'
-import { cordisUrl, jobSeamUrl, sleep, until } from './_fixture.mjs'
+import { cordisUrl, jobSeamUrl, sleep, suiteTest as test, until } from './_fixture.mjs'
 
 process.env.DSH_JOBS_SEAM_URL = jobSeamUrl()
 

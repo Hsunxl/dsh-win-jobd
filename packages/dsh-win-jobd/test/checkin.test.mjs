@@ -8,7 +8,6 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
 import {
   FakeSidecar,
   cordisUrl,
@@ -16,6 +15,7 @@ import {
   queryHealthResult,
   readOutputResult,
   startJobResult,
+  suiteTest as test,
   until,
 } from './_fixture.mjs'
 import {
