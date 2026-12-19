@@ -305,8 +305,11 @@ pub struct Transition {
     pub now_ms: i64,
     /// Allow the transition to rewrite a row that already reached a terminal state.
     ///
-    /// Reserved for `reconcile` settlements and forced user stops (contract §6); every other
-    /// caller leaves it `false` so a late writer cannot contradict the event that settled the row.
+    /// Reserved for `reconcile` settlements, the one writer that may correct a row after the fact
+    /// because it proves what happened to the process tree (contract §6). A stop — forced or not —
+    /// leaves it `false`: the first settlement stands, so a late stop cannot replace `completed`
+    /// with `cancelled`, append a second `settled` event, or leave `settled_at_ms` naming an
+    /// instant the row no longer describes.
     pub allow_terminal: bool,
 }
 
@@ -3038,6 +3041,91 @@ mod retention_tests {
         let page = pruned.attach_events(0, 1_000).expect("attach after append");
         assert_eq!(seqs(&page), vec![14, 15, 16, 17]);
         pruned.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B2: no stop may rewrite a settlement it did not perform.
+    ///
+    /// `stop_job --force` used to pass `allow_terminal`, so a forced stop that lost the race to a
+    /// natural exit replaced `completed` with `cancelled`, appended a second `settled` event and
+    /// left `settled_at_ms` naming the earlier instant. The write must be refused instead, and the
+    /// one writer that may correct a terminal row (reconcile) must keep that instant.
+    #[test]
+    fn a_late_forced_stop_cannot_rewrite_a_settled_row() {
+        let (dir, registry) = open_registry("forced-rewrite");
+        let now = crate::unix_ms_now();
+        registry
+            .insert_job(new_job("job-f", "session-1", "C:/Work", now))
+            .expect("insert");
+        let settled = registry
+            .apply(Transition {
+                job_id: "job-f".to_string(),
+                expected_fencing_token: None,
+                bump_fencing_token: true,
+                state: JobState::Completed,
+                exit_code: Some(0),
+                failure_class: None,
+                incident_receipt_path: None,
+                settle: true,
+                event_kind: "settled".to_string(),
+                event_payload_json: "{\"state\":\"completed\"}".to_string(),
+                now_ms: now + 1,
+                allow_terminal: false,
+            })
+            .expect("natural settlement");
+        let settled_at = settled.settled_at_ms.expect("settled_at_ms");
+        let events_before = registry.events_since(0, 100).expect("events").len();
+
+        // What a forced stop writes after the race: same shape, `allow_terminal` off.
+        let late = registry.apply(Transition {
+            job_id: "job-f".to_string(),
+            expected_fencing_token: None,
+            bump_fencing_token: true,
+            state: JobState::Cancelled,
+            exit_code: None,
+            failure_class: Some("stop:forced".to_string()),
+            incident_receipt_path: None,
+            settle: true,
+            event_kind: "settled".to_string(),
+            event_payload_json: "{\"state\":\"cancelled\"}".to_string(),
+            now_ms: now + 2,
+            allow_terminal: false,
+        });
+        assert!(matches!(late, Err(RegistryError::InvalidState(_))));
+        let row = registry.get_job("job-f").expect("select").expect("row");
+        assert_eq!(row.state, JobState::Completed, "the first settlement stands");
+        assert_eq!(row.exit_code, Some(0), "and keeps its exit code");
+        assert_eq!(row.settled_at_ms, Some(settled_at), "and its settlement instant");
+        assert_eq!(
+            registry.events_since(0, 100).expect("events").len(),
+            events_before,
+            "a refused write appends nothing"
+        );
+
+        // Reconcile is the one correction path, and it never moves the settlement instant.
+        let corrected = registry
+            .apply(Transition {
+                job_id: "job-f".to_string(),
+                expected_fencing_token: None,
+                bump_fencing_token: true,
+                state: JobState::Failed,
+                exit_code: None,
+                failure_class: Some("reconcile_gone".to_string()),
+                incident_receipt_path: None,
+                settle: true,
+                event_kind: "reconciled".to_string(),
+                event_payload_json: "{}".to_string(),
+                now_ms: now + 3,
+                allow_terminal: true,
+            })
+            .expect("reconcile may rewrite the terminal row");
+        assert_eq!(corrected.state, JobState::Failed);
+        assert_eq!(
+            corrected.settled_at_ms,
+            Some(settled_at),
+            "settled_at_ms is write-once"
+        );
+        registry.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

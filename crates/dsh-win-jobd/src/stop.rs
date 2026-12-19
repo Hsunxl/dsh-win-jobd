@@ -170,7 +170,10 @@ pub fn run_stop(
             event_kind: "stopping".to_string(),
             event_payload_json: payload,
             now_ms: crate::unix_ms_now(),
-            allow_terminal: request.forced,
+            // Never `request.forced`: a forced stop skips the fencing CAS, but it is still not
+            // allowed to rewrite a row that settled between the read above and this write. If the
+            // natural exit won that race, the refusal below tells the caller to read the row.
+            allow_terminal: false,
         })
         .map_err(registry_to_rpc)?;
 
@@ -278,7 +281,11 @@ pub fn run_stop(
                 })
                 .to_string(),
                 now_ms: crate::unix_ms_now(),
-                allow_terminal: request.forced,
+                // A forced stop is not an exception to "the first settlement stands": it must not
+                // replace a `completed`/`failed` row with `cancelled` and append a second `settled`
+                // event, which would also leave `settled_at_ms` naming the earlier instant. The
+                // settlement this function writes owns the row only from `stopping` onwards.
+                allow_terminal: false,
             })
             .map_err(registry_to_rpc)?;
         session.hub().unregister(runtime.notification_key);
