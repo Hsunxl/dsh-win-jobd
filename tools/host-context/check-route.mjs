@@ -24,10 +24,23 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 const DEFAULT_PROFILE_DIR = join(homedir(), '.dsh', 'profiles', 'dsh-tui')
-const DEFAULT_INSTALL_ROOT = 'D:/lib/nodejs/node_modules/@deepseek-ai/dsh'
+
+/**
+ * Resolve the dsh package root: `DSH_INSTALL_ROOT` first, then Node's own resolution.
+ * @returns {string} the install root.
+ */
+function resolveInstallRoot() {
+  const fromEnv = process.env.DSH_INSTALL_ROOT
+  if (typeof fromEnv === 'string' && fromEnv.length > 0) return fromEnv
+  try {
+    return dirname(createRequire(import.meta.url).resolve('@deepseek-ai/dsh/package.json'))
+  } catch {
+    throw new Error('check-route: no dsh install resolved; set DSH_INSTALL_ROOT to the @deepseek-ai/dsh package directory')
+  }
+}
 
 const profileDir = resolve(process.argv[2] ?? process.env.DSH_PROFILE_DIR ?? DEFAULT_PROFILE_DIR)
-const installRoot = resolve(process.env.DSH_INSTALL_ROOT ?? DEFAULT_INSTALL_ROOT)
+const installRoot = resolve(resolveInstallRoot())
 
 function readJson(path) {
   return JSON.parse(readFileSync(path, 'utf8'))

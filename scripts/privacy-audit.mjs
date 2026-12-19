@@ -79,6 +79,26 @@ const ACCOUNT_PATH = new RegExp(
 )
 
 /**
+ * Machine-specific install roots: an absolute path that ends in a `node_modules` directory.
+ *
+ * The account-path rule above only sees `Users`/`home`, so a hard-coded install root such as the
+ * one the test fixture used to carry (a drive letter, then a `node_modules` tree) slipped through.
+ * This rule closes that shape for executable code. Documentation (`.md`) is exempt: it quotes an
+ * install path as an example or as recorded evidence, which is not a machine-specific default.
+ * The pattern only accepts an absolute root at a token boundary, so a glob like `**\/node_modules/`
+ * and a bare `node_modules` mention do not match.
+ */
+const INSTALL_ROOT_PATH = new RegExp(
+  `(?:^|[\\s"'(=])(?:[A-Za-z]:[\\\\/]|/)[^\\s"'\`)]*node_modules[\\\\/]`,
+  'gi',
+)
+
+/** Whether the install-root rule applies to a file. */
+function scansInstallRoots(relativePath) {
+  return !relativePath.toLowerCase().endsWith('.md')
+}
+
+/**
  * Escape one literal for a regular expression.
  * @param {string} text - literal source text.
  * @returns {string} the escaped pattern.
@@ -194,6 +214,10 @@ function scanLine(line, lineNumber, file, hits, liveAccounts) {
     const account = match[1]
     if (PLACEHOLDER_ACCOUNTS.has(account.toLowerCase())) continue
     hits.push(`${file}:${lineNumber}: absolute account path (${redact(account)})`)
+  }
+  INSTALL_ROOT_PATH.lastIndex = 0
+  if (scansInstallRoots(file) && INSTALL_ROOT_PATH.test(line)) {
+    hits.push(`${file}:${lineNumber}: machine-specific install path`)
   }
   if (liveAccounts === null) return
   for (const account of liveAccounts) {

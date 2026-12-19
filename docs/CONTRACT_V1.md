@@ -171,3 +171,38 @@ Additive to protocol version 1: old peers ignore the new optional fields and kee
   `exit_code` (`null` on this path) and `failure_class` (`reconcile_gone`, or
   `reconcile_never_started` for a `spawning` row). The persisted row state matches `state`.
   `settled` events are unchanged.
+
+## 10. Review-fix additive surface (health fencing token)
+
+Additive to protocol version 1: one optional response field, no renamed method, error code or state.
+
+- `query_health` result gains optional `fencing_token` (`u64`, omitted when unknown): the row's
+  current token at answer time. A caller that follows a job by polling health can therefore quote a
+  fresh token in `renew_lease`, `set_checkin`, `write_stdin`, `apply_watchdog_verdict` and
+  `stop_job` without a separate `list_jobs`, and stops losing the fencing CAS to the watchdog's own
+  renewals. A peer that ignores the field keeps working, and a daemon that omits it keeps being
+  readable by a new adapter.
+- `write_stdin` on a job that hit its output cap now answers `ERR_OUTPUT_QUOTA` (-32005, the code
+  §3 already defines) instead of a generic `ERR_INVALID_STATE`, and it is checked before the
+  terminal/state refusal so the caller learns why stdin is refused. The quota path itself is
+  unchanged: the log monitor still appends `quota_exceeded` and force-stops the row, which settles
+  `cancelled` with `failure_class = "quota"`. No method name, code or state is renamed, and the
+  adapter keeps mapping -32005 to `JOB_LIMIT_REACHED`.
+- `write_stdin` is a ConPTY-only surface: a pipe-mode child is created with its stdin write end
+  closed (`win_broker::spawn::spawn_atomic`), so the call answers `ERR_INVALID_STATE` with a detail
+  that names the mode and says interactive input needs a ConPTY job. The error code and the method
+  name are unchanged; only the detail text and this documented scope are new. Because pipe is the
+  default mode, a host that needs prompts must start the job with `mode: "conpty"`.
+- Session scoping is now uniform, and it is additive: `session_id` stays optional everywhere.
+  `list_jobs` filters by it (as before), `read_output` refuses a row owned by another session when
+  `session_id` is given (`ERR_JOB_NOT_FOUND`, as before), and `attach_events` gains an optional
+  `session_id` that scopes the page and its `earliest_seq`/`latest_seq` to that session's jobs. An
+  omitted `session_id` keeps the unscoped operator view, so existing callers are unaffected; the
+  adapter replays unscoped and filters by its own mirror.
+- `start_job` refuses a `log_path` another row already owns (`ERR_INVALID_REQUEST` naming the
+  owner). `read_output` derives the tail position from `file_len.max(output_bytes_written)`, so a
+  shared log file let two jobs read each other's bytes; each job needs its own file. This is an
+  additional refusal, not a new code or state.
+- `record_output` / `record_health` are internal bookkeeping, not wire methods, and now run inside
+  one transaction with a terminal-state guard: a settled row keeps the samples it settled with, so a
+  late monitor observation cannot rewrite its counters or health record.
