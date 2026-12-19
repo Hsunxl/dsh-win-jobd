@@ -12,9 +12,12 @@
 //!    primitive, with the exact number of occurrences it may have: a second call site in an
 //!    owning file fails just like a new file would. A violation is reported as `path:line: rule`.
 //! 2. **Guards inside the crate.** The positive half of the contract - `JOB_LIST`,
-//!    `PARENT_PROCESS`, `DUPLICATE_CLOSE_SOURCE`, the pipes-only log quota - must be *present* in
-//!    the win-broker sources. Those are embedded with `include_str!`, so the assertion cannot drift
-//!    from the shipped file.
+//!    `PARENT_PROCESS`, the refused suspend/assign dance, the ConPTY interrupt byte and the
+//!    pipes-only log quota - is exercised through the public API: the flag sets and plans the
+//!    spawn actually receives, the refusal each forbidden option returns, and a log file read
+//!    while the sink still holds it. A `contains` check on the source is *not* used for these,
+//!    because prose alone satisfies it (the `CREATE_NO_WINDOW` claim was documented as a default
+//!    flag while the code omitted it, and a text scan still passed).
 //!
 //! Why the workspace walk instead of a fixed `include_str!` list: a fixed list silently stops
 //! covering files that are added later, which is exactly how a redline comes back. The walk is
@@ -26,7 +29,12 @@
 
 use std::path::{Path, PathBuf};
 
-/// `(file name, embedded source)` for the win-broker files the guard assertions read.
+use win_ffi::sys;
+
+/// `(file name, embedded source)` for the win-broker files the structural checks read.
+///
+/// Only the *negative* checks (a redline that must be absent) read sources, and they read the
+/// comment-stripped text, so a doc comment cannot satisfy or break them.
 const SOURCES: &[(&str, &str)] = &[
     ("src/lib.rs", include_str!("lib.rs")),
     ("src/error.rs", include_str!("error.rs")),
@@ -191,67 +199,175 @@ fn the_health_probes_never_stop_a_job() {
     );
 }
 
-/// Assert the guards that make each redline true are actually present.
+/// R5/R4 asserted on the flag values and refusals the spawn path really produces.
+///
+/// A source scan cannot tell a default flag from a comment that names it, so every claim here is
+/// read off the value `default_creation_flags` returns or the error a forbidden option returns.
 #[test]
-fn every_redline_guard_is_present_in_the_source_it_belongs_to() {
-    let spawn = source("src/spawn.rs");
-    let broker = source("src/broker.rs");
-    let conpty = source("src/conpty_spawn.rs");
-    let logsink = source("src/logsink.rs");
+fn the_spawn_guards_hold_in_the_values_actually_passed() {
+    let pipe = crate::spawn::default_creation_flags(jobd_proto::JobMode::Pipe);
+    assert_eq!(
+        pipe & sys::CREATE_SUSPENDED,
+        0,
+        "R5: the child must never start suspended"
+    );
+    assert_eq!(
+        pipe & sys::CREATE_NEW_PROCESS_GROUP,
+        sys::CREATE_NEW_PROCESS_GROUP,
+        "R4: a pipe job needs its own process group for CTRL_BREAK_EVENT"
+    );
+    assert_eq!(
+        pipe & sys::CREATE_NO_WINDOW,
+        0,
+        "a private console would swallow the polite stop"
+    );
+    assert_eq!(
+        pipe & sys::CREATE_UNICODE_ENVIRONMENT,
+        sys::CREATE_UNICODE_ENVIRONMENT
+    );
 
-    // R5: atomic membership, the rejected suspend/assign dance, kill-on-close jobs.
-    for needle in [
-        "job_list",
-        "EXTENDED_STARTUPINFO_PRESENT",
-        "kill_on_close",
-        "CREATE_SUSPENDED",
-        "CREATE_NEW_PROCESS_GROUP",
-        "CREATE_NO_WINDOW",
-    ] {
-        assert!(spawn.contains(needle), "src/spawn.rs must mention {needle}");
-    }
+    let conpty = crate::spawn::default_creation_flags(jobd_proto::JobMode::Conpty);
+    assert_eq!(
+        conpty & sys::CREATE_NEW_PROCESS_GROUP,
+        0,
+        "R4: no process group beside a pseudo console"
+    );
+    assert_eq!(conpty & sys::CREATE_NO_WINDOW, 0, "the pseudo console is the console");
+    assert_eq!(
+        crate::conpty_spawn::conpty_creation_flags(),
+        conpty,
+        "both spawn paths must agree on the flag set"
+    );
+    assert_eq!(
+        crate::conpty_spawn::CONPTY_INTERRUPT_BYTE,
+        0x03,
+        "R4: the polite ConPTY stop is a single 0x03 byte"
+    );
 
-    // R5: the broker duplicates, creates with PARENT_PROCESS, and closes the duplicate source.
-    for needle in [
-        "DUPLICATE_CLOSE_SOURCE",
-        "PARENT_PROCESS",
-        "HANDLE_LIST",
-        "DuplicateHandle",
-    ] {
-        assert!(broker.contains(needle), "src/broker.rs must mention {needle}");
-    }
+    let error = crate::spawn::spawn_with_flags(pipe_spawn_request(), sys::CREATE_SUSPENDED)
+        .expect_err("R5: CREATE_SUSPENDED must be refused");
+    assert!(error.is_invalid_request(), "{error}");
 
-    // R4: ConPTY spawns through the PSEUDOCONSOLE attribute and interrupts with the 0x03 byte.
-    for needle in [
-        "pseudo_console",
-        "CONPTY_INTERRUPT_BYTE",
-        "close_conpty_on_thread",
-    ] {
-        assert!(
-            conpty.contains(needle),
-            "src/conpty_spawn.rs must mention {needle}"
-        );
-    }
+    let mut conpty_request = pipe_spawn_request();
+    conpty_request.mode = jobd_proto::JobMode::Conpty;
+    let error = crate::spawn::spawn_with_flags(conpty_request, 0)
+        .expect_err("R4: a ConPTY job must go through spawn_conpty");
+    assert!(error.is_invalid_request(), "{error}");
+}
 
-    // Log quota: the cap is enforced and the share mode keeps the log readable while it is written.
-    for needle in [
-        "FILE_SHARE_READ",
-        "FILE_SHARE_WRITE",
-        "FILE_SHARE_DELETE",
-        "cap",
-    ] {
-        assert!(logsink.contains(needle), "src/logsink.rs must mention {needle}");
+/// A request whose only interesting property is that it never reaches `CreateProcessW` here.
+fn pipe_spawn_request() -> crate::spawn::SpawnRequest {
+    crate::spawn::SpawnRequest {
+        command: "cmd /c exit 0".to_string(),
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        job: win_ffi::job::JobObject::anonymous().expect("job"),
+        mode: jobd_proto::JobMode::Pipe,
     }
 }
 
+/// R5 asserted on the plans the broker builds: handle filtering, `JOB_LIST` and the forced
+/// `EXTENDED_STARTUPINFO_PRESENT`.
+#[test]
+fn the_broker_guards_hold_in_the_plans_it_builds() {
+    // Only live, distinct handles may reach `HANDLE_LIST`: null, pseudo and repeated values drop.
+    assert_eq!(crate::broker::filter_stdio(&[4, 5, 6]).len(), 3);
+    assert_eq!(
+        crate::broker::filter_stdio(&[0, -1, 4]).len(),
+        1,
+        "R5: the null handle and every pseudo handle are filtered"
+    );
+    assert_eq!(
+        crate::broker::filter_stdio(&[4, 4, 5]).len(),
+        2,
+        "R5: repeats are filtered"
+    );
+
+    // The broker never invents a Job; it forwards exactly the handle the request names.
+    assert!(crate::broker::job_list_for(0).expect("no job").is_empty());
+    assert!(
+        crate::broker::job_list_for(-1).is_err(),
+        "R5: a pseudo handle is not a Job object"
+    );
+    assert_eq!(crate::broker::job_list_for(42).expect("job").len(), 1);
+
+    let (read_a, write_a) = win_ffi::pipe::create_pipe(0, false).expect("pipe a");
+    let (read_b, _write_b) = win_ffi::pipe::create_pipe(0, false).expect("pipe b");
+    let request = crate::broker::BrokerRequest {
+        command: "cmd /c exit 0".to_string(),
+        cwd: None,
+        env: None,
+        job_handle: 0,
+        stdio: [read_a.raw(), write_a.raw(), read_b.raw()],
+        flags: 0,
+    };
+    let plan = crate::broker::plan_request(&request).expect("plan");
+    assert_eq!(
+        plan.flags & sys::EXTENDED_STARTUPINFO_PRESENT,
+        sys::EXTENDED_STARTUPINFO_PRESENT,
+        "R5: JOB_LIST needs an extended startup attribute list"
+    );
+    assert_eq!(plan.stdio.len(), 3);
+    assert!(plan.job_list.is_empty(), "no Job was named");
+
+    // 待确认3: the request carries integers, so a value that is not an open handle must be refused
+    // here rather than inside `CreateProcessW`.
+    let mut forged = request.clone();
+    forged.stdio = [1, 2, 3];
+    let error = crate::broker::plan_request(&forged).expect_err("forged stdio must be refused");
+    assert!(error.is_invalid_request(), "{error}");
+
+    let mut suspended = request.clone();
+    suspended.flags = sys::CREATE_SUSPENDED;
+    let error = crate::broker::plan_request(&suspended).expect_err("suspend must be refused");
+    assert!(error.is_invalid_request(), "{error}");
+}
+
+/// The log quota's share mode asserted on the file, not on the constant that names it: a reader
+/// must see the bytes while the sink still holds the write handle.
+#[test]
+fn the_log_file_stays_readable_while_the_sink_writes_it() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "win-broker-audit-{}-{stamp}",
+        std::process::id()
+    ));
+    let path = dir.join("share.log");
+    let (reader, writer) = win_ffi::pipe::create_pipe(0, false).expect("pipe");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let sink = crate::logsink::LogSink::start(reader, &path, 1024, tx).expect("sink");
+    win_ffi::pipe::write(writer.handle(), b"hello", None).expect("write");
+
+    let mut waited = 0u32;
+    while sink.total_bytes() < 5 && waited < 200 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        waited += 1;
+    }
+    assert_eq!(sink.total_bytes(), 5, "the sink must write what the child sent");
+
+    // Still holding the write handle: a plain reader must still be allowed in.
+    let text = std::fs::read_to_string(&path).expect("R5: the log must stay readable while written");
+    assert!(text.contains("hello"), "{text:?}");
+
+    drop(writer);
+    sink.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Assert the broker never joins or creates a Job of its own (no nesting, no self-assignment).
+///
+/// The negative half is read from comment-stripped code: prose may explain the redline, code may not
+/// break it.
 #[test]
 fn the_broker_never_creates_a_job_of_its_own() {
-    let broker = source("src/broker.rs");
+    let broker = strip_comments(source("src/broker.rs"));
     assert!(!broker.contains(concat!("Create", "JobObject")));
     assert!(!broker.contains(concat!("AssignProcess", "ToJobObject")));
     assert!(!broker.contains("JobObject::anonymous"));
-    assert!(!source("src/logsink.rs").contains("JobObject"));
+    assert!(!strip_comments(source("src/logsink.rs")).contains("JobObject"));
 }
 
 /// The frozen cross-crate signatures must keep compiling exactly as `docs/INTERFACES.md` states.

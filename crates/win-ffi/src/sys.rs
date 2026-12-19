@@ -1269,6 +1269,8 @@ pub mod kernel32 {
         ) -> BOOL;
         /// Change inheritance/protection bits on a handle.
         pub fn SetHandleInformation(hObject: Handle, dwMask: u32, dwFlags: u32) -> BOOL;
+        /// Query a handle's flags; fails when the value is not an open handle of this process.
+        pub fn GetHandleInformation(hObject: Handle, lpdwFlags: *mut u32) -> BOOL;
         /// Pseudo handle for this process; never close it.
         pub fn GetCurrentProcess() -> Handle;
         /// Current process id.
@@ -1650,6 +1652,18 @@ pub fn current_process_id() -> u32 {
 /// Current thread id.
 pub fn current_thread_id() -> u32 {
     unsafe { kernel32::GetCurrentThreadId() }
+}
+
+/// True when `handle` names an open handle of this process.
+///
+/// `GetHandleInformation` rejects closed, forged and foreign values, which is what a wire request
+/// must be checked against before its integer is used as a `HANDLE`.
+pub fn handle_is_open(handle: Handle) -> bool {
+    if !handle.is_valid() {
+        return false;
+    }
+    let mut flags: u32 = 0;
+    unsafe { kernel32::GetHandleInformation(handle, &mut flags) != 0 }
 }
 
 /// Current thread's last error code.

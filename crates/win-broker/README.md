@@ -38,11 +38,14 @@ instead of blocking a test or a gate.
 
 ### `CREATE_NO_WINDOW` puts `conhost.exe` inside the Job
 
-Pipe mode defaults to `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT`;
-a console must exist for `CTRL_BREAK_EVENT` delivery, and a detached process has no console, so
-`CREATE_NO_WINDOW` is the only option that hides the window and keeps the console.
+Pipe mode defaults to `CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT` and deliberately
+**omits** `CREATE_NO_WINDOW`: that flag would give the job its own hidden console, and a
+`CTRL_BREAK_EVENT` raised from the sidecar then never reaches the child (measured: the raise returns
+`TRUE` while the child handler never fires). Sharing the sidecar console keeps the polite stop path
+real; stdio is redirected to pipes, so nothing leaks onto that console.
 
-Measured consequence on Windows 11 26300: the console host is itself a Job member. Therefore
+If a caller opts into `CREATE_NO_WINDOW` through `spawn_with_flags`, the measured consequence on
+Windows 11 26300 is that the console host is itself a Job member. Therefore
 
 - `ActiveProcesses` counts `conhost.exe` (a single console child reports 2, not 1),
 - `ActiveProcesses` reaches zero a variable delay after the root process exits,
@@ -50,6 +53,16 @@ Measured consequence on Windows 11 26300: the console host is itself a Job membe
 
 `spawn_with_flags(request, DETACHED_PROCESS)` gives a conhost-free Job when a test needs a
 deterministic zero.
+
+### Control pipe ACL and handle validation
+
+The helper's control pipe is created with the same SDDL the server's main pipe uses,
+`D:P(A;;GA;;;OW)(A;;GA;;;SY)` (owner and LocalSystem, full access). Without it the pipe would take
+the creator's default DACL, which is not the same grant.
+
+Spawn requests arrive as plain integers, so `plan_request` asks `GetHandleInformation` about every
+non-sentinel stdio value and about a non-zero `job_handle`. A closed, forged or foreign value is
+`ERR_INVALID_REQUEST` before it can reach `HANDLE_LIST` or `AssignProcessToJobObject`.
 
 ## Log quota
 
