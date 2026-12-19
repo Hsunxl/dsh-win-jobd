@@ -787,6 +787,7 @@ fn non_terminal_transitions_keep_both_timers_armed() {
                 event_kind: "test_state".to_string(),
                 event_payload_json: "{}".to_string(),
                 now_ms: unix_ms_now(),
+                allow_terminal: false,
             })
             .expect("non-terminal transition");
         assert_eq!(row.state, state);
@@ -890,6 +891,7 @@ fn natural_completion_and_remove_job_cancel_both_timers() {
             event_kind: "settled".to_string(),
             event_payload_json: "{\"state\":\"completed\"}".to_string(),
             now_ms: unix_ms_now(),
+            allow_terminal: false,
         })
         .expect("settle completed");
     assert_eq!(settled_row.state, JobState::Completed);

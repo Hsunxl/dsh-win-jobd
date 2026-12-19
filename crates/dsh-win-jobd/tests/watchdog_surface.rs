@@ -778,13 +778,53 @@ fn write_stdin_without_a_stdin_pipe_is_an_invalid_state() {
     let backend = ScriptedBackend::new(0, false);
     let session = session(&dir, Arc::clone(&backend), 600_000, 15_000);
     let job_id = start_job(&session, &dir);
-    let (code, message, _) = error(rpc(
+    let (code, message, data) = error(rpc(
         &session,
         "write_stdin",
         json!({"job_id": job_id, "data_b64": "aGk="}),
     ));
     assert_eq!(code, -32004);
     assert_eq!(message, "ERR_INVALID_STATE");
+    // L9: the refusal names the mode (pipe jobs are spawned with stdin at EOF) instead of claiming
+    // a pipe vanished, which is what the pre-fix message said for every default-mode job.
+    let detail = data
+        .as_ref()
+        .and_then(|value| value.get("detail"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(detail.contains("pipe mode"), "{detail}");
+    assert!(detail.contains("ConPTY"), "{detail}");
+    session.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_stdin_on_a_quota_hit_job_reports_the_output_quota_code() {
+    // L3: the cap hit has its own code (contract §3). The log monitor force-stops the job when the
+    // cap is crossed, so this call can only be refused for that reason; reporting it keeps the
+    // visible cause from collapsing into a generic ERR_INVALID_STATE.
+    let dir = scratch("stdin-quota");
+    let backend = ScriptedBackend::new(0, false);
+    let session = session(&dir, Arc::clone(&backend), 600_000, 15_000);
+    let job_id = start_job(&session, &dir);
+    let before = row(&session, &job_id);
+    session
+        .registry()
+        .record_output(
+            &job_id,
+            before.output_bytes_cap,
+            false,
+            dsh_win_jobd::unix_ms_now(),
+        )
+        .expect("record output");
+
+    let (code, message, _) = error(rpc(
+        &session,
+        "write_stdin",
+        json!({"job_id": job_id, "data_b64": "aGk="}),
+    ));
+    assert_eq!(code, -32005, "the cap hit is reported as ERR_OUTPUT_QUOTA");
+    assert_eq!(message, "ERR_OUTPUT_QUOTA");
     session.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -892,6 +932,13 @@ fn monitor_job_rejects_a_missing_condition_a_bad_pattern_and_an_unknown_job() {
         json!({"job_id": job_id, "regex_pattern": "[unterminated", "timeout_ms": 50}),
     ));
     assert_eq!(code, -32600, "a malformed pattern");
+
+    let (code, _, _) = error(rpc(
+        &session,
+        "monitor_job",
+        json!({"job_id": job_id, "regex_pattern": "x", "timeout_ms": u64::MAX}),
+    ));
+    assert_eq!(code, -32600, "a timeout past the 24h cap");
 
     let (code, _, _) = error(rpc(
         &session,

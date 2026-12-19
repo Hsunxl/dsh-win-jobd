@@ -274,6 +274,11 @@ pub struct NewJob {
 }
 
 /// One requested state change; the registry applies CAS, the update and the event atomically.
+///
+/// A row that already settled refuses the transition with [`RegistryError::InvalidState`] unless
+/// [`Transition::allow_terminal`] is set. Only `reconcile` settlements and forced user stops pass
+/// that flag: a stop that arrived after the row settled must not append a second `settled` event
+/// that contradicts the first one.
 #[derive(Debug, Clone)]
 pub struct Transition {
     /// Target job.
@@ -298,6 +303,11 @@ pub struct Transition {
     pub event_payload_json: String,
     /// Timestamp for both the row and the event.
     pub now_ms: i64,
+    /// Allow the transition to rewrite a row that already reached a terminal state.
+    ///
+    /// Reserved for `reconcile` settlements and forced user stops (contract §6); every other
+    /// caller leaves it `false` so a late writer cannot contradict the event that settled the row.
+    pub allow_terminal: bool,
 }
 
 /// One fencing-checked verdict transition (contract §2.2).
@@ -629,7 +639,21 @@ impl Registry {
 
     /// Replay events after `since_seq`, plus the log's retention bounds and truncation flag.
     pub fn attach_events(&self, since_seq: i64, limit: u32) -> Result<EventPage, RegistryError> {
-        self.call(move |conn| conn.attach_events(since_seq, limit))
+        self.attach_events_for(since_seq, limit, None)
+    }
+
+    /// `attach_events` scoped to one session (additive review behaviour).
+    ///
+    /// `session` scopes the page *and* the bounds to that session's jobs; `None` keeps the unscoped
+    /// operator view. The two-argument [`Registry::attach_events`] is the `None` case.
+    pub fn attach_events_for(
+        &self,
+        since_seq: i64,
+        limit: u32,
+        session: Option<&str>,
+    ) -> Result<EventPage, RegistryError> {
+        let session = session.map(str::to_string);
+        self.call(move |conn| conn.attach_events(since_seq, limit, session.as_deref()))
     }
 
     /// Normalized cwds currently quarantined by an `uncertain` job.
@@ -760,10 +784,17 @@ impl RegistryConn {
     {
         self.db.exec("BEGIN IMMEDIATE;").map_err(RegistryError::from)?;
         match body(&self.db) {
-            Ok(value) => {
-                self.db.exec("COMMIT;").map_err(RegistryError::from)?;
-                Ok(value)
-            }
+            Ok(value) => match self.db.exec("COMMIT;") {
+                Ok(()) => Ok(value),
+                Err(error) => {
+                    // SQLite keeps the transaction open when COMMIT fails (busy, I/O error), so
+                    // the next BEGIN would fail with "cannot start a transaction within a
+                    // transaction". Roll back explicitly before reporting the failure; the write
+                    // is dropped either way, and a later mutation must be able to start clean.
+                    let _ = self.db.exec("ROLLBACK;");
+                    Err(RegistryError::from(error))
+                }
+            },
             Err(error) => {
                 let _ = self.db.exec("ROLLBACK;");
                 Err(error)
@@ -794,6 +825,28 @@ impl RegistryConn {
         let mode = mode_str(job.mode);
         let retention = self.event_retention_max;
         self.in_transaction(|db| {
+            // One log file belongs to one job: `read_output` derives the tail position from
+            // `file_len.max(output_bytes_written)`, so a shared path would let two jobs read each
+            // other's bytes. The probe and the insert share the transaction, so two concurrent
+            // starts cannot both pass it.
+            let duplicate = {
+                let mut probe = db
+                    .prepare("SELECT job_id FROM jobs WHERE log_path = ? LIMIT 1")
+                    .map_err(RegistryError::from)?;
+                probe
+                    .bind_text(1, &job.log_path)
+                    .map_err(RegistryError::from)?;
+                match probe.step().map_err(RegistryError::from)? {
+                    Step::Row => Some(column_text(&probe, 0)),
+                    Step::Done => None,
+                }
+            };
+            if let Some(owner) = duplicate {
+                return Err(RegistryError::InvalidRequest(format!(
+                    "log_path {} already belongs to job {owner}; every job needs its own log file",
+                    job.log_path
+                )));
+            }
             let mut stmt = db.prepare(&sql).map_err(RegistryError::from)?;
             {
                 let mut binder = Binder::new(&mut stmt);
@@ -923,6 +976,14 @@ impl RegistryConn {
                     return Err(RegistryError::StaleFencingToken);
                 }
             }
+            // The CAS runs first so a stale token is still reported as such; only then does the
+            // terminal guard decide whether this writer may rewrite an already settled row.
+            if row.state.is_terminal() && !transition.allow_terminal {
+                return Err(RegistryError::InvalidState(format!(
+                    "{job_id} is {} and accepts no further transition",
+                    row.state.as_str()
+                )));
+            }
             let next_token = if transition.bump_fencing_token {
                 row.fencing_token + 1
             } else {
@@ -1049,6 +1110,10 @@ impl RegistryConn {
         })
     }
     /// Record log progress without touching the event log.
+    ///
+    /// Runs inside one transaction with a terminal-state guard: a settled row's counters are
+    /// evidence, so a late observation (a monitor that outlived the settlement, or a duplicate
+    /// report) is refused instead of rewriting the record.
     pub fn record_output(
         &mut self,
         job_id: &str,
@@ -1056,22 +1121,31 @@ impl RegistryConn {
         rotated: bool,
         now_ms: i64,
     ) -> Result<(), RegistryError> {
-        let mut stmt = self
-            .db
-            .prepare(
-                "UPDATE jobs SET output_bytes_written = ?, output_rotated = ?, updated_at_ms = ? \
-                 WHERE job_id = ?",
-            )
-            .map_err(RegistryError::from)?;
-        {
-            let mut binder = Binder::new(&mut stmt);
-            binder.int(total_bytes as i64)?;
-            binder.int(i64::from(rotated))?;
-            binder.int(now_ms)?;
-            binder.text(job_id)?;
-            binder.finish()?;
-        }
-        Ok(())
+        self.in_transaction(|db| {
+            let row = fetch_job(db, job_id)?
+                .ok_or_else(|| RegistryError::NotFound(job_id.to_string()))?;
+            if row.state.is_terminal() {
+                return Err(RegistryError::InvalidState(format!(
+                    "{job_id} is {} and takes no more output accounting",
+                    row.state.as_str()
+                )));
+            }
+            let mut stmt = db
+                .prepare(
+                    "UPDATE jobs SET output_bytes_written = ?, output_rotated = ?, updated_at_ms = ? \
+                     WHERE job_id = ?",
+                )
+                .map_err(RegistryError::from)?;
+            {
+                let mut binder = Binder::new(&mut stmt);
+                binder.int(total_bytes as i64)?;
+                binder.int(i64::from(rotated))?;
+                binder.int(now_ms)?;
+                binder.text(job_id)?;
+                binder.finish()?;
+            }
+            Ok(())
+        })
     }
 
     /// Append one event using the row's current fencing token.
@@ -1098,25 +1172,34 @@ impl RegistryConn {
         })
     }
 
-    /// Persist the latest health sample.
+    /// Persist the latest health sample, refusing to rewrite a settled row's record.
     pub fn record_health(
         &mut self,
         job_id: &str,
         health_json: &str,
         now_ms: i64,
     ) -> Result<(), RegistryError> {
-        let mut stmt = self
-            .db
-            .prepare("UPDATE jobs SET health_json = ?, updated_at_ms = ? WHERE job_id = ?")
-            .map_err(RegistryError::from)?;
-        {
-            let mut binder = Binder::new(&mut stmt);
-            binder.text(health_json)?;
-            binder.int(now_ms)?;
-            binder.text(job_id)?;
-            binder.finish()?;
-        }
-        Ok(())
+        self.in_transaction(|db| {
+            let row = fetch_job(db, job_id)?
+                .ok_or_else(|| RegistryError::NotFound(job_id.to_string()))?;
+            if row.state.is_terminal() {
+                return Err(RegistryError::InvalidState(format!(
+                    "{job_id} is {} and keeps its settled health record",
+                    row.state.as_str()
+                )));
+            }
+            let mut stmt = db
+                .prepare("UPDATE jobs SET health_json = ?, updated_at_ms = ? WHERE job_id = ?")
+                .map_err(RegistryError::from)?;
+            {
+                let mut binder = Binder::new(&mut stmt);
+                binder.text(health_json)?;
+                binder.int(now_ms)?;
+                binder.text(job_id)?;
+                binder.finish()?;
+            }
+            Ok(())
+        })
     }
 
     /// Fencing CAS plus a new lease deadline; increments the token.
@@ -1390,9 +1473,10 @@ impl RegistryConn {
         &mut self,
         since_seq: i64,
         limit: u32,
+        session: Option<&str>,
     ) -> Result<EventPage, RegistryError> {
-        let events = self.events_since(since_seq, limit)?;
-        let (earliest_seq, latest_seq) = event_seq_bounds(&self.db)?;
+        let events = self.events_since_for(since_seq, limit, session)?;
+        let (earliest_seq, latest_seq) = event_seq_bounds_for(&self.db, session)?;
         let truncated =
             earliest_seq.is_some_and(|earliest| since_seq.saturating_add(1) < earliest);
         Ok(EventPage {
@@ -1401,6 +1485,70 @@ impl RegistryConn {
             latest_seq,
             truncated,
         })
+    }
+
+    /// `events_since` restricted to one session's jobs when `session` is set.
+    pub fn events_since_for(
+        &mut self,
+        since_seq: i64,
+        limit: u32,
+        session: Option<&str>,
+    ) -> Result<Vec<RegistryEvent>, RegistryError> {
+        let bounded = limit.clamp(1, crate::MAX_EVENT_PAGE) as i64;
+        let mut events = Vec::new();
+        match session {
+            None => {
+                let mut stmt = self
+                    .db
+                    .prepare(
+                        "SELECT seq, job_id, ts_ms, fencing_token, kind, payload_json FROM job_events \
+                         WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+                    )
+                    .map_err(RegistryError::from)?;
+                stmt.bind_int64(1, since_seq).map_err(RegistryError::from)?;
+                stmt.bind_int64(2, bounded).map_err(RegistryError::from)?;
+                loop {
+                    match stmt.step().map_err(RegistryError::from)? {
+                        Step::Row => events.push(RegistryEvent {
+                            seq: stmt.column_int64(0),
+                            job_id: column_text(&stmt, 1),
+                            ts_ms: stmt.column_int64(2),
+                            fencing_token: stmt.column_int64(3) as u64,
+                            kind: column_text(&stmt, 4),
+                            payload_json: column_text(&stmt, 5),
+                        }),
+                        Step::Done => break,
+                    }
+                }
+            }
+            Some(session_id) => {
+                let mut stmt = self
+                    .db
+                    .prepare(
+                        "SELECT e.seq, e.job_id, e.ts_ms, e.fencing_token, e.kind, e.payload_json \
+                         FROM job_events e JOIN jobs j ON j.job_id = e.job_id \
+                         WHERE e.seq > ? AND j.session_id = ? ORDER BY e.seq ASC LIMIT ?",
+                    )
+                    .map_err(RegistryError::from)?;
+                stmt.bind_int64(1, since_seq).map_err(RegistryError::from)?;
+                stmt.bind_text(2, session_id).map_err(RegistryError::from)?;
+                stmt.bind_int64(3, bounded).map_err(RegistryError::from)?;
+                loop {
+                    match stmt.step().map_err(RegistryError::from)? {
+                        Step::Row => events.push(RegistryEvent {
+                            seq: stmt.column_int64(0),
+                            job_id: column_text(&stmt, 1),
+                            ts_ms: stmt.column_int64(2),
+                            fencing_token: stmt.column_int64(3) as u64,
+                            kind: column_text(&stmt, 4),
+                            payload_json: column_text(&stmt, 5),
+                        }),
+                        Step::Done => break,
+                    }
+                }
+            }
+        }
+        Ok(events)
     }
 
     /// `cwd_norm` of every job currently in `uncertain` (contract §6 quarantine).
@@ -1734,6 +1882,27 @@ fn event_seq_bounds(db: &Db) -> Result<(Option<i64>, Option<i64>), RegistryError
     }
 }
 
+/// `(MIN(seq), MAX(seq))` over one session's events, or over the whole log when `session` is None.
+fn event_seq_bounds_for(
+    db: &Db,
+    session: Option<&str>,
+) -> Result<(Option<i64>, Option<i64>), RegistryError> {
+    let Some(session_id) = session else {
+        return event_seq_bounds(db);
+    };
+    let mut stmt = db
+        .prepare(
+            "SELECT MIN(e.seq), MAX(e.seq) FROM job_events e \
+             JOIN jobs j ON j.job_id = e.job_id WHERE j.session_id = ?",
+        )
+        .map_err(RegistryError::from)?;
+    stmt.bind_text(1, session_id).map_err(RegistryError::from)?;
+    match stmt.step().map_err(RegistryError::from)? {
+        Step::Row => Ok((column_opt_int(&stmt, 0), column_opt_int(&stmt, 1))),
+        Step::Done => Ok((None, None)),
+    }
+}
+
 /// Emit the due timer events for one non-terminal row and persist the rolled/disarmed state.
 fn fire_checkins(
     db: &Db,
@@ -1942,6 +2111,7 @@ mod tests {
                 event_kind: "stopping".to_string(),
                 event_payload_json: "{\"reason\":\"user\"}".to_string(),
                 now_ms: now + 2,
+                allow_terminal: false,
             })
             .expect("stopping");
         assert_eq!(stopping.state, JobState::Stopping);
@@ -1960,6 +2130,7 @@ mod tests {
                 event_kind: "settled".to_string(),
                 event_payload_json: "{\"state\":\"cancelled\"}".to_string(),
                 now_ms: now + 3,
+                allow_terminal: false,
             })
             .expect("cancelled");
         assert_eq!(cancelled.state, JobState::Cancelled);
@@ -1978,6 +2149,101 @@ mod tests {
         assert_eq!(kinds, vec!["registered", "working", "stopping", "settled"]);
         assert!(events.iter().all(|event| event.job_id == "job-2"));
         assert_eq!(events.last().unwrap().fencing_token, 3);
+        registry.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_settled_row_refuses_a_plain_transition_except_a_reconcile_settlement() {
+        let (dir, registry) = open_registry("transition-terminal");
+        let now = crate::unix_ms_now();
+        registry
+            .insert_job(new_job("job-t", "session-1", "C:/Work/JobT", now))
+            .expect("insert");
+        let first = registry
+            .apply(Transition {
+                job_id: "job-t".to_string(),
+                expected_fencing_token: None,
+                bump_fencing_token: true,
+                state: JobState::Cancelled,
+                exit_code: None,
+                failure_class: Some("user_stop".to_string()),
+                incident_receipt_path: None,
+                settle: true,
+                event_kind: "settled".to_string(),
+                event_payload_json: "{\"state\":\"cancelled\"}".to_string(),
+                now_ms: now + 1,
+                allow_terminal: false,
+            })
+            .expect("first settle");
+        assert_eq!(first.fencing_token, 2);
+
+        // A stale token is still reported as a CAS failure on a terminal row, so the stop path can
+        // tell "you lost the fencing race" apart from "the row already settled".
+        assert!(matches!(
+            registry.apply(Transition {
+                job_id: "job-t".to_string(),
+                expected_fencing_token: Some(1),
+                bump_fencing_token: true,
+                state: JobState::Failed,
+                exit_code: Some(2),
+                failure_class: Some("exit_code:2".to_string()),
+                incident_receipt_path: None,
+                settle: true,
+                event_kind: "settled".to_string(),
+                event_payload_json: "{}".to_string(),
+                now_ms: now + 2,
+                allow_terminal: true,
+            }),
+            Err(RegistryError::StaleFencingToken)
+        ));
+
+        // A second plain settle (the log monitor after a stop already settled the row) is refused
+        // and writes nothing, so the event stream keeps exactly one `settled` row.
+        assert!(matches!(
+            registry.apply(Transition {
+                job_id: "job-t".to_string(),
+                expected_fencing_token: None,
+                bump_fencing_token: true,
+                state: JobState::Failed,
+                exit_code: Some(2),
+                failure_class: Some("exit_code:2".to_string()),
+                incident_receipt_path: None,
+                settle: true,
+                event_kind: "settled".to_string(),
+                event_payload_json: "{\"state\":\"failed\"}".to_string(),
+                now_ms: now + 3,
+                allow_terminal: false,
+            }),
+            Err(RegistryError::InvalidState(_))
+        ));
+        let row = registry.get_job("job-t").expect("select").expect("row");
+        assert_eq!(row.state, JobState::Cancelled);
+        assert_eq!(row.failure_class.as_deref(), Some("user_stop"));
+        assert_eq!(
+            registry.events_since(0, 100).expect("events").len(),
+            2,
+            "a refused transition must not append an event"
+        );
+
+        // `reconcile` keeps its explicit pass and may rewrite the settled row.
+        let reconciled = registry
+            .apply(Transition {
+                job_id: "job-t".to_string(),
+                expected_fencing_token: None,
+                bump_fencing_token: true,
+                state: JobState::Cancelled,
+                exit_code: None,
+                failure_class: Some("reconcile_gone".to_string()),
+                incident_receipt_path: None,
+                settle: true,
+                event_kind: "reconciled".to_string(),
+                event_payload_json: "{}".to_string(),
+                now_ms: now + 4,
+                allow_terminal: true,
+            })
+            .expect("reconcile settlement");
+        assert_eq!(reconciled.fencing_token, 3);
         registry.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2013,6 +2279,7 @@ mod tests {
                 event_kind: "stopping".to_string(),
                 event_payload_json: "{}".to_string(),
                 now_ms: now + 3,
+                allow_terminal: false,
             }),
             Err(RegistryError::StaleFencingToken)
         ));
@@ -2065,6 +2332,7 @@ mod tests {
                 event_kind: "uncertain".to_string(),
                 event_payload_json: "{}".to_string(),
                 now_ms: now + 1,
+                allow_terminal: false,
             })
             .expect("uncertain");
         let quarantined = registry.quarantined_cwd().expect("quarantine list");
@@ -2143,6 +2411,7 @@ mod tests {
                 event_kind: "settled".to_string(),
                 event_payload_json: "{}".to_string(),
                 now_ms: now + 2,
+                allow_terminal: false,
             })
             .expect("complete dead");
         let unsettled = registry.unsettled_jobs().expect("unsettled");
@@ -2281,6 +2550,165 @@ mod verdict_tests {
     }
 
     #[test]
+    fn a_transition_bump_is_exactly_one_and_the_event_advertises_it() {
+        // L4: `stop.rs` writes `stopping.fencing_token + 1` into the `uncertain` payload, so the
+        // "a bump adds exactly one" rule is pinned here instead of being assumed.
+        let dir = temp_dir("transition-bump");
+        let registry = Registry::open_in(&dir).expect("registry");
+        let now = crate::unix_ms_now();
+        let inserted = insert(&registry, "job-u", now);
+        let applied = registry
+            .apply(Transition {
+                job_id: "job-u".to_string(),
+                expected_fencing_token: None,
+                bump_fencing_token: true,
+                state: JobState::Uncertain,
+                exit_code: None,
+                failure_class: None,
+                incident_receipt_path: None,
+                settle: false,
+                event_kind: "uncertain".to_string(),
+                event_payload_json: "{}".to_string(),
+                now_ms: now + 5,
+                allow_terminal: false,
+            })
+            .expect("transition");
+        assert_eq!(applied.fencing_token, inserted.fencing_token + 1);
+        let events = registry.events_since(0, 10).expect("events");
+        assert_eq!(events.last().unwrap().fencing_token, applied.fencing_token);
+        registry.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_settled_row_refuses_late_output_and_health_records() {
+        let dir = temp_dir("terminal-record-guard");
+        let registry = Registry::open_in(&dir).expect("registry");
+        let now = crate::unix_ms_now();
+        insert(&registry, "job-done", now);
+        registry
+            .apply(Transition {
+                job_id: "job-done".to_string(),
+                expected_fencing_token: None,
+                bump_fencing_token: true,
+                state: JobState::Cancelled,
+                exit_code: Some(1),
+                failure_class: None,
+                incident_receipt_path: None,
+                settle: true,
+                event_kind: "settled".to_string(),
+                event_payload_json: "{}".to_string(),
+                now_ms: now + 1,
+                allow_terminal: false,
+            })
+            .expect("settle");
+        let error = registry
+            .record_output("job-done", 999, false, now + 2)
+            .expect_err("a settled row takes no more output accounting");
+        assert!(matches!(error, RegistryError::InvalidState(_)), "{error:?}");
+        let error = registry
+            .record_health("job-done", "{}", now + 2)
+            .expect_err("a settled row keeps its health record");
+        assert!(matches!(error, RegistryError::InvalidState(_)), "{error:?}");
+        let row = registry.get_job("job-done").expect("select").expect("row");
+        assert_eq!(row.output_bytes_written, 0, "the counter was not rewritten");
+        registry.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_job_cannot_reuse_a_log_path() {
+        // Two rows behind one log file would cross-read through
+        // `file_len.max(output_bytes_written)` in `read_output`, so the registry refuses the second
+        // row instead of letting the sidecar disambiguate later.
+        let dir = temp_dir("duplicate-log-path");
+        let registry = Registry::open_in(&dir).expect("registry");
+        let now = crate::unix_ms_now();
+        insert(&registry, "job-first", now);
+        let error = registry
+            .insert_job(NewJob {
+                job_id: "job-second".to_string(),
+                session_id: "s1".to_string(),
+                workspace_id: None,
+                command: "cmd /c exit 0".to_string(),
+                cwd: "C:/Work/Job".to_string(),
+                cwd_norm: normalize_cwd("C:/Work/Job"),
+                done_condition: "exit_code == 0".to_string(),
+                mode: JobMode::Pipe,
+                log_path: "C:/Work/Job/job.log".to_string(),
+                output_bytes_cap: 1_048_576,
+                lease_expires_at_ms: now + 60_000,
+                created_at_ms: now,
+                startup_grace_ms: 0,
+                check_every_ms: None,
+                expected_max_ms: None,
+                next_check_due_ms: None,
+                deadline_at_ms: None,
+                progress_contract: None,
+            })
+            .expect_err("a second job must not share the log file");
+        match error {
+            RegistryError::InvalidRequest(detail) => {
+                assert!(detail.contains("log_path"), "{detail}");
+                assert!(detail.contains("job-first"), "{detail}");
+            }
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+        assert!(registry.get_job("job-second").expect("select").is_none());
+        registry.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attach_events_scopes_to_one_session() {
+        // The session rule is shared by list_jobs, read_output and attach_events: a named session
+        // only sees rows it owns, and omitting the session keeps the unscoped operator view.
+        let dir = temp_dir("attach-session-scope");
+        let registry = Registry::open_in(&dir).expect("registry");
+        let now = crate::unix_ms_now();
+        insert(&registry, "job-a", now);
+        registry
+            .apply(Transition {
+                job_id: "job-a".to_string(),
+                expected_fencing_token: None,
+                bump_fencing_token: true,
+                state: JobState::Working,
+                exit_code: None,
+                failure_class: None,
+                incident_receipt_path: None,
+                settle: false,
+                event_kind: "working".to_string(),
+                event_payload_json: "{}".to_string(),
+                now_ms: now + 1,
+                allow_terminal: false,
+            })
+            .expect("transition");
+
+        let own = registry
+            .attach_events_for(0, 100, Some("s1"))
+            .expect("own page");
+        assert!(!own.events.is_empty());
+        assert!(own.events.iter().all(|event| event.job_id == "job-a"));
+        assert_eq!(own.latest_seq, own.events.last().map(|event| event.seq));
+
+        let foreign = registry
+            .attach_events_for(0, 100, Some("s2"))
+            .expect("foreign page");
+        assert!(foreign.events.is_empty(), "a foreign session sees no events");
+        assert_eq!(foreign.earliest_seq, None);
+        assert_eq!(foreign.latest_seq, None);
+
+        let unscoped = registry.attach_events(0, 100).expect("operator page");
+        assert_eq!(
+            unscoped.events.len(),
+            own.events.len(),
+            "the two-argument form stays unscoped"
+        );
+        registry.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_stale_verdict_token_changes_nothing() {
         let dir = temp_dir("verdict-stale");
         let registry = Registry::open_in(&dir).expect("registry");
@@ -2323,6 +2751,7 @@ mod verdict_tests {
                 event_kind: "settled".to_string(),
                 event_payload_json: "{}".to_string(),
                 now_ms: now + 1,
+                allow_terminal: false,
             })
             .expect("settle");
         assert_eq!(settled.fencing_token, 2);

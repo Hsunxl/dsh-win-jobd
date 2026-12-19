@@ -333,16 +333,29 @@ pub fn query_health(
     let response = serde_json::Value::Object(answer);
     let json = serde_json::to_string(&merged)
         .map_err(|error| rpc_error(ErrorCode::DbError, format!("serialize health: {error}")))?;
-    session
-        .registry()
-        .record_health(&params.job_id, &json, now)
-        .map_err(registry_to_rpc)?;
+    // A settled row keeps the sample it settled with: writing a later one would rewrite evidence
+    // (the guard in `record_health` refuses it, so skip the write instead of surfacing an error for
+    // a read-only question).
+    if !row.state.is_terminal() {
+        session
+            .registry()
+            .record_health(&params.job_id, &json, now)
+            .map_err(registry_to_rpc)?;
+    }
     // Answer with the merged record: the probe verdicts (`drain3_livelock`, `silent_windows`)
     // belong to the contract health record, and a caller must not need the state dir to read
     // them (contract §3).
     Ok(QueryHealthResult {
         job_id: params.job_id,
         health: response,
+        // Read after the merge: a manual sample never bumps the token, but the row may have moved
+        // on since it was loaded, and the freshest value is what a caller CASes with next.
+        fencing_token: session
+            .registry()
+            .get_job(&row.job_id)
+            .map_err(registry_to_rpc)?
+            .map(|current| current.fencing_token)
+            .or(Some(row.fencing_token)),
     })
 }
 
@@ -412,6 +425,8 @@ fn settle_gone(session: &Arc<Session>, row: &crate::registry::JobRow, seq_mismat
         "failure_class": failure_class,
     })
     .to_string();
+    // `reconcile` is the one settlement that may rewrite an already terminal row: it is the
+    // recovery path that proves the identity triple is gone after a restart.
     let _ = session.registry().apply(Transition {
         job_id: row.job_id.clone(),
         expected_fencing_token: None,
@@ -424,6 +439,7 @@ fn settle_gone(session: &Arc<Session>, row: &crate::registry::JobRow, seq_mismat
         event_kind: "reconciled".to_string(),
         event_payload_json: payload,
         now_ms: unix_ms_now(),
+        allow_terminal: true,
     });
     if let Some(runtime) = session.remove_runtime(&row.job_id) {
         session.hub().unregister(runtime.notification_key);
@@ -466,6 +482,7 @@ fn settle_failed(
         event_kind: "settled".to_string(),
         event_payload_json: payload,
         now_ms: unix_ms_now(),
+        allow_terminal: false,
     });
 }
 
@@ -592,6 +609,7 @@ fn settle_from_exit(session: &Arc<Session>, runtime: &Arc<JobRuntime>, exit_code
         event_kind: "settled".to_string(),
         event_payload_json: payload,
         now_ms: unix_ms_now(),
+        allow_terminal: false,
     });
     session.hub().unregister(runtime.notification_key);
     session.remove_runtime(&runtime.job_id);
@@ -843,6 +861,7 @@ mod tests {
                 event_kind: "uncertain".to_string(),
                 event_payload_json: "{}".to_string(),
                 now_ms: now + 1,
+                allow_terminal: false,
             })
             .expect("uncertain");
 
@@ -897,6 +916,138 @@ mod tests {
             .expect("row");
         assert_eq!(row.state, JobState::Cancelled);
         assert!(row.settled_at_ms.is_some());
+        session.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// H2 regression: a stop that finds no live Job handle must not announce a proven teardown.
+    ///
+    /// A `spawning` row is the `start_job` spawn window, where writing `stopping` would make the
+    /// spawner's own `mark_working` fail and settle the row `failed` after this call answered
+    /// `cancelled`; it is refused instead. Any other unsettled row without a handle is a restart
+    /// survivor, which lands `uncertain` (quarantined) rather than `cancelled` (contract §6).
+    #[test]
+    fn stop_without_a_runtime_refuses_the_spawn_window_and_quarantines_a_restart_survivor() {
+        let (dir, session) = real_session("lc-stop-no-runtime");
+        let now = crate::unix_ms_now();
+        let cwd = dir.to_string_lossy().to_string();
+        session
+            .registry()
+            .insert_job(crate::registry::NewJob {
+                job_id: "job-spawn".to_string(),
+                session_id: "s1".to_string(),
+                workspace_id: None,
+                command: "cmd /c exit 0".to_string(),
+                cwd: cwd.clone(),
+                cwd_norm: crate::paths::normalize_cwd(&cwd),
+                done_condition: String::new(),
+                mode: JobMode::Pipe,
+                log_path: dir.join("spawn.log").to_string_lossy().to_string(),
+                output_bytes_cap: 1 << 20,
+                lease_expires_at_ms: now + 60_000,
+                created_at_ms: now,
+                startup_grace_ms: 0,
+                check_every_ms: None,
+                expected_max_ms: None,
+                next_check_due_ms: None,
+                deadline_at_ms: None,
+                progress_contract: None,
+            })
+            .expect("insert");
+
+        let error = run_stop(
+            &session,
+            StopRequest {
+                job_id: "job-spawn".to_string(),
+                forced: true,
+                expected_fencing_token: None,
+                reason: Some("test_stop".to_string()),
+                failure_class: None,
+                pre_event: None,
+            },
+        )
+        .expect_err("a spawning row has no runtime to signal");
+        assert_eq!(error.code, -32004, "the caller is told to reconcile first: {error:?}");
+        let untouched = session
+            .registry()
+            .get_job("job-spawn")
+            .expect("select")
+            .expect("row");
+        assert_eq!(untouched.state, JobState::Spawning);
+        assert_eq!(untouched.fencing_token, 1);
+        assert!(untouched.settled_at_ms.is_none());
+        let kinds: Vec<String> = session
+            .registry()
+            .events_since(0, 100)
+            .expect("events")
+            .into_iter()
+            .map(|event| event.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["registered".to_string()],
+            "a refused stop must write nothing"
+        );
+
+        // A restart survivor (`stopping` with no handle) is quarantined, never announced cleared.
+        session
+            .registry()
+            .apply(Transition {
+                job_id: "job-spawn".to_string(),
+                expected_fencing_token: None,
+                bump_fencing_token: true,
+                state: JobState::Stopping,
+                exit_code: None,
+                failure_class: None,
+                incident_receipt_path: None,
+                settle: false,
+                event_kind: "stopping".to_string(),
+                event_payload_json: "{}".to_string(),
+                now_ms: now + 1,
+                allow_terminal: false,
+            })
+            .expect("stopping");
+        let outcome = run_stop(
+            &session,
+            StopRequest {
+                job_id: "job-spawn".to_string(),
+                forced: false,
+                expected_fencing_token: Some(2),
+                reason: Some("test_stop".to_string()),
+                failure_class: Some("stop:test_stop".to_string()),
+                pre_event: None,
+            },
+        )
+        .expect("quarantining stop");
+        assert_eq!(
+            outcome.state,
+            JobState::Uncertain,
+            "without the Job handle there is no proof the tree is empty"
+        );
+        assert!(
+            outcome
+                .stages
+                .iter()
+                .any(|stage| stage.stage == "runtime_missing" && !stage.ok),
+            "the response must report that no proof was collected: {:?}",
+            outcome.stages
+        );
+        let quarantined = session
+            .registry()
+            .get_job("job-spawn")
+            .expect("select")
+            .expect("row");
+        assert_eq!(quarantined.state, JobState::Uncertain);
+        assert_eq!(quarantined.failure_class.as_deref(), Some("runtime_missing"));
+        assert!(quarantined.settled_at_ms.is_none());
+        assert!(
+            session
+                .registry()
+                .quarantined_cwd()
+                .expect("quarantine list")
+                .contains(&crate::paths::normalize_cwd(&cwd)),
+            "an unproven stop must keep the cwd quarantined"
+        );
         session.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1161,6 +1312,7 @@ mod reconcile_tests {
             event_kind: "test_prepare".to_string(),
             event_payload_json: "{}".to_string(),
             now_ms: now + 1,
+            allow_terminal: false,
         };
 
         insert_row(&session, &dir, "job-working-gone", (0xFFFF_FFE0, 11, 133_000_000_000));
