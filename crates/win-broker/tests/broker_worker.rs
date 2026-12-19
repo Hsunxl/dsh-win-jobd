@@ -193,6 +193,13 @@ fn the_real_worker_spawns_a_child_through_duplicated_handles() {
     assert!(reply.pid > 0);
     assert_eq!(reply.last_error, 0);
     assert!(reply.process_seq.unwrap_or(0) > 0, "the identity triple is read eagerly");
+    // R5: the child's parent is the broker, not whoever asked for the spawn. The child is the
+    // sleeper (300 ms), so this is read while it is still in the process table.
+    assert_eq!(
+        win_ffi::process::parent_pid(reply.pid).expect("parent of the spawned child"),
+        sys::current_process_id(),
+        "R5: PARENT_PROCESS must make the broker the parent"
+    );
 
     // Our copies of the child ends must go away, otherwise the read ends never see EOF.
     drop(stdin_write);

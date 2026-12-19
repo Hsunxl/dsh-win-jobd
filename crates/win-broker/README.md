@@ -127,9 +127,22 @@ every child it creates is nested in the broker Job too (measured, P2 case c).
 `src/audit.rs` greps the sources of this crate (embedded with `include_str!`) and fails the test suite if
 any forbidden constant comes back: the breakaway limits, UI restrictions, the job time limit and its
 notification, `WaitForSingleObject`, `GenerateConsoleCtrlEvent`, the ctrl-c event, or a direct
-`TerminateProcess` / `TerminateJobObject` call. It also asserts that each required guard is present
-(`JOB_LIST`, `kill_on_close`, `DUPLICATE_CLOSE_SOURCE`, `PARENT_PROCESS`, `pseudo_console`, the share
-mode flags) and that the frozen `docs/INTERFACES.md` signatures still compile.
+`TerminateProcess` / `TerminateJobObject` call. Those checks are *negative*, so they read the
+comment-stripped source: prose may explain a redline, code may not break it.
+
+The positive half is asserted on behaviour, because a text scan is satisfied by a comment (the
+`CREATE_NO_WINDOW` claim was documented as a default flag while the code omitted it, and the scan
+still passed):
+
+| redline | what the test reads |
+| --- | --- |
+| `JOB_LIST` / `PARENT_PROCESS` | the `SpawnOptions` handed to `CreateProcessW` (`spawn_options_for`), plus the child's real parent pid in `tests/broker_worker.rs` |
+| `kill_on_close` | `QueryInformationJobObject` on the Job `managed_job()` creates: the flag must be the only limit set |
+| `DUPLICATE_CLOSE_SOURCE` | the duplicate is queried with `GetHandleInformation` after the drop path and must be closed |
+| `pseudo_console` / `0x03` | `conpty_creation_flags()` and `CONPTY_INTERRUPT_BYTE` values |
+| log share mode | a plain `read_to_string` while `LogSink` still holds the write handle |
+
+The frozen `docs/INTERFACES.md` signatures are still checked by compiling against them.
 
 ## Tests
 

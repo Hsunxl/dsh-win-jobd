@@ -368,19 +368,19 @@ fn spawn_via_broker(request: &BrokerRequest) -> BrokerReply {
     }
 }
 
-/// Duplicate, create, close: the whole R5 sequence under one mutex.
-fn spawn_plan(plan: &BrokerSpawnPlan) -> Result<BrokerReply, BrokerError> {
-    let environment: EnvironmentBlock = environment_block(&plan.env)?;
-    // `PARENT_PROCESS` needs PROCESS_CREATE_PROCESS on this very process; the pseudo handle from
-    // `GetCurrentProcess()` is not a documented substitute for an attribute value.
-    let parent = open_process(PROCESS_CREATE_PROCESS, sys::current_process_id())?;
-
-    let guard = spawn_lock();
-    let mut duplicates: Vec<DuplicatedHandle> = Vec::with_capacity(3);
-    for handle in plan.stdio {
-        duplicates.push(DuplicatedHandle::new(handle)?);
-    }
-    let options = SpawnOptions {
+/// The `CreateProcessW` options the helper builds for one plan.
+///
+/// Extracted from [`spawn_plan`] so the values that actually reach `CreateProcessW` — the
+/// `PARENT_PROCESS` attribute, the `JOB_LIST`, the inherited duplicate list and the creation flags —
+/// can be asserted without spawning a child (contract R5 is about those values, not about the
+/// comment that describes them).
+fn spawn_options_for(
+    plan: &BrokerSpawnPlan,
+    duplicates: &[DuplicatedHandle],
+    parent: Handle,
+    environment: EnvironmentBlock,
+) -> SpawnOptions {
+    SpawnOptions {
         application_name: None,
         command_line: plan.command.clone(),
         current_directory: plan.cwd.clone(),
@@ -393,11 +393,25 @@ fn spawn_plan(plan: &BrokerSpawnPlan) -> Result<BrokerReply, BrokerError> {
         }),
         environment: Some(environment),
         job_list: plan.job_list.clone(),
-        parent_process: Some(parent.handle()),
+        parent_process: Some(parent),
         handle_list: duplicates.iter().map(DuplicatedHandle::handle).collect(),
         pseudo_console: None,
-    };
+    }
+}
 
+/// Duplicate, create, close: the whole R5 sequence under one mutex.
+fn spawn_plan(plan: &BrokerSpawnPlan) -> Result<BrokerReply, BrokerError> {
+    let environment: EnvironmentBlock = environment_block(&plan.env)?;
+    // `PARENT_PROCESS` needs PROCESS_CREATE_PROCESS on this very process; the pseudo handle from
+    // `GetCurrentProcess()` is not a documented substitute for an attribute value.
+    let parent = open_process(PROCESS_CREATE_PROCESS, sys::current_process_id())?;
+
+    let guard = spawn_lock();
+    let mut duplicates: Vec<DuplicatedHandle> = Vec::with_capacity(3);
+    for handle in plan.stdio {
+        duplicates.push(DuplicatedHandle::new(handle)?);
+    }
+    let options = spawn_options_for(plan, &duplicates, parent.handle(), environment);
     let created = spawn_with_attributes(&options).map(|child| {
         let pid = child.pid;
         let identity: Option<ProcessIdentity> = child.identity().ok();
@@ -1133,6 +1147,78 @@ mod tests {
         suspended.flags = sys::CREATE_SUSPENDED;
         let error = plan_request(&suspended).expect_err("suspended");
         assert!(error.is_invalid_request(), "{error}");
+    }
+
+    /// R5: the child is created with `PARENT_PROCESS` set to this process and `JOB_LIST` carrying
+    /// the requested Job — asserted on the options that go to `CreateProcessW`.
+    ///
+    /// A source scan cannot tell that apart from a comment, which is how the `CREATE_NO_WINDOW`
+    /// claim survived review: prose satisfied the grep while the flag was absent.
+    #[test]
+    fn the_spawn_options_carry_parent_process_and_job_list() {
+        let (read_a, write_a) = win_ffi::pipe::create_pipe(0, false).expect("pipe a");
+        let (read_b, _write_b) = win_ffi::pipe::create_pipe(0, false).expect("pipe b");
+        let mut live = request("cmd.exe /c exit 0");
+        live.stdio = [read_a.raw() as i64, write_a.raw() as i64, read_b.raw() as i64];
+        // A real Job, so `JOB_LIST` has something to carry.
+        let job = crate::spawn::managed_job().expect("managed job");
+        live.job_handle = job.handle().raw() as i64;
+        let plan = plan_request(&live).expect("plan");
+        let duplicates: Vec<DuplicatedHandle> = plan
+            .stdio
+            .iter()
+            .map(|handle| DuplicatedHandle::new(*handle))
+            .collect::<Result<_, _>>()
+            .expect("duplicates");
+        let parent = open_process(PROCESS_CREATE_PROCESS, sys::current_process_id()).expect("self");
+        let environment = environment_block(&plan.env).expect("env");
+
+        let options = spawn_options_for(&plan, &duplicates, parent.handle(), environment);
+        assert_eq!(
+            options.parent_process.map(|handle| handle.raw()),
+            Some(parent.handle().raw()),
+            "R5: PARENT_PROCESS must name this process, not a pseudo handle"
+        );
+        assert_eq!(
+            options.job_list.len(),
+            1,
+            "R5: the child is born into the requested Job, so it is never uncontained"
+        );
+        assert_eq!(
+            options.job_list[0].raw(),
+            job.handle().raw(),
+            "and it is the exact handle the request named"
+        );
+        assert!(options.inherit_handles, "the duplicated stdio ends must be inheritable");
+        assert_eq!(options.handle_list.len(), 3, "exactly the three child ends");
+        assert_eq!(
+            options.creation_flags & sys::EXTENDED_STARTUPINFO_PRESENT,
+            sys::EXTENDED_STARTUPINFO_PRESENT
+        );
+        assert_eq!(
+            options.creation_flags & sys::CREATE_SUSPENDED,
+            0,
+            "the child must never start suspended"
+        );
+    }
+
+    /// R5: the duplicate is closed through `DUPLICATE_CLOSE_SOURCE`, so no value survives the request.
+    #[test]
+    fn a_duplicated_handle_is_closed_by_the_close_source_path() {
+        let (read_a, _write_a) = win_ffi::pipe::create_pipe(0, false).expect("pipe");
+        let duplicate = DuplicatedHandle::new(read_a.handle()).expect("duplicate");
+        let raw = duplicate.handle();
+        assert!(sys::handle_is_open(raw), "the duplicate is live before the drop");
+        drop(duplicate);
+        assert!(
+            !sys::handle_is_open(raw),
+            "DUPLICATE_CLOSE_SOURCE must leave no handle behind"
+        );
+        // The source is untouched: the close source refers to the cancel target of the drop.
+        assert!(
+            sys::handle_is_open(Handle::new(read_a.raw())),
+            "the caller's handle is not closed"
+        );
     }
 
     #[test]

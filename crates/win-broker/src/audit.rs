@@ -266,6 +266,30 @@ fn pipe_spawn_request() -> crate::spawn::SpawnRequest {
     }
 }
 
+/// R5 asserted on the Job object the spawn path creates: kill-on-close is read back from the kernel.
+///
+/// `managed_job` is the only way a managed child gets its Job, so querying the created object is the
+/// behaviour that matters: without `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` a sidecar crash would leave
+/// the tree running, and a `contains("kill_on_close")` scan would still pass on a comment.
+#[test]
+fn the_managed_job_is_kill_on_close() {
+    let job = crate::spawn::managed_job().expect("managed job");
+    let limits = job.extended_limit().expect("query limits");
+    assert_ne!(
+        limits.BasicLimitInformation.LimitFlags & sys::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        0,
+        "R5: the tree must die with the last Job handle"
+    );
+    // R1/R3: kill-on-close is the *only* limit. An exact comparison also proves absence of the
+    // time, memory and breakaway flags whose constants `win-ffi` deliberately does not define.
+    assert_eq!(
+        limits.BasicLimitInformation.LimitFlags,
+        sys::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        "R1/R3: no time, memory or breakaway flag may ride along"
+    );
+    drop(job);
+}
+
 /// R5 asserted on the plans the broker builds: handle filtering, `JOB_LIST` and the forced
 /// `EXTENDED_STARTUPINFO_PRESENT`.
 #[test]
