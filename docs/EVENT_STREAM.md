@@ -310,15 +310,21 @@ fresh evidence.
 ### 7.3 Pump lifetime and retention gap handling
 
 - `attachController(name)` and `events.subscribe(...)` call `_ensurePump()`. `_pumpLoop` takes one
-  owner-scoped `list_jobs` per tick to learn which logs advanced, reads `read_output` only for the
-  jobs whose `output_bytes_written` moved (a failed listing falls back to reading every live job),
-  samples `query_health` for every live job, then calls `_replayEvents()` once per tick; it stops
-  only when `_closed` is set, or when there are no live jobs and no controller and no subscriber. A
-  controller or subscriber alone keeps `attach_events` polling alive with zero jobs in the
-  mirror. Only the pump's poll-interval timer is `unref()`'d (the pump is a background relay, not
-  a reason to keep the process alive). Bounds a caller is awaiting stay referenced: the RPC
-  timeout in `transport.mjs`, the `wait()` timeout in `registry.mjs` and the graceful stop window
-  in `launch.mjs`.
+  owner-scoped `list_jobs` per tick and reads `read_output` when a job's `output_bytes_written`
+  moved **or its projected `state` no longer matches the mirrored one** (a failed listing falls back
+  to reading every live job): the final read is what carries `exit_code`, so a job that printed its
+  last line and exited quietly still settles with an exit code and a detail. It samples
+  `query_health` for every live job, then calls `_replayEvents()` once per tick; it stops only when
+  `_closed` is set, or when there are no live jobs and no controller and no subscriber. A controller
+  or subscriber alone keeps `attach_events` polling alive with zero jobs in the mirror. Only the
+  pump's poll-interval timer is `unref()`'d (the pump is a background relay, not a reason to keep
+  the process alive). Bounds a caller is awaiting stay referenced: the RPC timeout in
+  `transport.mjs`, the `wait()` timeout in `registry.mjs` and the graceful stop window in
+  `launch.mjs`.
+- Precedence inside one tick: `read_output.state` is the row projection and wins; the health sample
+  only supplies the state when that tick did not read the row (it is a separate, older record). A
+  projection never moves a record backwards — a settled record keeps the wire state it settled with,
+  and a `stopping`/`uncertain` row is not revived by a `working` sample.
 - `_replayEvents` applies every returned event (`_applyEvent` skips `seq <= _eventSeq`, so a
   jump such as `0 -> 10` is accepted and duplicates are ignored). When `truncated === true`,
   `_warnRetentionGap` logs one warning naming the skipped range
