@@ -800,9 +800,9 @@ fn write_stdin_without_a_stdin_pipe_is_an_invalid_state() {
 
 #[test]
 fn write_stdin_on_a_quota_hit_job_reports_the_output_quota_code() {
-    // L3: the cap hit has its own code (contract §3). The log monitor force-stops the job when the
-    // cap is crossed, so this call can only be refused for that reason; reporting it keeps the
-    // visible cause from collapsing into a generic ERR_INVALID_STATE.
+    // L3: the cap hit has its own code (contract §3). The log monitor force-stops the job with
+    // `failure_class = "quota"`, so this call can only be refused for that reason; reporting it
+    // keeps the visible cause from collapsing into a generic ERR_INVALID_STATE.
     let dir = scratch("stdin-quota");
     let backend = ScriptedBackend::new(0, false);
     let session = session(&dir, Arc::clone(&backend), 600_000, 15_000);
@@ -817,6 +817,24 @@ fn write_stdin_on_a_quota_hit_job_reports_the_output_quota_code() {
             dsh_win_jobd::unix_ms_now(),
         )
         .expect("record output");
+    // What `LogSignal::Quota` does before it signals: the row records the cause.
+    session
+        .registry()
+        .apply(dsh_win_jobd::registry::Transition {
+            job_id: job_id.clone(),
+            expected_fencing_token: None,
+            bump_fencing_token: true,
+            state: JobState::Stopping,
+            exit_code: None,
+            failure_class: Some("quota".to_string()),
+            incident_receipt_path: None,
+            settle: false,
+            event_kind: "stopping".to_string(),
+            event_payload_json: "{}".to_string(),
+            now_ms: dsh_win_jobd::unix_ms_now(),
+            allow_terminal: false,
+        })
+        .expect("quota stop claim");
 
     let (code, message, _) = error(rpc(
         &session,
@@ -825,6 +843,53 @@ fn write_stdin_on_a_quota_hit_job_reports_the_output_quota_code() {
     ));
     assert_eq!(code, -32005, "the cap hit is reported as ERR_OUTPUT_QUOTA");
     assert_eq!(message, "ERR_OUTPUT_QUOTA");
+    session.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_stdin_on_a_job_that_filled_its_cap_and_finished_is_not_a_quota_hit() {
+    // B4: the byte counter is not evidence on its own. A job may write exactly `cap` bytes and
+    // exit zero; answering -32005 there invents a quota stop the sidecar never performed.
+    let dir = scratch("stdin-cap-exact");
+    let backend = ScriptedBackend::new(0, false);
+    let session = session(&dir, Arc::clone(&backend), 600_000, 15_000);
+    let job_id = start_job(&session, &dir);
+    let cap = row(&session, &job_id).output_bytes_cap;
+    session
+        .registry()
+        .record_output(&job_id, cap, false, dsh_win_jobd::unix_ms_now())
+        .expect("record output");
+    session
+        .registry()
+        .apply(dsh_win_jobd::registry::Transition {
+            job_id: job_id.clone(),
+            expected_fencing_token: None,
+            bump_fencing_token: true,
+            state: JobState::Completed,
+            exit_code: Some(0),
+            failure_class: None,
+            incident_receipt_path: None,
+            settle: true,
+            event_kind: "settled".to_string(),
+            event_payload_json: "{\"state\":\"completed\",\"exit_code\":0}".to_string(),
+            now_ms: dsh_win_jobd::unix_ms_now(),
+            allow_terminal: false,
+        })
+        .expect("natural settlement");
+    assert_eq!(
+        row(&session, &job_id).output_bytes_written,
+        cap,
+        "the counter really is at the cap"
+    );
+
+    let (code, message, _) = error(rpc(
+        &session,
+        "write_stdin",
+        json!({"job_id": job_id, "data_b64": "aGk="}),
+    ));
+    assert_eq!(code, -32004, "a completed job is an invalid state, not a quota hit");
+    assert_eq!(message, "ERR_INVALID_STATE");
     session.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

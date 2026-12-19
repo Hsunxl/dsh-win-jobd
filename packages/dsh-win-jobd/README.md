@@ -239,7 +239,8 @@ original code stays reachable as `error.cause`:
 | -32005 `ERR_OUTPUT_QUOTA` | `JOB_LIMIT_REACHED` | -32010 `ERR_CWD_QUARANTINED` | `JOB_CONTROLLER_UNAVAILABLE` |
 
 `-32005` is what `write_stdin` answers for a job whose log cap was hit (the sidecar has already
-force-stopped it), and `read_output` keeps serving the capped log.
+force-stopped it and recorded `failure_class = "quota"`), and `read_output` keeps serving the capped
+log. A job that merely fills its cap exactly and exits normally is a completed job, not a quota hit.
 
 `write_stdin` is ConPTY-only: pipe-mode jobs (the default) are spawned with their stdin closed, so
 the call answers `ERR_INVALID_STATE` and the detail names the mode. Start a job with

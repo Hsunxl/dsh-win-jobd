@@ -184,7 +184,9 @@ Additive to protocol version 1: one optional response field, no renamed method, 
   readable by a new adapter.
 - `write_stdin` on a job that hit its output cap now answers `ERR_OUTPUT_QUOTA` (-32005, the code
   §3 already defines) instead of a generic `ERR_INVALID_STATE`, and it is checked before the
-  terminal/state refusal so the caller learns why stdin is refused. The quota path itself is
+  terminal/state refusal so the caller learns why stdin is refused. The condition is the recorded
+  `failure_class = "quota"` that the quota stop writes, not `output_bytes_written >= cap`: a job
+  that fills its cap exactly and exits zero is a normal completion. The quota path itself is
   unchanged: the log monitor still appends `quota_exceeded` and force-stops the row, which settles
   `cancelled` with `failure_class = "quota"`. No method name, code or state is renamed, and the
   adapter keeps mapping -32005 to `JOB_LIMIT_REACHED`.
