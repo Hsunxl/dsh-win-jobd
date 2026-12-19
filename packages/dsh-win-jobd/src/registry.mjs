@@ -1445,10 +1445,10 @@ export class WinJobdRegistry extends JobRegistry {
       // One listing per owner bucket per tick tells the pump which logs actually advanced, so a
       // quiet job costs a `list_jobs` row instead of a `read_output` round trip. A failed listing
       // yields `null` and every live job is read, which is the pre-existing behaviour.
-      const written = await this._wireBytesBySidecar()
+      const rows = await this._wireRowsBySidecar()
       for (const record of live) {
         try {
-          await this._drain(record, written === null ? undefined : written.get(record.sidecarId))
+          await this._drain(record, rows === null ? undefined : rows.get(record.sidecarId))
           this._drainFailures = 0
         } catch (failure) {
           this._drainFailures += 1
@@ -1475,14 +1475,17 @@ export class WinJobdRegistry extends JobRegistry {
   }
 
   /**
-   * `sidecarId -> output_bytes_written` for every job of every owner bucket, or `null` when the
-   * listing failed.
+   * `sidecarId -> list_jobs row` for every job of every owner bucket, or `null` when the listing
+   * failed.
    *
    * Owner-scoped on purpose: `list_jobs` is a session view, so one call per distinct owner is the
-   * only correct form while the mirror serves several sessions.
-   * @returns {Promise<Map<string, number>|null>} the byte counters keyed by sidecar id.
+   * only correct form while the mirror serves several sessions. The whole row is kept (not just
+   * `output_bytes_written`) because its `state` is what tells the pump whether a settlement is
+   * waiting: a job whose last write was its final line produces no new bytes before it exits, and a
+   * log-driven decision alone would skip the one `read_output` that carries `exit_code`.
+   * @returns {Promise<Map<string, any>|null>} the projections keyed by sidecar id.
    */
-  async _wireBytesBySidecar() {
+  async _wireRowsBySidecar() {
     if (this._client === null) return null
     const owners = new Set()
     for (const record of this._store.values()) {
@@ -1490,21 +1493,19 @@ export class WinJobdRegistry extends JobRegistry {
       owners.add(record.owner)
     }
     if (owners.size === 0) return new Map()
-    const written = new Map()
+    const rows = new Map()
     try {
       for (const owner of owners) {
         const page = await this._requireClient('list_jobs').listJobs(owner)
         for (const row of page?.jobs ?? []) {
-          if (typeof row?.job_id === 'string' && typeof row.output_bytes_written === 'number') {
-            written.set(row.job_id, row.output_bytes_written)
-          }
+          if (typeof row?.job_id === 'string') rows.set(row.job_id, row)
         }
       }
     } catch (failure) {
       this._log(`sidecar jobs: listing for the pump failed, reading every live job: ${this._describe(failure)}`)
       return null
     }
-    return written
+    return rows
   }
 
   /** Append the bytes the sidecar wrote since the cursor, adopting its state and offsets. */
@@ -1534,13 +1535,21 @@ export class WinJobdRegistry extends JobRegistry {
   }
 
   /** Pull new log bytes and refresh one job's health and state. */
-  async _drain(record, wireBytes) {
+  async _drain(record, row) {
     const client = this._requireClient('read_output')
-    // `undefined` means "unknown" (no listing this tick, or the row was absent), which keeps the
-    // old read-every-tick behaviour; a number at or below the cursor means the log did not move.
-    // Health is always sampled: it feeds the progress line, the fencing token and the lease renewal.
-    if (wireBytes === undefined || wireBytes > record.readCursor || record.gapPending) {
+    // A row is `undefined` when there was no listing this tick or the job was absent from it; that
+    // keeps the old read-every-tick behaviour. A row whose state moved away from the mirrored one
+    // is read even when the log did not grow: the final `read_output` is what carries `exit_code`
+    // for the settlement, so a job that exits silently would otherwise settle with no exit code.
+    const bytesMoved = row === undefined
+      || !Number.isSafeInteger(row.output_bytes_written)
+      || row.output_bytes_written > record.readCursor
+    const stateMoved = row !== undefined && typeof row.state === 'string' && row.state !== record.wireState
+    if (bytesMoved || stateMoved || record.gapPending) {
       await this._readNewOutput(record, client)
+    } else if (Number.isSafeInteger(row.exit_code)) {
+      // The log held still, so nothing was read; the projection still carries the settled code.
+      record.exitCode = row.exit_code
     }
     const health = await client.queryHealth(record.sidecarId)
     this._adoptHealthToken(record, health)

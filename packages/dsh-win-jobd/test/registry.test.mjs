@@ -444,3 +444,41 @@ test('registry: the mirror evicts the oldest settled records past maxRecords (L6
   assert.equal(registry.get(second).status, 'killed', 'the newest settlement is kept')
   await stop()
 })
+
+test('registry: a quiet job that exits still settles with its exit code and detail (A1)', async () => {
+  // The log never grows after the first tick: the job printed everything before the pump started.
+  // A pump that decides "the log did not move, so do not read" would settle this job from the
+  // health sample alone, losing `exit_code` and leaving `detail` empty.
+  const current = { state: SIDECAR_JOB_STATE.WORKING, exitCode: undefined }
+  const { sidecar, registry, stop } = await compose(idleHandlers({
+    list_jobs: () => ({
+      jobs: [{
+        job_id: 'sidecar-job-1',
+        state: current.state,
+        output_bytes_written: 0,
+        exit_code: current.exitCode,
+        fencing_token: 1,
+        lease_expires_at_ms: Date.now() + 60_000,
+      }],
+    }),
+    read_output: () => readOutputResult({ text: '', state: current.state, exit_code: current.exitCode }),
+    query_health: () => queryHealthResult({ state: current.state }),
+  }))
+  const id = await startedJob(registry, sidecar)
+  await until(() => registry.get(id).status === 'running', { label: 'working adopted' })
+  const readsBeforeExit = sidecar.count('read_output')
+
+  current.state = SIDECAR_JOB_STATE.COMPLETED
+  current.exitCode = 7
+  await until(() => registry.get(id).status === 'completed', { label: 'settled completed' })
+
+  const view = registry.get(id)
+  assert.equal(view.exitCode, 7, 'the settling read still carries the exit code')
+  assert.equal(view.detail, 'exit code: 7', 'the terminal detail is derived from it')
+  assert.notEqual(view.finishedAt, undefined)
+  assert.ok(
+    sidecar.count('read_output') > readsBeforeExit,
+    'a state change forces the read even though the byte counter stood still',
+  )
+  await stop()
+})
