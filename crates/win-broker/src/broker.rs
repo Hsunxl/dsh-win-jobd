@@ -1118,7 +1118,7 @@ mod tests {
         let (read_a, write_a) = win_ffi::pipe::create_pipe(0, false).expect("pipe a");
         let (read_b, _write_b) = win_ffi::pipe::create_pipe(0, false).expect("pipe b");
         let mut live = request("cmd.exe /c exit 0");
-        live.stdio = [read_a.raw(), write_a.raw(), read_b.raw()];
+        live.stdio = [read_a.raw() as i64, write_a.raw() as i64, read_b.raw() as i64];
         let good = plan_request(&live).expect("plan");
         assert_eq!(good.stdio.len(), 3);
         assert_eq!(

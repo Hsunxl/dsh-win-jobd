@@ -298,7 +298,7 @@ fn the_broker_guards_hold_in_the_plans_it_builds() {
         cwd: None,
         env: None,
         job_handle: 0,
-        stdio: [read_a.raw(), write_a.raw(), read_b.raw()],
+        stdio: [read_a.raw() as i64, write_a.raw() as i64, read_b.raw() as i64],
         flags: 0,
     };
     let plan = crate::broker::plan_request(&request).expect("plan");
