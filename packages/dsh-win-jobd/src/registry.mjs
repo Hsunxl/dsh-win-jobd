@@ -76,6 +76,14 @@ const TERMINAL_SEAM = new Set(['completed', 'killed', 'failed'])
 const TERMINAL_SIDECAR = new Set(['completed', 'failed', 'cancelled'])
 
 /**
+ * Sidecar states that describe a job still doing its work.
+ *
+ * Used to refuse a regression out of `stopping`/`uncertain`: once a stop owns the row, a running
+ * sample (taken before the signal, or served by a probe that has not seen it yet) may not revive it.
+ */
+const RUNNING_SIDECAR = new Set(['spawning', 'working', 'suspected_stall', 'input_required'])
+
+/**
  * Attempts one `renew_lease` may spend when the fencing CAS keeps refusing it.
  *
  * The daemon's own probe loop auto-renews the lease and bumps `fencing_token` on
@@ -1345,9 +1353,26 @@ export class WinJobdRegistry extends JobRegistry {
     }
   }
 
-  /** Adopt a wire state, settling the record only when the wire state is terminal. */
+  /**
+   * Adopt a wire state, settling the record only when the wire state is terminal.
+   *
+   * A projection may only move a record forward. Two regressions are refused:
+   * - a settled record keeps the state it settled with, because `read_output`, `list_jobs` and
+   *   `query_health` can still be in flight when the settle lands and a late answer must not
+   *   rewrite the evidence (`settledAt`, `detail`, the terminal seam status);
+   * - a record already `stopping`/`uncertain` (a stop owns it) is not moved back to a running
+   *   wire state by a sample taken before the signal.
+   * @param {JobRecord} record - record to update.
+   * @param {string} state - one {@link SIDECAR_JOB_STATE} value.
+   * @param {number} [exitCode] - exit code carried by the same projection.
+   * @returns {void}
+   */
   _applyWireState(record, state, exitCode) {
     if (typeof state !== 'string') return
+    if (isTerminalStatus(record.status)) return
+    if (RUNNING_SIDECAR.has(state) && (record.wireState === SIDECAR_JOB_STATE.STOPPING || record.wireState === SIDECAR_JOB_STATE.UNCERTAIN)) {
+      return
+    }
     record.wireState = state
     if (typeof exitCode === 'number') record.exitCode = exitCode
     // `uncertain` is non-terminal (contract §6): the row is quarantined while the detached
@@ -1545,7 +1570,8 @@ export class WinJobdRegistry extends JobRegistry {
       || !Number.isSafeInteger(row.output_bytes_written)
       || row.output_bytes_written > record.readCursor
     const stateMoved = row !== undefined && typeof row.state === 'string' && row.state !== record.wireState
-    if (bytesMoved || stateMoved || record.gapPending) {
+    const readHappened = bytesMoved || stateMoved || record.gapPending
+    if (readHappened) {
       await this._readNewOutput(record, client)
     } else if (Number.isSafeInteger(row.exit_code)) {
       // The log held still, so nothing was read; the projection still carries the settled code.
@@ -1557,7 +1583,10 @@ export class WinJobdRegistry extends JobRegistry {
       record.health = health.health
       const active = health.health.active_processes
       record.progress = Number.isInteger(active) ? `${active} process${active === 1 ? '' : 'es'}` : record.progress
-      this._applyWireState(record, health.health.state)
+      // `read_output.state` is the row projection and outranks the health sample: the sample is a
+      // separate, older record that can still name the state before a transition. It is only
+      // consulted when this tick did not read the row at all.
+      if (!readHappened) this._applyWireState(record, health.health.state)
     }
     // A row that just settled has no lease to extend; renewing it would only earn an
     // `ERR_STALE_FENCING_TOKEN` or `ERR_INVALID_STATE` for a job that is already done.

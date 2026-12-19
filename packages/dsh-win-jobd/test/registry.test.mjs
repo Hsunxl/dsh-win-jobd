@@ -6,6 +6,7 @@ import {
   jobSeamUrl,
   queryHealthResult,
   readOutputResult,
+  sleep,
   startJobResult,
   suiteTest as test,
   until,
@@ -480,5 +481,42 @@ test('registry: a quiet job that exits still settles with its exit code and deta
     sidecar.count('read_output') > readsBeforeExit,
     'a state change forces the read even though the byte counter stood still',
   )
+  await stop()
+})
+
+test('registry: a stale health sample cannot override the row or revive a stopping job (B1)', async () => {
+  const current = { rowState: SIDECAR_JOB_STATE.WORKING, healthState: SIDECAR_JOB_STATE.WORKING }
+  const { sidecar, registry, stop } = await compose(idleHandlers({
+    list_jobs: () => ({
+      jobs: [{
+        job_id: 'sidecar-job-1',
+        state: current.rowState,
+        output_bytes_written: 0,
+        fencing_token: 1,
+        lease_expires_at_ms: Date.now() + 60_000,
+      }],
+    }),
+    read_output: () => readOutputResult({ text: '', state: current.rowState }),
+    query_health: () => queryHealthResult({ state: current.healthState }),
+  }))
+  const id = await startedJob(registry, sidecar)
+  await until(() => registry.get(id).status === 'running', { label: 'working adopted' })
+
+  // The row moved to `stopping`; the health record is sampled separately and still says `working`.
+  current.rowState = SIDECAR_JOB_STATE.STOPPING
+  await until(() => registry.get(id).status === 'stopping', { label: 'stopping adopted' })
+  await sleep(POLL_MS * 6)
+  assert.equal(registry.get(id).status, 'stopping', 'the older sample must not revive the record')
+  assert.equal(registry._store.get(id).wireState, SIDECAR_JOB_STATE.STOPPING)
+
+  // The row settles; a later running projection may not rewrite the record.
+  current.rowState = SIDECAR_JOB_STATE.COMPLETED
+  await until(() => registry.get(id).status === 'completed', { label: 'settled completed' })
+  const settledWireState = registry._store.get(id).wireState
+  current.rowState = SIDECAR_JOB_STATE.WORKING
+  current.healthState = SIDECAR_JOB_STATE.WORKING
+  await registry.refresh('unowned')
+  assert.equal(registry.get(id).status, 'completed', 'a settled record keeps its status')
+  assert.equal(registry._store.get(id).wireState, settledWireState, 'and the wire state it settled with')
   await stop()
 })
