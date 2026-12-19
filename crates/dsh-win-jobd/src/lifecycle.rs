@@ -905,7 +905,7 @@ mod tests {
         )
         .expect("stop_job");
         assert_eq!(outcome.state, JobState::Cancelled);
-        assert_eq!(outcome.active_processes_after, 0);
+        assert_eq!(outcome.active_processes_after, Some(0));
         assert!(outcome.stages.iter().any(|stage| stage.stage == "sweep_and_gate"));
         assert!(!session.runtimes().iter().any(|runtime| runtime.job_id == started.job_id));
 
@@ -1023,6 +1023,10 @@ mod tests {
             outcome.state,
             JobState::Uncertain,
             "without the Job handle there is no proof the tree is empty"
+        );
+        assert_eq!(
+            outcome.active_processes_after, None,
+            "B3: an unproven teardown must not answer zero"
         );
         assert!(
             outcome

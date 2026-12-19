@@ -430,8 +430,13 @@ pub struct StopStage {
 pub struct StopJobResult {
     /// Final state after the stop attempt.
     pub state: JobState,
-    /// `ActiveProcesses` observed after teardown.
-    pub active_processes_after: u32,
+    /// `ActiveProcesses` observed after teardown, or `null` when the call observed nothing.
+    ///
+    /// `0` is the proof of an empty tree. A stop that had no Job handle to sample (a row that
+    /// survived a restart, or one that had already settled) answers `null` instead of `0`, because
+    /// a caller reads `0` as "the tree is gone" and that call never proved it.
+    #[serde(default)]
+    pub active_processes_after: Option<u32>,
     /// Stage log.
     pub stages: Vec<StopStage>,
 }
@@ -1031,6 +1036,23 @@ mod wave2_tests {
         assert!(!text.contains("stopped"), "{text}");
         assert!(!text.contains("failure_class"), "{text}");
         assert!(text.contains("\"lease_expires_at_ms\":1700000000000"), "{text}");
+    }
+
+    #[test]
+    fn stop_job_result_distinguishes_zero_from_unproven() {
+        // B3: `0` is the proof; `null` is "this call observed nothing". A v1 peer still decodes
+        // both, and a number keeps `Some(0)` so the existing `== 0` checks in the gates hold.
+        let zero: StopJobResult =
+            serde_json::from_str(r#"{"state":"cancelled","active_processes_after":0,"stages":[]}"#)
+                .unwrap();
+        assert_eq!(zero.active_processes_after, Some(0));
+        let unproven: StopJobResult =
+            serde_json::from_str(r#"{"state":"uncertain","active_processes_after":null,"stages":[]}"#)
+                .unwrap();
+        assert_eq!(unproven.active_processes_after, None);
+        // The key stays present when unknown: a client reading it must see `null`, not a number.
+        let text = serde_json::to_string(&unproven).unwrap();
+        assert!(text.contains("\"active_processes_after\":null"), "{text}");
     }
 
     #[test]

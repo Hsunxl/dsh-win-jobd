@@ -51,8 +51,12 @@ pub struct StopRequest {
 pub struct StopOutcome {
     /// Final state after the attempt.
     pub state: JobState,
-    /// `ActiveProcesses` observed after teardown.
-    pub active_processes_after: u32,
+    /// `ActiveProcesses` observed after teardown, or `None` when this call observed nothing.
+    ///
+    /// `Some(0)` is the proof the contract asks for. An unproven teardown (no live Job handle, or
+    /// a row that had already settled before this call) must not answer `0`: a caller reads that
+    /// as "the tree is gone", and this call never sampled the counter.
+    pub active_processes_after: Option<u32>,
     /// Stage log.
     pub stages: Vec<StopStage>,
 }
@@ -73,7 +77,8 @@ pub fn run_stop(
     if row.state.is_terminal() {
         return Ok(StopOutcome {
             state: row.state,
-            active_processes_after: 0,
+            // This call sampled nothing: whoever settled the row owns the proof, not us.
+            active_processes_after: None,
             stages: Vec::new(),
         });
     }
@@ -129,7 +134,9 @@ pub fn run_stop(
             .map_err(registry_to_rpc)?;
         return Ok(StopOutcome {
             state: settled.state,
-            active_processes_after: 0,
+            // No Job handle exists, so `ActiveProcesses` was never read; the row is quarantined and
+            // `reconcile` is what will prove the tree gone.
+            active_processes_after: None,
             stages: vec![StopStage {
                 stage: "runtime_missing".to_string(),
                 ok: false,
@@ -244,7 +251,7 @@ pub fn run_stop(
                 .unwrap_or(JobState::Cancelled);
             return Ok(StopOutcome {
                 state,
-                active_processes_after: runtime.active_processes(),
+                active_processes_after: Some(runtime.active_processes()),
                 stages,
             });
         }
@@ -292,7 +299,8 @@ pub fn run_stop(
         session.remove_runtime(&job_id);
         return Ok(StopOutcome {
             state: settled.state,
-            active_processes_after: 0,
+            // Stage 3 measured zero and stage 4 proved the handles were released.
+            active_processes_after: Some(0),
             stages,
         });
     }
@@ -341,7 +349,8 @@ pub fn run_stop(
 
     Ok(StopOutcome {
         state: JobState::Uncertain,
-        active_processes_after: active_after,
+        // The counter was read, and it is not zero: report it instead of claiming a teardown.
+        active_processes_after: Some(active_after),
         stages,
     })
 }

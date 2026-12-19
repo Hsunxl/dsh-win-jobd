@@ -206,3 +206,13 @@ Additive to protocol version 1: one optional response field, no renamed method, 
 - `record_output` / `record_health` are internal bookkeeping, not wire methods, and now run inside
   one transaction with a terminal-state guard: a settled row keeps the samples it settled with, so a
   late monitor observation cannot rewrite its counters or health record.
+- `stop_job` answers `active_processes_after: null` when the call observed nothing: a row that had
+  already settled before the call, and a row with no live Job handle (restart survivor, which lands
+  `uncertain`). `0` keeps meaning "sampled, and the tree is empty", so a caller that treats `0` as
+  proof can still do so. The key stays present (`null`, not omitted) and a numeric value is
+  unchanged.
+- A stop — `force_user_stop: true` included — never rewrites a row that already settled. "Force
+  wins" in §6 refers to skipping the fencing CAS, not to replacing an earlier settlement: the first
+  `settled` event, its `exit_code` and its `settled_at_ms` stand, and a stop that loses the race
+  answers `ERR_INVALID_STATE` so the caller re-reads the row. Only `reconcile` may correct a
+  terminal row, and it never moves `settled_at_ms`.
