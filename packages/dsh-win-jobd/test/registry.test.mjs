@@ -45,6 +45,20 @@ async function compose(handlers, config = {}) {
   }
 }
 
+/**
+ * Start one job and wait until the sidecar accepted it.
+ * @param {any} registry - composed registry.
+ * @param {any} sidecar - scripted sidecar.
+ * @param {string} [label] - command line shown as the job label.
+ * @returns {Promise<string>} registry-issued job id.
+ */
+async function startedJob(registry, sidecar, label = 'long') {
+  registry.attachController('test')
+  const id = registry.start({ kind: 'bash', label })
+  await until(() => sidecar.count('start_job') === 1, { label: 'start_job call' })
+  return id
+}
+
 /** Responders that keep one job alive but silent. */
 function idleHandlers(overrides = {}) {
   return {
