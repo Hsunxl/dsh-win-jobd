@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { dirname, join } from 'node:path'
-import test from 'node:test'
 import {
   FakeSidecar,
   cordisUrl,
@@ -8,6 +7,7 @@ import {
   queryHealthResult,
   readOutputResult,
   startJobResult,
+  suiteTest as test,
   until,
 } from './_fixture.mjs'
 
@@ -387,5 +387,46 @@ test('registry: the seam state projection covers every wire state', () => {
   assert.equal(seamStatusFor(SIDECAR_JOB_STATE.COMPLETED), 'completed')
   assert.equal(seamStatusFor(SIDECAR_JOB_STATE.CANCELLED), 'killed')
   assert.equal(seamStatusFor(SIDECAR_JOB_STATE.FAILED), 'failed')
-  assert.equal(seamStatusFor(SIDECAR_JOB_STATE.UNCERTAIN), 'failed')
+  assert.equal(seamStatusFor(SIDECAR_JOB_STATE.UNCERTAIN), 'stopping', 'quarantined, not terminal')
+})
+
+test('registry: an uncertain row stays live and quarantined until the sidecar settles it (M5)', async () => {
+  const current = { state: SIDECAR_JOB_STATE.WORKING }
+  const { sidecar, registry, stop } = await compose(idleHandlers({
+    read_output: () => readOutputResult({ text: '', state: current.state }),
+    query_health: () => queryHealthResult({ state: current.state }),
+  }))
+  const id = await startedJob(registry, sidecar)
+  await until(() => registry.get(id).status === 'running', { label: 'working adopted' })
+
+  current.state = SIDECAR_JOB_STATE.UNCERTAIN
+  await until(() => registry.get(id).status === 'stopping', { label: 'uncertain projected as stopping' })
+  const quarantined = registry.get(id)
+  assert.equal(quarantined.quarantined, true, 'the mirror flags the quarantine')
+  assert.equal(quarantined.finishedAt, undefined, 'an uncertain row is not settled')
+  assert.equal(quarantined.detail, undefined, 'no terminal detail is invented')
+  assert.ok(registry.list().some(job => job.id === id && job.quarantined === true), 'the listing carries the flag')
+
+  current.state = SIDECAR_JOB_STATE.CANCELLED
+  await until(() => registry.get(id).status === 'killed', { label: 'the real settlement lands' })
+  assert.equal(registry.get(id).quarantined, undefined, 'a settled record carries no quarantine flag')
+  assert.notEqual(registry.get(id).finishedAt, undefined)
+  await stop()
+})
+
+test('registry: the mirror evicts the oldest settled records past maxRecords (L6)', async () => {
+  const { sidecar, registry, stop } = await compose(idleHandlers({
+    read_output: () => readOutputResult({ text: '', state: SIDECAR_JOB_STATE.CANCELLED }),
+  }), { maxRecords: 1 })
+  const first = await startedJob(registry, sidecar)
+  await until(() => registry.get(first).status === 'killed', { label: 'first settled' })
+
+  const second = registry.start({ kind: 'bash', label: 'second' })
+  await until(() => sidecar.count('start_job') === 2, { label: 'second start_job' })
+  await until(() => registry.get(second).status === 'killed', { label: 'second settled' })
+
+  assert.equal(registry._store.size, 1, 'only the ceiling worth of settled records survives')
+  assert.throws(() => registry.get(first), /unknown job/, 'the oldest settled record is gone')
+  assert.equal(registry.get(second).status, 'killed', 'the newest settlement is kept')
+  await stop()
 })

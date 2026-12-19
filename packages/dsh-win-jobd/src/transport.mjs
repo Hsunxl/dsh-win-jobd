@@ -238,7 +238,9 @@ export class PipeTransport {
         this.#pending.delete(id)
         reject(new SidecarRpcError(PIPE_FAILED, `sidecar call ${method} timed out after ${timeoutMs}ms`))
       }, timeoutMs)
-      timer.unref?.()
+      // Stay referenced: a pending call is a live reason to keep the process alive. An unref'd
+      // timer lets Node exit mid-call, so the caller never observes either the reply or the
+      // timeout and a stop request can be silently abandoned.
       this.#pending.set(id, { resolve, reject, timer, method })
       socket.write(framed, error => {
         if (!error) return

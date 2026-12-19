@@ -37,7 +37,7 @@
     "node": ">=22.15"
   },
   "scripts": {
-    "test": "node --test test/",
+    "test": "node --test test/*.test.mjs",
     "test:unit": "node --test test/frame.test.mjs test/hello.test.mjs test/errors.test.mjs test/readat.test.mjs test/pipe.test.mjs test/registry.test.mjs test/wave2.test.mjs test/checkin.test.mjs"
   }
 }

@@ -8,8 +8,7 @@
  * test exercises the real `JobRegistry` class rather than a copy of it.
  */
 import assert from 'node:assert/strict'
-import test from 'node:test'
-import { FakeSidecar, cordisUrl, includeUrl, jobSeamUrl, packageUrl } from './_fixture.mjs'
+import { FakeSidecar, cordisUrl, includeUrl, jobSeamUrl, packageUrl, suiteTest as test } from './_fixture.mjs'
 
 process.env.DSH_JOBS_SEAM_URL = jobSeamUrl()
 

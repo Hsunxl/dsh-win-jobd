@@ -3,7 +3,6 @@ import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import test from 'node:test'
 import {
   FakeSidecar,
   cordisUrl,
@@ -12,6 +11,7 @@ import {
   readOutputResult,
   sleep,
   startJobResult,
+  suiteTest as test,
   until,
 } from './_fixture.mjs'
 
@@ -200,6 +200,68 @@ test('adapter: a stale token surfaces as -32009 with the current token attached'
       return true
     },
   )
+  await stop()
+})
+
+test('adapter: query_health carries the fencing token into the mirror (M4)', async () => {
+  const { sidecar, registry, stop } = await compose(idleHandlers({
+    query_health: () => ({ ...queryHealthResult(), fencing_token: 9 }),
+    apply_watchdog_verdict: params => ({
+      job_id: 'sidecar-job-1',
+      verdict: params.verdict,
+      state: 'working',
+      fencing_token: params.expected_fencing_token + 1,
+      stopped: false,
+    }),
+  }))
+  const id = await startedJob(registry, sidecar)
+  await until(() => registry._store.get(id).fencingToken === 9, { label: 'health fencing token adopted' })
+  const outcome = await registry.applyWatchdogVerdict(id, { verdict: 'RENEW_LEASE', reason: 'heartbeat' })
+  assert.equal(sidecar.last('apply_watchdog_verdict').params.expected_fencing_token, 9, 'the verdict quotes the token query_health reported')
+  assert.equal(outcome.fencingToken, 10)
+  await stop()
+})
+
+test('adapter: a verdict refused by the fencing CAS retries with the current token (M4)', async () => {
+  const tokens = []
+  const { sidecar, registry, stop } = await compose(idleHandlers({
+    apply_watchdog_verdict: (params) => {
+      tokens.push(params.expected_fencing_token)
+      if (params.expected_fencing_token !== 9) {
+        throw new SidecarRpcError(-32009, 'ERR_STALE_FENCING_TOKEN', {
+          method: 'apply_watchdog_verdict',
+          data: { current_fencing_token: 9, state: 'working' },
+        })
+      }
+      return { job_id: 'sidecar-job-1', verdict: params.verdict, state: 'working', fencing_token: 10, stopped: false }
+    },
+  }))
+  const id = await startedJob(registry, sidecar)
+  const outcome = await registry.applyWatchdogVerdict(id, { verdict: 'RENEW_LEASE', reason: 'heartbeat' })
+  assert.deepEqual(tokens, [1, 9], 'the refusal wrote nothing, so the same verdict is re-sent with the current token')
+  assert.equal(outcome.fencingToken, 10)
+  assert.equal(registry._store.get(id).fencingToken, 10)
+  await stop()
+})
+
+test('adapter: a caller-supplied token still surfaces its own refusal (M4)', async () => {
+  const stale = new SidecarRpcError(-32009, 'ERR_STALE_FENCING_TOKEN', {
+    method: 'apply_watchdog_verdict',
+    data: { current_fencing_token: 9, state: 'working' },
+  })
+  const tokens = []
+  const { sidecar, registry, stop } = await compose(idleHandlers({
+    apply_watchdog_verdict: (params) => {
+      tokens.push(params.expected_fencing_token)
+      throw stale
+    },
+  }))
+  const id = await startedJob(registry, sidecar)
+  await assert.rejects(
+    () => registry.applyWatchdogVerdict(id, { expectedFencingToken: 1, verdict: 'RENEW_LEASE', reason: 'heartbeat' }),
+    (failure) => failure === stale,
+  )
+  assert.deepEqual(tokens, [1], 'an explicit token is never silently replaced')
   await stop()
 })
 

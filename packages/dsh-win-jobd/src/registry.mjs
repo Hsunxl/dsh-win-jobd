@@ -100,14 +100,18 @@ const CHECKIN_ATTEMPTS = 3
 /**
  * Project one wire state onto the seam's three-way lifecycle.
  *
- * `uncertain` is the detached-disposer state: the process tree may still be
- * dying, so the seam sees a terminal `failed` whose detail names the reason.
+ * `uncertain` is the detached-disposer state and is **not** terminal (contract
+ * §6): the process tree may still be dying while the row is quarantined, so the
+ * seam sees `stopping` and the record carries `quarantined: true`. Settling it
+ * `failed` here would announce an outcome the sidecar has not reached yet, and
+ * the later `reconciled`/`cancelled` settlement would be dropped as a rewrite.
  * @param {string} state - one {@link SIDECAR_JOB_STATE} value.
  * @returns {'running'|'stopping'|'completed'|'killed'|'failed'} the seam status.
  */
 export function seamStatusFor(state) {
   switch (state) {
     case SIDECAR_JOB_STATE.STOPPING:
+    case SIDECAR_JOB_STATE.UNCERTAIN:
       return 'stopping'
     case SIDECAR_JOB_STATE.COMPLETED:
       return 'completed'
@@ -174,6 +178,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   drainBytes: DEFAULT_DRAIN_BYTES,
   /** Active-job ceiling per owner bucket; `0` disables the check. */
   maxConcurrentJobs: 10,
+  /** Settled records kept in the mirror; the oldest are evicted past it, `0` keeps every record. */
+  maxRecords: 256,
   /** Transport reconnect policy. */
   reconnect: undefined,
   /** Per-call RPC timeout passed to the transport. */
@@ -264,6 +270,8 @@ class JobRecord {
     this.gapPending = false
     /** @type {any} last `query_health` sample. */
     this.health = null
+    /** @type {boolean} true while the sidecar reports `uncertain` (contract §6 quarantine). */
+    this.quarantined = false
     /** @type {Set<() => void>} waiters released at settlement. */
     this.waiters = new Set()
     /** @type {string|undefined} sidecar `log_path` recorded for diagnostics. */
@@ -296,6 +304,8 @@ export class WinJobdRegistry extends JobRegistry {
   // `dsh-jobs-local` uses compile-time `private` for the same reason.
   /** @type {Map<string, JobRecord>} */
   _store = new Map()
+  /** `sidecarId -> record` index, so a replayed event or listing row is an O(1) lookup. */
+  _bySidecarId = new Map()
   /** @type {Set<symbol>} attached controllers; every one serves every owner. */
   _controllers = new Set()
   /** @type {Array<{ filter: any, listener: (event: any) => void }>} */
@@ -380,6 +390,9 @@ export class WinJobdRegistry extends JobRegistry {
     }
     if (!Number.isSafeInteger(config.maxCheckinWakes) || config.maxCheckinWakes < 0) {
       throw new Error(`invalid maxCheckinWakes: expected a non-negative safe integer, got ${JSON.stringify(config.maxCheckinWakes)}`)
+    }
+    if (!Number.isSafeInteger(config.maxRecords) || config.maxRecords < 0) {
+      throw new Error(`invalid maxRecords: expected a non-negative safe integer, got ${JSON.stringify(config.maxRecords)}`)
     }
     validateCheckinMs(config.checkEveryMs, 'checkEveryMs')
     validateCheckinMs(config.expectedMaxMs, 'expectedMaxMs')
@@ -509,6 +522,7 @@ export class WinJobdRegistry extends JobRegistry {
       try {
         const result = await client.startJob(params)
         record.sidecarId = result.job_id
+        this._bySidecarId.set(result.job_id, record)
         record.rootPid = result.root_pid
         record.processSeq = result.process_seq
         record.fencingToken = result.fencing_token
@@ -647,8 +661,10 @@ export class WinJobdRegistry extends JobRegistry {
         resolve()
       }
       const onAbort = () => finish()
+      // Stay referenced: while a caller awaits `wait()`, the wait bound is the only thing that
+      // guarantees the projection is returned (or the timeout error thrown) instead of the
+      // process exiting underneath the promise.
       const timer = setTimeout(finish, timeoutMs)
-      timer.unref?.()
       record.waiters.add(finish)
       signal?.addEventListener('abort', onAbort, { once: true })
     })
@@ -675,6 +691,7 @@ export class WinJobdRegistry extends JobRegistry {
     record.nextCheckDueAt = null
     record.deadlineAt = null
     this._store.delete(record.id)
+    if (record.sidecarId !== null) this._bySidecarId.delete(record.sidecarId)
     this._emit({ type: 'removed', job: this._view(record) }, record.owner)
     this._enqueue(async () => {
       if (record.sidecarId === null) return
@@ -858,6 +875,7 @@ export class WinJobdRegistry extends JobRegistry {
   async health(jobId, options = {}) {
     const record = this._expectSpawned(jobId, 'query_health', options?.owner)
     const result = await this._requireClient('query_health').queryHealth(record.sidecarId, options?.probes)
+    this._adoptHealthToken(record, result)
     if (result?.health !== null && typeof result?.health === 'object') {
       record.health = result.health
       const active = result.health.active_processes
@@ -928,6 +946,23 @@ export class WinJobdRegistry extends JobRegistry {
   }
 
   /**
+   * Adopt the fencing token carried by a `query_health` reply.
+   *
+   * `fencing_token` is additive to the v1 wire (omitted by a sidecar that does not send it), so a
+   * mirror talking to an older daemon simply keeps its own value. Keeping it fresh is what lets
+   * the next renewal, check-in or verdict quote the token the daemon actually holds instead of
+   * earning `ERR_STALE_FENCING_TOKEN` first.
+   * @param {JobRecord} record - job whose health was sampled.
+   * @param {Record<string, any>} result - `query_health` result.
+   * @returns {void}
+   */
+  _adoptHealthToken(record, result) {
+    if (Number.isSafeInteger(result?.fencing_token)) {
+      record.fencingToken = Math.max(record.fencingToken, result.fencing_token)
+    }
+  }
+
+  /**
    * Normalize one wire progress contract, mapping an empty contract to `null`.
    * @param {unknown} value - `progress_contract` member from a wire reply or row.
    * @returns {{ files: string[], log_patterns: string[] }|null} the contract in force, or `null`.
@@ -955,6 +990,9 @@ export class WinJobdRegistry extends JobRegistry {
 
   /**
    * `write_stdin`: answer a prompt, or feed a job that reads standard input.
+   *
+   * ConPTY-only: a pipe-mode job (the default) is spawned with its stdin write end closed, so the
+   * sidecar refuses the call with `ERR_INVALID_STATE` and a detail naming the mode.
    * @param {string} jobId - registry-issued job id.
    * @param {string|Uint8Array} data - text or raw bytes; encoded as base64 on the wire.
    * @param {{ expectedFencingToken?: number }} [options] - CAS token, when the caller holds one.
@@ -976,10 +1014,11 @@ export class WinJobdRegistry extends JobRegistry {
    * `apply_watchdog_verdict`: act on one verdict under fencing CAS.
    *
    * A verdict carries the token the caller believes it owns; the sidecar refuses
-   * the call with `ERR_STALE_FENCING_TOKEN` when that belief is wrong, and the
-   * refusal surfaces to the caller unchanged so it can re-read the state and
-   * decide again. Nothing is retried here: a retried verdict would be a second
-   * decision, not the same one.
+   * the call with `ERR_STALE_FENCING_TOKEN` when that belief is wrong. A caller
+   * that supplies its own `expectedFencingToken` gets that refusal back unchanged
+   * so it can re-read the state and decide again; a verdict built from the mirror's
+   * own token is retried with the token carried by the refusal (see
+   * {@link _applyVerdict}), because nothing was written and the decision is the same.
    * @param {string} jobId - registry-issued job id.
    * @param {{ expectedFencingToken?: number, verdict: string, extendMs?: number,
    *   promptExcerpt?: string, reason?: string }} options - verdict and its parameters.
@@ -997,7 +1036,7 @@ export class WinJobdRegistry extends JobRegistry {
     }
     if (options.extendMs !== undefined) params.extend_ms = options.extendMs
     if (options.promptExcerpt !== undefined) params.prompt_excerpt = options.promptExcerpt
-    return await this._applyVerdict(record, params)
+    return await this._applyVerdict(record, params, { retryOnStale: options.expectedFencingToken === undefined })
   }
 
   /**
@@ -1045,25 +1084,61 @@ export class WinJobdRegistry extends JobRegistry {
 
   /**
    * Send one verdict and adopt the sidecar's answer.
+   *
+   * A verdict refused with `ERR_STALE_FENCING_TOKEN` wrote nothing, so sending the same verdict
+   * again with the token carried by the refusal is the same decision, not a second one: the mirror
+   * lost the CAS only because the daemon's probe loop bumped the token after our last drain (the
+   * health drain now adopts `query_health.fencing_token`, but a bump can still land in between).
+   * Recovery matches `_setCheckin` / `_renew`, up to {@link CHECKIN_ATTEMPTS} attempts.
    * @param {JobRecord} record - target job.
    * @param {Record<string, any>} params - complete `apply_watchdog_verdict` request.
+   * @param {{ retryOnStale?: boolean }} [options] - `false` keeps the refusal for a caller that
+   *   supplied its own token: it asked to act under that token, and a silent retry would decide
+   *   under another one.
    * @returns {Promise<Record<string, any>>} the applied outcome.
    */
-  async _applyVerdict(record, params) {
-    const result = await this._requireClient('apply_watchdog_verdict').applyWatchdogVerdict(params)
-    if (Number.isSafeInteger(result?.fencing_token)) record.fencingToken = result.fencing_token
-    if (Number.isSafeInteger(result?.lease_expires_at_ms)) record.leaseExpiresAtMs = result.lease_expires_at_ms
-    if (typeof result?.failure_class === 'string') record.failureClass = result.failure_class
-    this._applyWireState(record, result?.state)
-    const out = {
-      verdict: result?.verdict,
-      state: result?.state,
-      fencingToken: result?.fencing_token,
-      stopped: result?.stopped === true,
+  async _applyVerdict(record, params, options = {}) {
+    const retryOnStale = options.retryOnStale !== false
+    const client = this._requireClient('apply_watchdog_verdict')
+    const attempts = retryOnStale ? CHECKIN_ATTEMPTS : 1
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      try {
+        const result = await client.applyWatchdogVerdict(
+          attempt === 1 ? params : { ...params, expected_fencing_token: record.fencingToken },
+        )
+        if (Number.isSafeInteger(result?.fencing_token)) record.fencingToken = result.fencing_token
+        if (Number.isSafeInteger(result?.lease_expires_at_ms)) record.leaseExpiresAtMs = result.lease_expires_at_ms
+        if (typeof result?.failure_class === 'string') record.failureClass = result.failure_class
+        this._applyWireState(record, result?.state)
+        const out = {
+          verdict: result?.verdict,
+          state: result?.state,
+          fencingToken: result?.fencing_token,
+          stopped: result?.stopped === true,
+        }
+        if (Number.isSafeInteger(result?.lease_expires_at_ms)) out.leaseExpiresAtMs = result.lease_expires_at_ms
+        if (typeof result?.failure_class === 'string') out.failureClass = result.failure_class
+        return out
+      } catch (failure) {
+        if (!retryOnStale || !isStaleFencingToken(failure)) throw failure
+        const data = failure.data
+        const current = data?.current_fencing_token
+        if (Number.isSafeInteger(current) && current > 0) {
+          record.fencingToken = Math.max(record.fencingToken, current)
+        }
+        // The row already settled: the verdict has nothing left to act on.
+        if (typeof data?.state === 'string' && TERMINAL_SIDECAR.has(data.state)) throw failure
+        if (!Number.isSafeInteger(current) || current <= 0) throw failure
+        if (this._closed || isTerminalStatus(record.status)) throw failure
+        if (attempt === attempts) {
+          this._log(`sidecar jobs: apply_watchdog_verdict for ${record.id} kept losing the CAS after ${attempt} attempts`)
+          throw failure
+        }
+        this._log(`sidecar jobs: apply_watchdog_verdict for ${record.id} lost the CAS; retrying with the current fencing token`)
+      }
     }
-    if (Number.isSafeInteger(result?.lease_expires_at_ms)) out.leaseExpiresAtMs = result.lease_expires_at_ms
-    if (typeof result?.failure_class === 'string') out.failureClass = result.failure_class
-    return out
+    /* c8 ignore next */
+    throw new Error(`apply_watchdog_verdict for ${record.id} exhausted its attempts`)
   }
 
   /**
@@ -1206,6 +1281,7 @@ export class WinJobdRegistry extends JobRegistry {
     if (record.detail !== undefined) view.detail = record.detail
     if (record.exitCode !== undefined) view.exitCode = record.exitCode
     if (record.finishedAt !== undefined) view.finishedAt = record.finishedAt
+    if (record.quarantined) view.quarantined = true
     if (record.logPath !== undefined) view.logPath = record.logPath
     view.checkEveryMs = record.checkEveryMs
     view.expectedMaxMs = record.expectedMaxMs
@@ -1269,19 +1345,21 @@ export class WinJobdRegistry extends JobRegistry {
     }
   }
 
-  /** Adopt a wire state, settling the record when it is terminal. */
+  /** Adopt a wire state, settling the record only when the wire state is terminal. */
   _applyWireState(record, state, exitCode) {
     if (typeof state !== 'string') return
     record.wireState = state
     if (typeof exitCode === 'number') record.exitCode = exitCode
+    // `uncertain` is non-terminal (contract §6): the row is quarantined while the detached
+    // disposer keeps gating the tree, and the sidecar settles it later. The mirror keeps
+    // draining and any `wait()` keeps waiting, so the real outcome still lands.
+    record.quarantined = state === SIDECAR_JOB_STATE.UNCERTAIN
     const status = seamStatusFor(state)
     if (!isTerminalStatus(status)) {
       if (!isTerminalStatus(record.status)) record.status = status
       return
     }
-    const detail = state === SIDECAR_JOB_STATE.UNCERTAIN
-      ? 'the sidecar teardown budget expired; a detached disposer owns the remaining tree'
-      : record.failureClass ?? record.killReason ?? (record.exitCode === undefined ? undefined : `exit code: ${record.exitCode}`)
+    const detail = record.failureClass ?? record.killReason ?? (record.exitCode === undefined ? undefined : `exit code: ${record.exitCode}`)
     this._settle(record, status, detail, record.settleCause ?? 'producer')
   }
 
@@ -1297,6 +1375,7 @@ export class WinJobdRegistry extends JobRegistry {
       record.detail = detail
     }
     record.progress = undefined
+    record.quarantined = false
     this._pendingNotices.delete(record.id)
     record.checkEveryMs = null
     record.expectedMaxMs = null
@@ -1309,6 +1388,31 @@ export class WinJobdRegistry extends JobRegistry {
     this._recordSessionEvent(record, true)
     this._emit({ type: 'settled', job: this._view(record), cause, awaited: waiters.length > 0 }, record.owner)
     this._emit({ type: 'output', id: record.id, ...(record.owner === undefined ? {} : { owner: record.owner }), total: record.ring.total }, record.owner)
+    this._evictSettledRecords()
+  }
+
+  /**
+   * Drop the oldest settled records once the mirror exceeds `maxRecords`.
+   *
+   * A settled record trims its ring (`settledRetainBytes`), but the record object with its pending
+   * notices and waiters was only released by `remove()`, so a long session grew the mirror without
+   * bound. Live work is never evicted: only terminal records are dropped, oldest insertion first,
+   * and `0` disables the ceiling. An evicted id reads as `unknown job` to `get`/`read`, exactly like
+   * a `remove()`d one.
+   * @returns {void}
+   */
+  _evictSettledRecords() {
+    const limit = this._config.maxRecords
+    if (!Number.isSafeInteger(limit) || limit <= 0) return
+    if (this._store.size <= limit) return
+    for (const record of [...this._store.values()]) {
+      if (this._store.size <= limit) return
+      if (!isTerminalStatus(record.status)) continue
+      this._pendingNotices.delete(record.id)
+      record.waiters.clear()
+      this._store.delete(record.id)
+      if (record.sidecarId !== null) this._bySidecarId.delete(record.sidecarId)
+    }
   }
 
   /** Start the mirror pump when live work or an event consumer exists. */
@@ -1338,9 +1442,13 @@ export class WinJobdRegistry extends JobRegistry {
         this._pumping = false
         return
       }
+      // One listing per owner bucket per tick tells the pump which logs actually advanced, so a
+      // quiet job costs a `list_jobs` row instead of a `read_output` round trip. A failed listing
+      // yields `null` and every live job is read, which is the pre-existing behaviour.
+      const written = await this._wireBytesBySidecar()
       for (const record of live) {
         try {
-          await this._drain(record)
+          await this._drain(record, written === null ? undefined : written.get(record.sidecarId))
           this._drainFailures = 0
         } catch (failure) {
           this._drainFailures += 1
@@ -1366,9 +1474,41 @@ export class WinJobdRegistry extends JobRegistry {
     this._pumping = false
   }
 
-  /** Pull new log bytes and refresh one job's health and state. */
-  async _drain(record) {
-    const client = this._requireClient('read_output')
+  /**
+   * `sidecarId -> output_bytes_written` for every job of every owner bucket, or `null` when the
+   * listing failed.
+   *
+   * Owner-scoped on purpose: `list_jobs` is a session view, so one call per distinct owner is the
+   * only correct form while the mirror serves several sessions.
+   * @returns {Promise<Map<string, number>|null>} the byte counters keyed by sidecar id.
+   */
+  async _wireBytesBySidecar() {
+    if (this._client === null) return null
+    const owners = new Set()
+    for (const record of this._store.values()) {
+      if (record.sidecarId === null || isTerminalStatus(record.status)) continue
+      owners.add(record.owner)
+    }
+    if (owners.size === 0) return new Map()
+    const written = new Map()
+    try {
+      for (const owner of owners) {
+        const page = await this._requireClient('list_jobs').listJobs(owner)
+        for (const row of page?.jobs ?? []) {
+          if (typeof row?.job_id === 'string' && typeof row.output_bytes_written === 'number') {
+            written.set(row.job_id, row.output_bytes_written)
+          }
+        }
+      }
+    } catch (failure) {
+      this._log(`sidecar jobs: listing for the pump failed, reading every live job: ${this._describe(failure)}`)
+      return null
+    }
+    return written
+  }
+
+  /** Append the bytes the sidecar wrote since the cursor, adopting its state and offsets. */
+  async _readNewOutput(record, client) {
     const read = await client.readOutput({
       job_id: record.sidecarId,
       offset_bytes: record.readCursor,
@@ -1390,13 +1530,26 @@ export class WinJobdRegistry extends JobRegistry {
       }
     }
     if (Number.isSafeInteger(read.next_offset)) record.readCursor = read.next_offset
+    this._applyWireState(record, read.state, read.exit_code)
+  }
+
+  /** Pull new log bytes and refresh one job's health and state. */
+  async _drain(record, wireBytes) {
+    const client = this._requireClient('read_output')
+    // `undefined` means "unknown" (no listing this tick, or the row was absent), which keeps the
+    // old read-every-tick behaviour; a number at or below the cursor means the log did not move.
+    // Health is always sampled: it feeds the progress line, the fencing token and the lease renewal.
+    if (wireBytes === undefined || wireBytes > record.readCursor || record.gapPending) {
+      await this._readNewOutput(record, client)
+    }
     const health = await client.queryHealth(record.sidecarId)
+    this._adoptHealthToken(record, health)
     if (health?.health !== null && typeof health?.health === 'object') {
       record.health = health.health
       const active = health.health.active_processes
       record.progress = Number.isInteger(active) ? `${active} process${active === 1 ? '' : 'es'}` : record.progress
+      this._applyWireState(record, health.health.state)
     }
-    this._applyWireState(record, read.state, read.exit_code)
     // A row that just settled has no lease to extend; renewing it would only earn an
     // `ERR_STALE_FENCING_TOKEN` or `ERR_INVALID_STATE` for a job that is already done.
     if (!isTerminalStatus(record.status) && this._leaseExpired(record)) await this._renew(record)
@@ -1552,7 +1705,7 @@ export class WinJobdRegistry extends JobRegistry {
       if (event.seq <= this._eventSeq) return
       this._eventSeq = event.seq
     }
-    const record = [...this._store.values()].find(candidate => candidate.sidecarId === event?.job_id)
+    const record = this._bySidecarId.get(event?.job_id)
     if (record === undefined) return
     const payload = parseEventPayload(event.payload_json)
     // `RegistryEvent.fencing_token` is the token at emission time; only some payloads
@@ -1883,7 +2036,7 @@ export class WinJobdRegistry extends JobRegistry {
   /** Adopt one `list_jobs` projection into the mirror. */
   _applyListing(rows) {
     for (const row of rows) {
-      const record = [...this._store.values()].find(candidate => candidate.sidecarId === row.job_id)
+      const record = this._bySidecarId.get(row.job_id)
       if (record === undefined) continue
       if (typeof row.output_bytes_written === 'number' && row.output_bytes_written > record.readCursor) {
         this._ensurePump()

@@ -85,6 +85,8 @@ export function readStartupBanner(proc, options = {}) {
     const timer = setTimeout(() => {
       finish(new Error(`sidecar printed no startup banner within ${timeoutMs}ms`))
     }, timeoutMs)
+    // Safe to unref: the spawned child handle itself keeps the loop alive until it exits, and
+    // `finish` clears this timer as soon as the banner, a close or an error arrives.
     timer.unref?.()
     const onStdout = (chunk) => {
       buffer += chunk
@@ -139,8 +141,9 @@ export async function stopSidecar(proc, options = {}) {
   const winner = await Promise.race([
     exited,
     new Promise((resolve) => {
+      // Stay referenced: the graceful window is the only thing that lets this stop resolve when
+      // the child ignores SIGTERM, and an unref'd timer lets Node exit mid-stop.
       const timer = setTimeout(() => resolve(null), timeoutMs)
-      timer.unref?.()
     }),
   ])
   return winner ?? { code: proc.exitCode, signal: proc.signalCode }

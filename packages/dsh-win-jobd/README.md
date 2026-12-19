@@ -238,6 +238,22 @@ original code stays reachable as `error.cause`:
 | -32004 `ERR_INVALID_STATE` | (plain state error) | -32009 `ERR_STALE_FENCING_TOKEN` | `JOB_OWNER_NOT_LIVE` |
 | -32005 `ERR_OUTPUT_QUOTA` | `JOB_LIMIT_REACHED` | -32010 `ERR_CWD_QUARANTINED` | `JOB_CONTROLLER_UNAVAILABLE` |
 
+`-32005` is what `write_stdin` answers for a job whose log cap was hit (the sidecar has already
+force-stopped it), and `read_output` keeps serving the capped log.
+
+`write_stdin` is ConPTY-only: pipe-mode jobs (the default) are spawned with their stdin closed, so
+the call answers `ERR_INVALID_STATE` and the detail names the mode. Start a job with
+`mode: "conpty"` when it has to answer a prompt.
+
+Session scoping follows one rule across `list_jobs`, `read_output` and `attach_events`: a
+`session_id` scopes the call to that session's jobs (foreign rows read as `ERR_JOB_NOT_FOUND`, a
+foreign event log as an empty page) and omitting it keeps the unscoped operator view. The adapter
+replays `attach_events` unscoped and filters by its own mirror, because one mirror can serve
+several sessions.
+
+Every job needs its own `logPath`: the sidecar refuses a path another row already owns
+(`ERR_INVALID_REQUEST`), because `read_output` positions itself from the file length.
+
 ## Deviations from the seam, and why
 
 1. **`spec.run` is not called.** The producer is the sidecar; calling `run`
@@ -251,6 +267,13 @@ original code stays reachable as `error.cause`:
 3. **`read`/`readAt`/`list`/`get` are served from the mirror.** The pump keeps
    a bounded ring of decoded log bytes plus the current projections; the
    sidecar stays authoritative and `refresh()` rebuilds from `list_jobs`.
+4. **`uncertain` is not terminal.** Contract §6 quarantines the row while a
+   detached disposer keeps gating the remaining tree, so the mirror projects it
+   as `stopping` with `job.quarantined === true` and keeps draining; the record
+   settles only when the sidecar reports `completed`/`failed`/`cancelled`. A
+   `wait()` therefore keeps waiting (or times out) instead of announcing a
+   `failed` the sidecar has not reached, and the later real settlement is not
+   dropped as a rewrite.
 
 ## Configuration
 
@@ -264,6 +287,7 @@ original code stays reachable as `error.cause`:
 | `leaseMs` | `60000` | requested lease |
 | `pollMs` | `150` | mirror drain cadence |
 | `retainBytes` / `settledRetainBytes` | `262144` / `16384` | ring retention |
+| `maxRecords` | `256` | settled records kept in the mirror; the oldest are evicted past it (`0` keeps every record, live work is never evicted) |
 | `maxConcurrentJobs` | `10` | per-owner active ceiling, `0` disables |
 | `clientName` | `dsh-win-jobd` | `hello` diagnostic name |
 | `checkEveryMs` | `null` | default `check_every_ms` for `start_job`; `null` arms no periodic timer |
@@ -279,7 +303,7 @@ original code stays reachable as `error.cause`:
 ## Tests
 
 ```sh
-node --test test/
+npm test          # node --test test/*.test.mjs
 ```
 
 Most suites use an in-memory duplex and a scripted sidecar, so no test opens a
@@ -290,5 +314,7 @@ expressions) and asserts the notice/tool key phrases. `test/event-stream.test.mj
 a real `dsh-win-jobd --serve` child when a binary exists under `target/debug`,
 `target/release` or `DSH_JOBD_EXE` and is skipped otherwise.
 `test/cordis-override.test.mjs` imports the installed harness packages by
-absolute `file:` URL; point `DSH_INSTALL_ROOT` at the `@deepseek-ai/dsh`
-package directory when it is not in the default location.
+absolute `file:` URL: the root is taken from `DSH_INSTALL_ROOT`, else resolved from
+`@deepseek-ai/dsh`, else found by walking up from the test directory. When no harness is
+installed the harness-dependent suites report `skip` with that reason instead of failing, so
+`npm test` stays green on a plain checkout.
